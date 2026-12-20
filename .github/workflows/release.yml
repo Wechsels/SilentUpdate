@@ -36,7 +36,7 @@ jobs:
       - name: Build and run release test suite
         shell: powershell
         run: |
-          .\tests\Run-Release-Tests.ps1
+          .\tests\Run-Release-Tests.ps1 -SkipLiveBackend
 
       - name: Publish release test summary
         if: always()

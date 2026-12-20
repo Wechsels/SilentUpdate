@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [switch]$KeepTemporary
+    [switch]$KeepTemporary,
+    [switch]$SkipLiveEnvironment
 )
 
 $ErrorActionPreference = 'Stop'
@@ -146,6 +147,7 @@ Invoke-Test 'Live VASP process-name detection' {
     }
 }
 
+if (-not $SkipLiveEnvironment) {
 Invoke-Test 'Live AC power and winget network probes' {
     $root = New-TestRoot 'live-probes'
     $config = Read-SUConfig
@@ -165,6 +167,11 @@ Invoke-Test 'Live winget discovery' {
     $result = Get-SUWingetUpgrades -Config $config -RootPath $root
     Assert-True ([bool]$result.Ok) "winget discovery failed: $($result.ErrorCode) $($result.ErrorText)"
     Assert-True ($null -ne $result.Packages) 'winget discovery returned no package collection.'
+}
+}
+else {
+    Write-Host '[SKIP] Live AC power and winget network probes (environment-dependent check skipped in CI)'
+    Write-Host '[SKIP] Live winget discovery (environment-dependent check skipped in CI)'
 }
 
 Invoke-Test 'Config merge, control flags and atomic state persistence' {

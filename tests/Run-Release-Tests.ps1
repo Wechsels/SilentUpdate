@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [switch]$SkipBackendTests,
+    [switch]$SkipLiveBackend,
     [switch]$KeepArtifacts
 )
 
@@ -223,8 +224,10 @@ try {
 
     if (-not $SkipBackendTests) {
         Write-Host "Running backend PowerShell test suite..."
-        & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Run-Tests.ps1')
-        Add-Result 'backend test suite (12 cases)' ($LASTEXITCODE -eq 0) "exit code $LASTEXITCODE"
+        $backendArgs = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'Run-Tests.ps1'))
+        if ($SkipLiveBackend) { $backendArgs += '-SkipLiveEnvironment' }
+        & powershell.exe @backendArgs
+        Add-Result 'backend test suite' ($LASTEXITCODE -eq 0) "exit code $LASTEXITCODE; liveEnvironment=$(-not $SkipLiveBackend)"
     }
 }
 catch {
