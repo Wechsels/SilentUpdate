@@ -60,6 +60,21 @@ jobs:
           path: tests/artifacts/release-*/release-test-summary.json
           if-no-files-found: ignore
 
+      - name: Report failed test details
+        if: failure()
+        shell: powershell
+        run: |
+          $summary = Get-ChildItem -Path '.\tests\artifacts' -Filter 'release-test-summary.json' -Recurse -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if ($null -ne $summary) {
+            $items = Get-Content -LiteralPath $summary.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            $failed = @($items | Where-Object { -not $_.ok } | ForEach-Object { "$($_.name): $($_.detail)" })
+            if ($failed.Count -gt 0) {
+              Write-Host "::error title=SilentUpdate release tests failed::$($failed -join ' | ')"
+            }
+          }
+
       - name: Optional Authenticode signing rebuild
         shell: powershell
         env:
