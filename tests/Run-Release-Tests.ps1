@@ -2,6 +2,7 @@
 param(
     [switch]$SkipBackendTests,
     [switch]$SkipLiveBackend,
+    [switch]$CheckWindowPaint,
     [switch]$KeepArtifacts
 )
 
@@ -50,7 +51,8 @@ function Invoke-ProcessWithTimeout {
         [string[]]$Arguments,
         [int]$TimeoutMilliseconds
     )
-    $started = Start-Process -FilePath $FilePath -ArgumentList $Arguments -PassThru
+    $quoted = @($Arguments | ForEach-Object { '"' + $_ + '"' })
+    $started = Start-Process -FilePath $FilePath -ArgumentList $quoted -PassThru
     $exited = Wait-ProcessExit -Process $started -TimeoutMilliseconds $TimeoutMilliseconds
     $exitCode = $null
     if ($exited) {
@@ -72,7 +74,8 @@ try {
     Add-Result 'repeat build' ($LASTEXITCODE -eq 0) "second build exit code $LASTEXITCODE"
 
     $exe = Join-Path $projectRoot 'dist\SilentUpdate.exe'
-    $zip = Join-Path $projectRoot 'dist\SilentUpdate-v1.1.0-win.zip'
+    $version = (Get-Content -LiteralPath (Join-Path $projectRoot 'VERSION') -Raw).Trim()
+    $zip = Join-Path $projectRoot "dist\SilentUpdate-v$version-win.zip"
     $checksums = Join-Path $projectRoot 'dist\SHA256SUMS.txt'
     $buildInfoPath = Join-Path $projectRoot 'dist\build-info.json'
     $buildInfo = Get-Content -LiteralPath $buildInfoPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -118,18 +121,22 @@ try {
     Add-Result 'release archive and checksums' ((Test-Path -LiteralPath $zip) -and (Test-Path -LiteralPath $checksums)) "zip=$([math]::Round((Get-Item -LiteralPath $zip).Length / 1KB))KB"
 
     $hashOk = $true
+    $expectedNames = @('SilentUpdate.exe', (Split-Path $zip -Leaf))
     foreach ($line in (Get-Content -LiteralPath $checksums)) {
         if ($line -match '^([0-9a-f]{64})\s+(.+)$') {
+            if ($Matches[2] -notin $expectedNames) { $hashOk = $false; break }
+            $expectedNames = @($expectedNames | Where-Object { $_ -ne $Matches[2] })
             $actual = (Get-FileHash -LiteralPath (Join-Path (Split-Path -Parent $checksums) $Matches[2]) -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($actual -ne $Matches[1]) { $hashOk = $false }
         }
     }
-    Add-Result 'SHA256 verification' $hashOk 'all release artifacts match SHA256SUMS.txt'
+    Add-Result 'SHA256 verification' ($hashOk -and $expectedNames.Count -eq 0) 'EXE and ZIP match SHA256SUMS.txt'
 
     $extractDir = Join-Path $artifactBase 'extracted-release'
     Expand-Archive -LiteralPath $zip -DestinationPath $extractDir -Force
     $extractedExe = Join-Path $extractDir 'SilentUpdate.exe'
-    Add-Result 'archive extraction' ((Test-Path -LiteralPath $extractedExe) -and (Test-Path -LiteralPath (Join-Path $extractDir 'LICENSE'))) 'exe and license present'
+    $missing = @('SilentUpdate.exe','LICENSE','README.md','README.zh-CN.md' | Where-Object { -not (Test-Path -LiteralPath (Join-Path $extractDir $_)) })
+    Add-Result 'archive extraction' ($missing.Count -eq 0 -and (Get-FileHash $extractedExe).Hash -eq (Get-FileHash $exe).Hash) "archive contents and binary match; missing=$missing"
     Add-Result 'extracted EXE has no MOTW' (-not (Test-FileHasMotw -Path $extractedExe)) 'Zone.Identifier absent after release ZIP extraction'
 
     $selfRoot = Join-Path $artifactBase 'self-test-root'
@@ -138,7 +145,7 @@ try {
     $selfOk = $false
     if ($selfRun.Exited -and (Test-Path -LiteralPath $selfReport)) {
         $report = Get-Content -LiteralPath $selfReport -Raw -Encoding UTF8 | ConvertFrom-Json
-        $selfOk = $selfRun.ExitCode -eq 0 -and $report.ok
+        $selfOk = $selfRun.ExitCode -eq 0 -and $report.ok -and $report.version -eq $version
     }
     Add-Result 'tray self-test' $selfOk "exit=$($selfRun.ExitCode)"
 
@@ -146,29 +153,36 @@ try {
     $uiOut = Join-Path $artifactBase 'ui-shots'
     [void](New-Item -ItemType Directory -Path $uiRoot, $uiOut -Force)
     $uiTask = "SilentUpdate-ReleaseSmoke-$PID"
-    $uiRun = Invoke-ProcessWithTimeout -FilePath $exe -Arguments @('--ui-smoke', $uiOut, '--test-root', $uiRoot, '--test-task', $uiTask) -TimeoutMilliseconds 90000
+    $uiArgs = @('--ui-smoke', $uiOut, '--test-root', $uiRoot, '--test-task', $uiTask)
+    if ($CheckWindowPaint) { $uiArgs += '--check-window-paint' }
+    $uiRun = Invoke-ProcessWithTimeout -FilePath $exe -Arguments $uiArgs -TimeoutMilliseconds 90000
     $uiReportPath = Join-Path $uiOut 'ui-smoke.json'
     $uiOk = $false
     $uiDetail = "exit=$($uiRun.ExitCode)"
     if ($uiRun.Exited -and (Test-Path -LiteralPath $uiReportPath)) {
         $uiReport = Get-Content -LiteralPath $uiReportPath -Raw -Encoding UTF8 | ConvertFrom-Json
         $pngs = @(Get-ChildItem -LiteralPath $uiOut -Filter '*.png')
-        $uiOk = $uiRun.ExitCode -eq 0 -and $uiReport.ok -and $uiReport.configSavePassed -and $pngs.Count -eq 8
-        $uiDetail = "pages=$($pngs.Count), configSave=$($uiReport.configSavePassed)"
+        $uiOk = $uiRun.ExitCode -eq 0 -and $uiReport.ok -and $uiReport.configSavePassed -and $pngs.Count -eq 10
+        if ($CheckWindowPaint -and -not $uiReport.windowPaint) { $uiOk = $false }
+        $uiDetail = "pages=$($pngs.Count), windowPaint=$($uiReport.windowPaint), scale=$($uiReport.scale), configSave=$($uiReport.configSavePassed) $($uiReport.error)"
     }
     Add-Result 'settings UI smoke test' $uiOk $uiDetail
 
     Write-Host "Running tray bootstrap, single-instance and autostart integration..."
-    $trayRoot = Join-Path $artifactBase 'tray-root'
+    $trayRoot = Join-Path ([IO.Path]::GetTempPath()) "SilentUpdate-Tray-$runId"
     $trayRuntime = Join-Path $trayRoot 'LocalAppData\SilentUpdate'
     $trayCommands = Join-Path $trayRoot 'LocalAppData\Microsoft\WindowsApps'
     $trayTask = "SilentUpdate-ReleaseTray-$PID"
     & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $projectRoot 'install.ps1') `
-        -RuntimeRoot $trayRuntime -CommandDirectory $trayCommands -TaskName $trayTask
+        -RuntimeRoot $trayRuntime -CommandDirectory $trayCommands -TaskName $trayTask -SkipStart
     $installOk = $LASTEXITCODE -eq 0
     $first = $null
     try {
-        $first = Start-Process -FilePath $exe -ArgumentList @('--tray', '--test-root', $trayRoot, '--test-task', $trayTask) -PassThru
+        if (-not $installOk) { throw 'Test deployment failed.' }
+        # Even on a machine already idle for hours, the test monitor must never install real packages.
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $trayRuntime 'scripts\silentupdate.ps1') pause | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to pause the isolated monitor.' }
+        $first = Start-Process -FilePath $exe -ArgumentList @('--tray', '--test-root', "`"$trayRoot`"", '--test-task', $trayTask) -PassThru
         $watch = [Diagnostics.Stopwatch]::StartNew()
         do {
             Start-Sleep -Milliseconds 500
@@ -213,12 +227,20 @@ try {
         if (Test-Path -LiteralPath $trayLog) {
             Copy-Item -LiteralPath $trayLog -Destination (Join-Path $artifactBase 'tray-integration.log') -Force
         }
+        $trayError = Join-Path $trayRuntime 'tray-error.log'
+        if (Test-Path -LiteralPath $trayError) {
+            Copy-Item -LiteralPath $trayError -Destination $artifactBase
+            Add-Result 'tray UI exceptions' $false 'See tray-error.log'
+        }
         if (Test-Path -LiteralPath (Join-Path $trayRuntime 'scripts\silentupdate.ps1')) {
             & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $trayRuntime 'scripts\silentupdate.ps1') uninstall | Out-Null
         }
         Remove-ItemProperty -Path 'HKCU:\Software\SilentUpdateTest' -Name 'SilentUpdate' -ErrorAction SilentlyContinue
         Get-ScheduledTask -TaskName $trayTask -ErrorAction SilentlyContinue | ForEach-Object {
             Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false -ErrorAction SilentlyContinue
+        }
+        if (-not $KeepArtifacts -and (Test-Path -LiteralPath $trayRoot)) {
+            Remove-Item -LiteralPath $trayRoot -Recurse -Force
         }
     }
 
@@ -231,7 +253,6 @@ try {
     }
 }
 catch {
-    $failed++
     Add-Result 'release test harness' $false $_.Exception.Message
 }
 

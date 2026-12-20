@@ -1,6 +1,6 @@
 @{
     RootModule        = 'SilentUpdate.psm1'
-    ModuleVersion     = '1.1.0'
+    ModuleVersion     = '2.0.0'
     GUID              = 'b84c4a30-8e18-4f50-a6c8-3dd12da54f6c'
     Author            = 'SilentUpdate'
     CompanyName       = 'SilentUpdate'

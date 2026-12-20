@@ -26,6 +26,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Verify tag matches VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: powershell
+        run: |
+          $version = (Get-Content -LiteralPath '.\VERSION' -Raw -Encoding UTF8).Trim()
+          $expectedTag = "v$version"
+          if ($env:GITHUB_REF_NAME -ne $expectedTag) {
+            throw "Tag $env:GITHUB_REF_NAME does not match VERSION ($version); expected $expectedTag."
+          }
+          $notes = Join-Path 'docs' "RELEASE_NOTES_v$version.md"
+          if (-not (Test-Path -LiteralPath $notes -PathType Leaf)) {
+            throw "Release notes file was not found: $notes"
+          }
+          Write-Host "Tag $($env:GITHUB_REF_NAME) matches VERSION $version; release notes: $notes"
+
       - name: Verify Windows toolchain
         shell: powershell
         run: |
@@ -76,6 +91,7 @@ jobs:
           }
 
       - name: Optional Authenticode signing rebuild
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: powershell
         env:
           SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
@@ -96,7 +112,7 @@ jobs:
             }
           }
           else {
-            Write-Host 'Signing secrets are not configured; uploading the explicitly reported unsigned development build.'
+            Write-Host 'Signing secrets are not configured; build-info.json will report NotSigned.'
           }
 
       - name: Upload release artifacts
@@ -105,7 +121,7 @@ jobs:
           name: SilentUpdate-${{ github.sha }}
           path: |
             dist/SilentUpdate.exe
-            dist/SilentUpdate-v1.1.0-win.zip
+            dist/SilentUpdate-v*-win.zip
             dist/SHA256SUMS.txt
             dist/build-info.json
           if-no-files-found: error
@@ -123,6 +139,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Verify tag, VERSION and release notes
+        shell: bash
+        run: |
+          version="$(tr -d '\r\n' < VERSION)"
+          expected_tag="v${version}"
+          if [ "${GITHUB_REF_NAME}" != "${expected_tag}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match VERSION (${version}); expected ${expected_tag}."
+            exit 1
+          fi
+          notes="docs/RELEASE_NOTES_v${version}.md"
+          if [ ! -f "${notes}" ]; then
+            echo "::error::Release notes file was not found: ${notes}"
+            exit 1
+          fi
+          echo "RELEASE_VERSION=${version}" >> "${GITHUB_ENV}"
+          echo "Tag ${GITHUB_REF_NAME} matches VERSION ${version}; release notes: ${notes}"
+
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -134,9 +167,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 && \
-            gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber || \
-            gh release create "${GITHUB_REF_NAME}" release-assets/* \
-              --verify-tag \
-              --title "SilentUpdate ${GITHUB_REF_NAME}" \
-              --notes-file docs/RELEASE_NOTES_v1.1.0.md
+          zip="release-assets/SilentUpdate-v${RELEASE_VERSION}-win.zip"
+          for asset in "release-assets/SilentUpdate.exe" "${zip}" "release-assets/SHA256SUMS.txt" "release-assets/build-info.json"; do
+            if [ ! -f "${asset}" ]; then
+              echo "::error::Missing release artifact: ${asset}"
+              exit 1
+            fi
+          done
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "::error::GitHub Release ${GITHUB_REF_NAME} already exists; refusing to overwrite CI artifacts."
+            exit 1
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            "release-assets/SilentUpdate.exe" \
+            "${zip}" \
+            "release-assets/SHA256SUMS.txt" \
+            "release-assets/build-info.json" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --title "SilentUpdate ${GITHUB_REF_NAME}" \
+            --notes-file "docs/RELEASE_NOTES_v${RELEASE_VERSION}.md"

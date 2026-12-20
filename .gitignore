@@ -10,3 +10,4 @@
 tests/artifacts/
 .tmp-*/
 /dist/
+/build/.stage/

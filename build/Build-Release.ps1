@@ -25,6 +25,12 @@ $psd1 = Get-Content -LiteralPath (Join-Path $projectRoot 'src\SilentUpdate\Silen
 if ($psd1 -notmatch ("ModuleVersion\s*=\s*'" + [regex]::Escape($version) + "'")) {
     throw "VERSION ($version) does not match SilentUpdate.psd1."
 }
+$releaseFiles = @('README.md', 'README.zh-CN.md', 'LICENSE', 'VERSION')
+foreach ($file in $releaseFiles) {
+    if (-not (Test-Path -LiteralPath (Join-Path $projectRoot $file) -PathType Leaf)) {
+        throw "Required release file was not found: $file"
+    }
+}
 
 $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $csc)) {
@@ -36,10 +42,8 @@ $payloadRoot = Join-Path $work 'payload'
 $releaseRoot = Join-Path $work 'release'
 $payloadZip = Join-Path $work 'SilentUpdate.Payload.zip'
 $iconPath = Join-Path $work 'SilentUpdate.ico'
-foreach ($dir in @($work, $OutputDirectory)) {
-    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
-    [void](New-Item -ItemType Directory -Path $dir -Force)
-}
+if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+[void](New-Item -ItemType Directory -Path $OutputDirectory -Force)
 [void](New-Item -ItemType Directory -Path $payloadRoot -Force)
 [void](New-Item -ItemType Directory -Path $releaseRoot -Force)
 
@@ -53,52 +57,45 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($payloadRoot, $payloadZip, [IO.Compression.CompressionLevel]::Optimal, $false)
 
 Add-Type -AssemblyName System.Drawing
-if (-not ('SilentUpdate.BuildIconNative' -as [type])) {
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-namespace SilentUpdate {
-    public static class BuildIconNative {
-        [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr hIcon);
-    }
+if (-not ('SilentUpdateTray.Brand' -as [type])) {
+    Add-Type -Path (Join-Path $projectRoot 'app\SilentUpdate.Tray\Brand.cs') -ReferencedAssemblies System.Drawing
 }
-'@
-}
-$bitmap = New-Object Drawing.Bitmap 64, 64, ([Drawing.Imaging.PixelFormat]::Format32bppArgb)
-$graphics = [Drawing.Graphics]::FromImage($bitmap)
+# ICO with a native-size PNG for each Windows shell scale.
+$sizes = @(16, 20, 24, 32, 40, 48, 64, 128, 256)
+$writer = [IO.BinaryWriter]::new([IO.File]::Create($iconPath))
 try {
-    $graphics.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
-    $graphics.Clear([Drawing.Color]::Transparent)
-    $bg = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(255, 22, 59, 54))
-    $graphics.FillEllipse($bg, 2, 2, 60, 60)
-    $ring = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(255, 35, 164, 119)), 4
-    $graphics.DrawEllipse($ring, 7, 7, 50, 50)
-    $white = New-Object Drawing.Pen ([Drawing.Color]::White, 6)
-    $white.StartCap = [Drawing.Drawing2D.LineCap]::Round
-    $white.EndCap = [Drawing.Drawing2D.LineCap]::Round
-    $white.LineJoin = [Drawing.Drawing2D.LineJoin]::Round
-    $graphics.DrawLine($white, 32, 17, 32, 39)
-    $graphics.DrawLine($white, 32, 39, 22, 29)
-    $graphics.DrawLine($white, 32, 39, 42, 29)
-    $graphics.DrawLine($white, 20, 48, 44, 48)
-    $hicon = $bitmap.GetHicon()
-    try {
-        $icon = [Drawing.Icon]::FromHandle($hicon)
-        $stream = [IO.File]::Create($iconPath)
-        try { $icon.Save($stream) } finally { $stream.Dispose(); $icon.Dispose() }
+    $writer.Write([uint16]0)
+    $writer.Write([uint16]1)
+    $writer.Write([uint16]$sizes.Count)
+    $offset = 6 + 16 * $sizes.Count
+    $images = foreach ($size in $sizes) {
+        $bitmap = [Drawing.Bitmap]::new($size, $size)
+        $graphics = [Drawing.Graphics]::FromImage($bitmap)
+        $stream = [IO.MemoryStream]::new()
+        try {
+            [SilentUpdateTray.Brand]::Draw($graphics, 0, 0, $size)
+            $bitmap.Save($stream, [Drawing.Imaging.ImageFormat]::Png)
+            $writer.Write([byte]($size % 256))
+            $writer.Write([byte]($size % 256))
+            $writer.Write([uint16]0)
+            $writer.Write([uint16]1)
+            $writer.Write([uint16]32)
+            $writer.Write([int]$stream.Length)
+            $writer.Write([int]$offset)
+            $offset += $stream.Length
+            ,$stream.ToArray()
+        }
+        finally { $stream.Dispose(); $graphics.Dispose(); $bitmap.Dispose() }
     }
-    finally { [SilentUpdate.BuildIconNative]::DestroyIcon($hicon) | Out-Null }
+    foreach ($image in $images) { $writer.Write([byte[]]$image) }
 }
-finally {
-    $graphics.Dispose()
-    $bitmap.Dispose()
-}
+finally { $writer.Dispose() }
 
 $sourceFiles = @(Get-ChildItem -LiteralPath (Join-Path $projectRoot 'app\SilentUpdate.Tray') -Filter '*.cs' -File | Sort-Object Name | ForEach-Object { $_.FullName })
 $exePath = Join-Path $OutputDirectory 'SilentUpdate.exe'
 $compilerArgs = New-Object 'System.Collections.Generic.List[string]'
 foreach ($arg in @(
-    '/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/debug-', '/checked-',
+    '/nologo', '/codepage:65001', '/target:winexe', '/platform:anycpu', '/optimize+', '/debug-', '/checked-',
     "/win32icon:$iconPath",
     "/win32manifest:$(Join-Path $projectRoot 'app\SilentUpdate.Tray\app.manifest')",
     "/resource:$payloadZip,SilentUpdate.Payload.zip",
@@ -160,8 +157,13 @@ elseif ($RequireSignature) {
 $exeMotw = Remove-TrustedMotw -Path $exePath -AllowedRoot $OutputDirectory
 
 Copy-Item -LiteralPath $exePath -Destination (Join-Path $releaseRoot 'SilentUpdate.exe') -Force
-foreach ($file in @('README.md', 'LICENSE', 'VERSION')) {
+foreach ($file in $releaseFiles) {
     Copy-Item -LiteralPath (Join-Path $projectRoot $file) -Destination (Join-Path $releaseRoot $file) -Force
+}
+$releaseDocs = Join-Path $releaseRoot 'docs'
+[void](New-Item -ItemType Directory -Path $releaseDocs)
+foreach ($item in @('images', 'ARCHITECTURE.md', 'TEST_REPORT.md')) {
+    Copy-Item -LiteralPath (Join-Path $projectRoot "docs\$item") -Destination $releaseDocs -Recurse
 }
 $archivePath = Join-Path $OutputDirectory "SilentUpdate-v$version-win.zip"
 if (Test-Path -LiteralPath $archivePath) { Remove-Item -LiteralPath $archivePath -Force }
@@ -173,6 +175,11 @@ $verifyRoot = Join-Path $work 'verify-extract'
 [IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $verifyRoot)
 $verifiedExe = Join-Path $verifyRoot 'SilentUpdate.exe'
 if (-not (Test-Path -LiteralPath $verifiedExe)) { throw 'Release archive verification failed: SilentUpdate.exe is missing.' }
+foreach ($requiredFile in ($releaseFiles + @('docs\images\01-overview.png', 'docs\images\mark.png'))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $verifyRoot $requiredFile) -PathType Leaf)) {
+        throw "Release archive verification failed: $requiredFile is missing."
+    }
+}
 if ((Get-FileHash -LiteralPath $verifiedExe -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash) {
     throw 'Release archive verification failed: extracted EXE hash differs from dist EXE.'
 }
@@ -190,10 +197,10 @@ $info = [pscustomobject]@{
     product = 'SilentUpdate'
     version = $version
     builtAtUtc = [DateTime]::UtcNow.ToString('o')
-    executable = $exePath
+    executable = (Split-Path -Leaf $exePath)
     executableBytes = (Get-Item -LiteralPath $exePath).Length
     payloadBytes = (Get-Item -LiteralPath $payloadZip).Length
-    archive = $archivePath
+    archive = (Split-Path -Leaf $archivePath)
     archiveBytes = (Get-Item -LiteralPath $archivePath).Length
     sha256 = $hashLines.ToArray()
     motw = [pscustomobject]@{
