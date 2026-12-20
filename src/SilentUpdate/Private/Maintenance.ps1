@@ -60,7 +60,7 @@ function Update-SUQueueItemAfterFailure {
     $nextEligible = $null
     $exhausted = $false
     if ($attemptsToday -ge $maxAttempts) {
-        $tomorrow = (Get-Date).Date.AddDays(1).AddMinutes(5)
+        $tomorrow = $NowUtc.ToLocalTime().Date.AddDays(1).AddMinutes(5)
         $nextEligible = $tomorrow.ToUniversalTime().ToString('o')
         $exhausted = $true
     }
@@ -101,9 +101,19 @@ function Get-SUQueueDecision {
     $queue = @($State.queue | Where-Object { $null -ne $_ })
     $due = New-Object 'System.Collections.Generic.List[object]'
     $notDue = New-Object 'System.Collections.Generic.List[object]'
+    $maxAttemptsPerDay = [int]$Config.schedule.retry.maxAttemptsPerDay
     foreach ($item in $queue) {
+        $attemptDateProp = $item.PSObject.Properties['AttemptDate']
+        $attemptsTodayProp = $item.PSObject.Properties['AttemptsToday']
+        $attemptDate = if ($null -ne $attemptDateProp) { [string]$attemptDateProp.Value } else { '' }
+        $attemptsToday = if ($null -ne $attemptsTodayProp -and $null -ne $attemptsTodayProp.Value) { [int]$attemptsTodayProp.Value } else { 0 }
+        $dailyCapReached = ($maxAttemptsPerDay -gt 0 -and $attemptDate -eq $today -and $attemptsToday -ge $maxAttemptsPerDay)
         $eligibleAt = ConvertTo-SUUtcDate -Value $item.NextEligibleAtUtc
         $isPending = ([string]$item.Status -eq 'pending')
+        if ($dailyCapReached) {
+            $notDue.Add($item)
+            continue
+        }
         if ($Manual -or $isPending -or $null -eq $eligibleAt -or $eligibleAt -le $now) {
             $due.Add($item)
         }
@@ -117,6 +127,39 @@ function Get-SUQueueDecision {
 
     $reason = if ($queue.Count -gt 0) { 'retry_cooldown' } elseif ($null -ne $nextDiscovery -and $nextDiscovery -gt $now) { 'discovery_cooldown' } else { 'daily_limit' }
     return [pscustomobject]@{ Type = 'none'; Queue = @(); NotDue = @($queue); Reason = $reason }
+}
+
+function Set-SUMaintenanceActivePackageState {
+    param(
+        [Parameter(Mandatory = $true)][object]$Item,
+        [string]$RunId
+    )
+    [void](Update-SUState -Mutate {
+        param($s)
+        $s.phase = 'maintaining'
+        $s.activePackage = [pscustomobject]@{
+            Id = $Item.Id; Name = $Item.Name; FromVersion = $Item.FromVersion
+            ToVersion = $Item.ToVersion; RunId = $RunId; StartedAtUtc = Get-SUNowUtcString
+        }
+    })
+}
+
+function Set-SUMaintenancePackageEndedState {
+    param(
+        [string]$ItemId,
+        [object]$RemainingItem
+    )
+    [void](Update-SUState -Mutate {
+        param($s)
+        $s.activePackage = $null
+        $preserved = @($s.queue | Where-Object { $null -ne $_ -and [string]$_.Id -ne $ItemId })
+        if ($null -ne $RemainingItem) {
+            $s.queue = @($preserved + @($RemainingItem))
+        }
+        else {
+            $s.queue = @($preserved)
+        }
+    })
 }
 
 function Invoke-SUQueue {
@@ -155,6 +198,16 @@ function Invoke-SUQueue {
     }
     $onStartHook = if ($Hooks.ContainsKey('OnPackageStart')) { $Hooks.OnPackageStart } else { $null }
     $onEndHook = if ($Hooks.ContainsKey('OnPackageEnd')) { $Hooks.OnPackageEnd } else { $null }
+    $getNowHook = if ($Hooks.ContainsKey('GetNow')) { $Hooks.GetNow } else {
+        { Get-Date }
+    }
+
+    $maxPackagesPerRun = 0
+    if ($null -ne $Config -and $null -ne $Config.schedule -and $null -ne $Config.schedule.PSObject.Properties['maxPackagesPerRun'] -and $null -ne $Config.schedule.maxPackagesPerRun) {
+        $maxPackagesPerRun = [int]$Config.schedule.maxPackagesPerRun
+    }
+    $maxAttemptsPerDay = [int]$Config.schedule.retry.maxAttemptsPerDay
+    $skippedExhausted = $false
 
     while ($pending.Count -gt 0) {
         $control = & $getControlHook $root
@@ -167,6 +220,57 @@ function Invoke-SUQueue {
         if (-not $Manual -and $null -ne $control -and $control.manualPaused) {
             return [pscustomobject]@{
                 Outcome = 'interrupted'; Reason = 'pause_requested'; Reasons = @('pause_requested'); Queue = @($deferred.ToArray()) + @($pending.ToArray())
+                Results = @($results.ToArray()); Processed = $processed; Succeeded = $succeeded; Failed = $failed
+            }
+        }
+        if (-not $Manual) {
+            $nowLocal = & $getNowHook
+            if (-not (Test-SUScheduleWindow -Config $Config -Time $nowLocal)) {
+                return [pscustomobject]@{
+                    Outcome = 'interrupted'; Reason = 'outside_window'; Reasons = @('outside_window'); Queue = @($deferred.ToArray()) + @($pending.ToArray())
+                    Results = @($results.ToArray()); Processed = $processed; Succeeded = $succeeded; Failed = $failed
+                }
+            }
+        }
+
+        $candidate = $pending[0]
+        $filterReason = $null
+        if ($Hooks.ContainsKey('TestPackageFilter')) {
+            $filterReason = & $Hooks.TestPackageFilter $Config ([string]$candidate.Id) ([string]$candidate.Name) ([string]$candidate.Source)
+        }
+        else {
+            $filterReason = Test-SUPackageFilter -Config $Config -Id $candidate.Id -Name $candidate.Name -Source $candidate.Source
+        }
+        if ($null -ne $filterReason -and -not [string]::IsNullOrWhiteSpace([string]$filterReason)) {
+            $pending.RemoveAt(0)
+            $filterCode = [string]$filterReason
+            $filterText = Get-SUText "reason.$filterCode"
+            if ([string]::IsNullOrEmpty($filterText)) { $filterText = $filterCode }
+            Write-SULog -Event 'candidate_skipped' -Config $Config -Data @{
+                run_id = $RunId; package_id = $candidate.Id; reason_code = $filterCode
+            }
+            Add-SUSkippedHistoryEntries -Skipped @([pscustomobject]@{
+                Id = $candidate.Id; Name = $candidate.Name; Source = $candidate.Source
+                Version = $candidate.FromVersion; Available = $candidate.ToVersion
+                ReasonCode = $filterCode; Reason = $filterText
+            }) -RunId $RunId -Trigger $Trigger -Config $Config
+            continue
+        }
+
+        $candidateDateProp = $candidate.PSObject.Properties['AttemptDate']
+        $candidateAttemptsProp = $candidate.PSObject.Properties['AttemptsToday']
+        $candidateDate = if ($null -ne $candidateDateProp) { [string]$candidateDateProp.Value } else { '' }
+        $candidateAttempts = if ($null -ne $candidateAttemptsProp -and $null -ne $candidateAttemptsProp.Value) { [int]$candidateAttemptsProp.Value } else { 0 }
+        if ($maxAttemptsPerDay -gt 0 -and $candidateDate -eq (Get-SULocalDateText) -and $candidateAttempts -ge $maxAttemptsPerDay) {
+            $pending.RemoveAt(0)
+            [void]$deferred.Add($candidate)
+            $skippedExhausted = $true
+            continue
+        }
+
+        if ($maxPackagesPerRun -gt 0 -and $processed -ge $maxPackagesPerRun) {
+            return [pscustomobject]@{
+                Outcome = 'interrupted'; Reason = 'batch_limit'; Reasons = @('batch_limit'); Queue = @($deferred.ToArray()) + @($pending.ToArray())
                 Results = @($results.ToArray()); Processed = $processed; Succeeded = $succeeded; Failed = $failed
             }
         }
@@ -185,6 +289,29 @@ function Invoke-SUQueue {
             return [pscustomobject]@{
                 Outcome = 'blocked'; Reason = @($reasons)[0]; Reasons = @($reasons); Queue = @($deferred.ToArray()) + @($pending.ToArray())
                 Results = @($results.ToArray()); Processed = $processed; Succeeded = $succeeded; Failed = $failed
+            }
+        }
+
+        $controlBeforeStart = & $getControlHook $root
+        if ($null -ne $controlBeforeStart -and $controlBeforeStart.stopRequested) {
+            return [pscustomobject]@{
+                Outcome = 'interrupted'; Reason = 'stop_requested'; Reasons = @('stop_requested'); Queue = @($deferred.ToArray()) + @($pending.ToArray())
+                Results = @($results.ToArray()); Processed = $processed; Succeeded = $succeeded; Failed = $failed
+            }
+        }
+        if (-not $Manual -and $null -ne $controlBeforeStart -and $controlBeforeStart.manualPaused) {
+            return [pscustomobject]@{
+                Outcome = 'interrupted'; Reason = 'pause_requested'; Reasons = @('pause_requested'); Queue = @($deferred.ToArray()) + @($pending.ToArray())
+                Results = @($results.ToArray()); Processed = $processed; Succeeded = $succeeded; Failed = $failed
+            }
+        }
+        if (-not $Manual) {
+            $nowBeforeStart = & $getNowHook
+            if (-not (Test-SUScheduleWindow -Config $Config -Time $nowBeforeStart)) {
+                return [pscustomobject]@{
+                    Outcome = 'interrupted'; Reason = 'outside_window'; Reasons = @('outside_window'); Queue = @($deferred.ToArray()) + @($pending.ToArray())
+                    Results = @($results.ToArray()); Processed = $processed; Succeeded = $succeeded; Failed = $failed
+                }
             }
         }
 
@@ -299,7 +426,7 @@ function Invoke-SUQueue {
             $controlAfter = & $getControlHook $root
             if ($null -ne $controlAfter -and $controlAfter.stopRequested) { $interruptReason = 'stop_requested' }
             elseif ($null -ne $controlAfter -and $controlAfter.manualPaused) { $interruptReason = 'pause_requested' }
-            else {
+            elseif ([bool]$Config.safety.requireIdle) {
                 $idleAfter = & $getIdleHook
                 if ($null -eq $idleAfter -or [double]$idleAfter -lt $idleThresholdSeconds) { $interruptReason = 'user_active' }
             }
@@ -311,6 +438,14 @@ function Invoke-SUQueue {
                 Queue = @($deferred.ToArray()) + @($pending.ToArray()); Results = @($results.ToArray())
                 Processed = $processed; Succeeded = $succeeded; Failed = $failed
             }
+        }
+    }
+
+    if ($processed -eq 0 -and $skippedExhausted -and $results.Count -eq 0) {
+        return [pscustomobject]@{
+            Outcome = 'interrupted'; Reason = 'daily_limit'; Reasons = @('daily_limit')
+            Queue = @($deferred.ToArray()); Results = @($results.ToArray())
+            Processed = $processed; Succeeded = $succeeded; Failed = $failed
         }
     }
 
@@ -364,10 +499,10 @@ function Update-SUMaintenancePauseState {
         [object]$Config,
         [string]$Phase = 'blocked'
     )
-    $previousReasons = @()
+    $before = Read-SUState
+    $previousReasons = @($before.lastPauseReasons | Where-Object { $null -ne $_ })
     $state = Update-SUState -Mutate {
         param($s)
-        $script:SUPreviousPauseReasons = @($s.lastPauseReasons)
         $s.phase = $Phase
         $s.lastPauseReasons = @($Reasons)
         if ($null -ne $Snapshot) {
@@ -386,11 +521,10 @@ function Update-SUMaintenancePauseState {
             }
         }
     }
-    $previousReasons = @($script:SUPreviousPauseReasons)
     $previousKey = ($previousReasons | Sort-Object) -join '|'
     $currentKey = (@($Reasons) | Sort-Object) -join '|'
     if ($previousKey -ne $currentKey) {
-        Write-SULog -Event $(if ($Phase -eq 'paused') { 'maintenance_paused' } else { 'maintenance_paused' }) -Config $Config -Data @{
+        Write-SULog -Event 'maintenance_paused' -Config $Config -Data @{
             reasons = (@($Reasons) -join ','); message = (Get-SUReasonText -Reasons @($Reasons))
         }
     }
@@ -420,10 +554,19 @@ function Invoke-SUMaintenance {
     try {
         $control = Read-SUControl
         if ($control.stopRequested) {
-            return [pscustomobject]@{ RunId = $runId; Outcome = 'paused'; Reason = 'stop_requested'; Reasons = @('stop_requested'); Processed = 0; Succeeded = 0; Failed = 0; Pending = @((Read-SUState).queue).Count }
+            [void](Update-SUState -Mutate { param($s) $s.phase = 'stopping'; $s.lastPauseReasons = @('stop_requested') })
+            $pendingCount = @((Read-SUState).queue | Where-Object { $null -ne $_ }).Count
+            return [pscustomobject]@{ RunId = $runId; Outcome = 'paused'; Reason = 'stop_requested'; Reasons = @('stop_requested'); Processed = 0; Succeeded = 0; Failed = 0; Pending = $pendingCount }
         }
         if ($control.manualPaused -and -not $manual) {
-            return [pscustomobject]@{ RunId = $runId; Outcome = 'paused'; Reason = 'manual_paused'; Reasons = @('manual_paused'); Processed = 0; Succeeded = 0; Failed = 0; Pending = @((Read-SUState).queue).Count }
+            [void](Update-SUMaintenancePauseState -Reasons @('manual_paused') -Snapshot $null -Config $Config -Phase 'paused')
+            $pendingCount = @((Read-SUState).queue | Where-Object { $null -ne $_ }).Count
+            return [pscustomobject]@{ RunId = $runId; Outcome = 'paused'; Reason = 'manual_paused'; Reasons = @('manual_paused'); Processed = 0; Succeeded = 0; Failed = 0; Pending = $pendingCount }
+        }
+        if (-not $manual -and -not (Test-SUScheduleWindow -Config $Config)) {
+            [void](Update-SUMaintenancePauseState -Reasons @('outside_window') -Snapshot $null -Config $Config -Phase 'paused')
+            $pendingCount = @((Read-SUState).queue | Where-Object { $null -ne $_ }).Count
+            return [pscustomobject]@{ RunId = $runId; Outcome = 'paused'; Reason = 'outside_window'; Reasons = @('outside_window'); Processed = 0; Succeeded = 0; Failed = 0; Pending = $pendingCount }
         }
 
         $state = Read-SUState
@@ -431,6 +574,13 @@ function Invoke-SUMaintenance {
             $stillAlive = Get-Process -Id ([int]$state.orphanProcess.processId) -ErrorAction SilentlyContinue
             if ($null -eq $stillAlive) {
                 $state = Update-SUState -Mutate { param($s) $s.orphanProcess = $null }
+            }
+            else {
+                # A timeout never gives another installer permission to start, even in manual mode.
+                return [pscustomobject]@{
+                    RunId = $runId; Outcome = 'blocked'; Reason = 'package_timeout'; Reasons = @('package_timeout')
+                    Processed = 0; Succeeded = 0; Failed = 0; Pending = @($state.queue).Count
+                }
             }
         }
         $decision = Get-SUQueueDecision -State $state -Config $Config -Manual:$manual
@@ -459,6 +609,14 @@ function Invoke-SUMaintenance {
         $queueToRun = @()
         $notDue = @()
         if ($decision.Type -eq 'full') {
+            if (-not $manual -and -not (Test-SUScheduleWindow -Config $Config)) {
+                [void](Update-SUMaintenancePauseState -Reasons @('outside_window') -Snapshot $null -Config $Config -Phase 'paused')
+                $pendingCount = @((Read-SUState).queue | Where-Object { $null -ne $_ }).Count
+                return [pscustomobject]@{
+                    RunId = $runId; Outcome = 'paused'; Reason = 'outside_window'; Reasons = @('outside_window')
+                    Processed = 0; Succeeded = 0; Failed = 0; Pending = $pendingCount
+                }
+            }
             Write-SULog -Event 'discovery_started' -Config $Config -Data @{ run_id = $runId }
             $plan = Get-SUUpgradePlan -Config $Config -RootPath $RootPath
             if (-not $plan.DiscoverySucceeded) {
@@ -531,14 +689,7 @@ function Invoke-SUMaintenance {
         $hooks = @{
             OnPackageStart = {
                 param($queueItem, $activeRunId)
-                [void](Update-SUState -Mutate {
-                    param($s)
-                    $s.phase = 'maintaining'
-                    $s.activePackage = [pscustomobject]@{
-                        Id = $queueItem.Id; Name = $queueItem.Name; FromVersion = $queueItem.FromVersion
-                        ToVersion = $queueItem.ToVersion; RunId = $activeRunId; StartedAtUtc = Get-SUNowUtcString
-                    }
-                })
+                Set-SUMaintenanceActivePackageState -Item $queueItem -RunId $activeRunId
             }.GetNewClosure()
             OnPackageEnd = {
                 param($queueItem, $packageResult)
@@ -546,25 +697,14 @@ function Invoke-SUMaintenance {
                 if ($null -ne $packageResult -and [string]$packageResult.Status -ne 'success') {
                     $remainingItem = Update-SUQueueItemAfterFailure -Item (Copy-SUQueueItem -Item $queueItem) -Result $packageResult -Config $Config
                 }
-                [void](Update-SUState -Mutate {
-                    param($s)
-                    $s.activePackage = $null
-                    $preserved = @($s.queue | Where-Object { $null -ne $_ -and [string]$_.Id -ne [string]$queueItem.Id })
-                    if ($null -ne $remainingItem) {
-                        $s.queue = @($preserved + @($remainingItem))
-                    }
-                    else {
-                        $s.queue = @($preserved)
-                    }
-                })
+                Set-SUMaintenancePackageEndedState -ItemId ([string]$queueItem.Id) -RemainingItem $remainingItem
             }.GetNewClosure()
         }
 
         $queueResult = Invoke-SUQueue -Config $Config -Queue $queueToRun -RunId $runId -Trigger $Trigger -Manual:$manual -Hooks $hooks
         $ended = Get-SUNowUtcString
-        $combinedQueue = @($queueResult.Queue) + @($notDue)
+        $combinedQueue = @($queueResult.Queue | Where-Object { $null -ne $_ }) + @($notDue | Where-Object { $null -ne $_ })
         $outcome = [string]$queueResult.Outcome
-        $pauseReasons = if ($outcome -eq 'blocked') { @($queueResult.Reasons) } elseif ($outcome -eq 'interrupted' -and $queueResult.Reason -ne 'user_active') { @($queueResult.Reason) } else { @() }
         $summary = [pscustomobject]@{
             RunId = $runId; Trigger = $Trigger; StartedAtUtc = $runStarted; EndedAtUtc = $ended
             Outcome = $outcome; Processed = [int]$queueResult.Processed; Succeeded = [int]$queueResult.Succeeded
@@ -582,7 +722,7 @@ function Invoke-SUMaintenance {
                 $s.lastPauseReasons = @($queueResult.Reasons)
             }
             elseif ($outcome -eq 'interrupted') {
-                $s.phase = 'interrupted'
+                $s.phase = if ([string]$queueResult.Reason -eq 'outside_window') { 'paused' } else { 'interrupted' }
                 $s.lastPauseReasons = @($queueResult.Reasons)
             }
             else {

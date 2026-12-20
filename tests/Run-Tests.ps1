@@ -379,6 +379,16 @@ Invoke-Test 'Installation is idempotent and deployed uninstall removes task, shi
         Assert-True (-not [bool]$task.Settings.IdleSettings.StopOnIdleEnd) 'Task must not stop when the user resumes activity.'
         Assert-True (-not [bool]$task.Settings.RunOnlyIfIdle) 'Task must run regardless of Task Scheduler idle heuristics.'
         Assert-True (Test-Path -LiteralPath $first.CommandPath) 'CLI shim was not written.'
+        $foreignRoot = Join-Path $tempBase 'other-deployment'
+        Assert-True (-not (Test-SUMonitorTaskOwner -Task $task -RuntimeRoot $foreignRoot)) 'Task was accepted for the wrong runtime.'
+        $collision = $false
+        try {
+            Install-SUDeployment -SourceRoot $projectRoot -RuntimeRoot $foreignRoot -CommandDirectory $bin -TaskName $taskName -SkipStart | Out-Null
+        }
+        catch { $collision = $_.Exception.Message -like '*unrelated scheduled task*' }
+        Assert-True ($collision -and -not (Test-Path $foreignRoot)) 'A task name collision was not rejected before installation.'
+        & (Join-Path $runtime 'scripts\set-monitor.ps1') disable
+        Assert-True ((Get-ScheduledTask -TaskName $taskName -TaskPath '\').State -eq 'Disabled') 'The matching task was not disabled.'
 
         Initialize-SUEnvironment -RootPath $runtime
         $runtimeConfig = Read-SUConfig
@@ -414,6 +424,13 @@ Invoke-Test 'Installation is idempotent and deployed uninstall removes task, shi
         Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue | ForEach-Object {
             Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false -ErrorAction SilentlyContinue
         }
+    }
+}
+
+foreach ($suite in 'Policy','Cli','Winget','Upgrade','Validator') {
+    Invoke-Test "$suite regression tests" {
+        & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "Test-$suite.ps1")
+        Assert-True ($LASTEXITCODE -eq 0) "$suite suite failed with $LASTEXITCODE"
     }
 }
 

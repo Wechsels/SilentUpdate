@@ -9,13 +9,37 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+if ($env:SILENTUPDATE_UTF8 -eq '1') {
+    try {
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    }
+    catch { }
+}
+
+if ([string]::IsNullOrWhiteSpace($Command) -or $Command -ieq 'help') {
+    $forwarded = @($CommandArguments)
+    if ($forwarded.Count -gt 0) {
+        $firstArgument = [string]$forwarded[0]
+        if (@('--help', '-h', '-help', '--version') -contains $firstArgument.ToLowerInvariant()) {
+            $Command = $firstArgument
+            $CommandArguments = @($forwarded | Select-Object -Skip 1)
+        }
+    }
+}
+
 $root = Split-Path -Parent $PSScriptRoot
 $modulePath = Join-Path $root 'modules\SilentUpdate\SilentUpdate.psd1'
+if (-not (Test-Path -LiteralPath $modulePath)) {
+    $sourceModulePath = Join-Path $root 'src\SilentUpdate\SilentUpdate.psd1'
+    if (Test-Path -LiteralPath $sourceModulePath) {
+        $modulePath = $sourceModulePath
+    }
+}
 
 try {
     Import-Module -Name $modulePath -Force -ErrorAction Stop
     Initialize-SUEnvironment -RootPath $root
-    $exitCode = Invoke-SUCommand -Name $Command -Arguments $CommandArguments
+    $exitCode = Invoke-SUCommand -Name $Command -Arguments @($CommandArguments)
     exit ([int]$exitCode)
 }
 catch {

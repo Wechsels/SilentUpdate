@@ -23,6 +23,10 @@ function Register-SUMonitorTask {
         -MultipleInstances IgnoreNew
     $principal = New-ScheduledTaskPrincipal -UserId $UserId -LogonType Interactive -RunLevel Limited
 
+    $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
+    if ($existing -and -not (Test-SUMonitorTaskOwner -Task $existing -RuntimeRoot $root)) {
+        throw "Refusing to overwrite an unrelated scheduled task: $TaskName"
+    }
     Register-ScheduledTask -TaskName $TaskName -TaskPath '\' -Action $action `
         -Trigger @($logonTrigger, $repeatTrigger) -Settings $settings -Principal $principal `
         -Description 'SilentUpdate background monitor. Runs with limited user rights and no visible window.' `
@@ -69,6 +73,14 @@ function Get-SUTaskStatus {
     }
 }
 
+function Test-SUMonitorTaskOwner {
+    param([object]$Task, [string]$RuntimeRoot)
+    $expected = [IO.Path]::GetFullPath((Join-Path $RuntimeRoot 'scripts\start-hidden.vbs'))
+    $actions = @($Task.Actions)
+    return ($actions.Count -eq 1 -and [string]$actions[0].Execute -eq (Join-Path $env:SystemRoot 'System32\wscript.exe') -and
+        ([string]$actions[0].Arguments).Trim() -eq "//B //Nologo `"$expected`"")
+}
+
 function Unregister-SUMonitorTask {
     param(
         [Parameter(Mandatory = $true)][string]$TaskName,
@@ -81,9 +93,7 @@ function Unregister-SUMonitorTask {
     foreach ($task in $tasks) {
         $belongs = $true
         if (-not [string]::IsNullOrWhiteSpace($RuntimeRoot)) {
-            $expected = [IO.Path]::GetFullPath((Join-Path (Join-Path $RuntimeRoot 'scripts') 'start-hidden.vbs'))
-            $actions = @($task.Actions | ForEach-Object { ([string]$_.Execute + ' ' + [string]$_.Arguments) })
-            $belongs = (($actions -join ' ') -like "*$expected*")
+            $belongs = Test-SUMonitorTaskOwner -Task $task -RuntimeRoot $RuntimeRoot
         }
         if ($belongs) {
             Unregister-ScheduledTask -TaskName $task.TaskName -TaskPath $task.TaskPath -Confirm:$false -ErrorAction Stop

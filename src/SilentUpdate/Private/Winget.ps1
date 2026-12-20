@@ -53,8 +53,25 @@ function Invoke-SUProcessCapture {
     $argumentString = ConvertTo-SUArgumentString -Arguments $Arguments
     $process = $null
     try {
-        $process = Start-Process -FilePath $FilePath -ArgumentList $argumentString -WindowStyle Hidden -PassThru `
-            -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath -ErrorAction Stop
+        try {
+            $process = Start-Process -FilePath $FilePath -ArgumentList $argumentString -WindowStyle Hidden -PassThru `
+                -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath -ErrorAction Stop
+        }
+        catch {
+            $startError = $_.Exception.Message
+            Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
+            return [pscustomobject]@{
+                ExitCode       = $null
+                StdOut         = ''
+                StdErr         = $startError
+                Combined       = $startError
+                TimedOut       = $false
+                ProcessId      = $null
+                LeakingProcess = $false
+                Error          = $startError
+            }
+        }
+        try { [void]$process.Handle } catch { }
         $timedOut = $false
         $watch = [Diagnostics.Stopwatch]::StartNew()
         while (-not $process.HasExited) {
@@ -71,25 +88,38 @@ function Invoke-SUProcessCapture {
         $stdout = Read-SUTextFileAuto -Path $stdoutPath
         $stderr = Read-SUTextFileAuto -Path $stderrPath
         $exitCode = $null
+        $exitCodeError = $null
         if (-not $timedOut) {
-            try { $exitCode = [int]$process.ExitCode } catch { }
+            try {
+                $rawExitCode = $process.ExitCode
+                if ($null -ne $rawExitCode) { $exitCode = [int]$rawExitCode }
+                else { $exitCodeError = 'exit_code_unavailable' }
+            }
+            catch {
+                $exitCodeError = $_.Exception.Message
+            }
         }
+        $captureError = $exitCodeError
+        if ([string]::IsNullOrEmpty($captureError) -and $timedOut) { $captureError = $null }
         return [pscustomobject]@{
-            ExitCode      = $exitCode
-            StdOut        = $stdout
-            StdErr        = $stderr
-            Combined      = ($stdout + "`n" + $stderr).Trim()
-            TimedOut      = $timedOut
-            ProcessId     = $process.Id
+            ExitCode       = $exitCode
+            StdOut         = $stdout
+            StdErr         = $stderr
+            Combined       = ($stdout + "`n" + $stderr).Trim()
+            TimedOut       = $timedOut
+            ProcessId      = $process.Id
             LeakingProcess = $timedOut
+            Error          = $captureError
         }
     }
     finally {
-        if ($null -ne $process -and -not $process.HasExited) {
-            # The caller receives the PID; discovery captures are never force-killed.
-        }
-        if ($null -ne $process -and $process.HasExited) {
-            Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
+        if ($null -ne $process) {
+            $hasExited = $true
+            try { $hasExited = [bool]$process.HasExited } catch { }
+            if ($hasExited) {
+                Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
+            }
+            $process.Dispose()
         }
     }
 }
@@ -102,32 +132,76 @@ function Get-SUWingetExecutable {
     return $command.Source
 }
 
+function Get-SUConfigPropertyValue {
+    param(
+        [object]$Object,
+        [Parameter(Mandatory = $true)][string]$Name,
+        [object]$Default = $null
+    )
+    if ($null -eq $Object) { return $Default }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name)) { return $Object[$Name] }
+        return $Default
+    }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -ne $property) { return $property.Value }
+    return $Default
+}
+
+function Test-SUConfigPropertyExists {
+    param(
+        [object]$Object,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+    if ($null -eq $Object) { return $false }
+    if ($Object -is [System.Collections.IDictionary]) {
+        return [bool]$Object.Contains($Name)
+    }
+    return ($null -ne $Object.PSObject.Properties[$Name])
+}
+
 function ConvertFrom-SUWingetUpgradeOutput {
     param([AllowEmptyString()][string]$Text)
 
     $packages = New-Object 'System.Collections.Generic.List[object]'
     if ([string]::IsNullOrWhiteSpace($Text)) { return @() }
-    $lines = $Text -split "`r?`n"
+
+    $normalized = [string]$Text
+    $normalized = $normalized -replace '\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)', ''
+    $normalized = $normalized -replace '\x1B\[[0-9;?]*[ -/]*[@-~]', ''
+    $normalized = $normalized -replace '\x1B[@-_]', ''
+    $normalized = $normalized -replace '\uFEFF', ''
+    while ($normalized -match '[^\r\n\x08]\x08') {
+        $normalized = $normalized -replace '[^\r\n\x08]\x08', ''
+    }
+    $normalized = $normalized -replace '\x08', ''
+    $normalized = $normalized -replace "`t", '    '
+    $lines = $normalized -split "[\r\n]+"
+
     $inTable = $false
-    $pattern = '^(?<name>.+?)\s+(?<id>[A-Za-z0-9][A-Za-z0-9_.+\-]*(?:\.[A-Za-z0-9_.+\-]+)+)\s+(?<version>\S+)\s+(?<available>\S+)\s*$'
+    $headerPattern = '^(?i)(?:Name|\u540D\u79F0|\u540D\u7A31)\s+(?:Id|ID)\s+(?:Version|\u7248\u672C)\s+(?:Available|\u53EF\u7528(?:\u7248\u672C|\u66F4\u65B0)?)(?:\s+(?:Source|\u6E90|\u4F86\u6E90|\u6765\u6E90))?\s*$'
+    $idPart = '[A-Za-z0-9][A-Za-z0-9_.+\-]*(?:\.[A-Za-z0-9_.+\-]+)+'
+    $rowPattern = '^(?<name>.+?)\s+(?<id>' + $idPart + ')\s+(?<version>\S+)\s+(?<available>\S+)(?:\s+(?<source>\S+))?\s*$'
     foreach ($rawLine in $lines) {
-        $line = $rawLine.TrimEnd()
-        if (-not $inTable) {
-            if ($line -match '^Name\s+Id\s+Version\s+Available\s*$') {
-                $inTable = $true
-            }
+        $line = $rawLine.Trim()
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $headerCandidate = $line -replace '^[\-\|/\\\s]+', ''
+        if ($headerCandidate -match $headerPattern) {
+            $inTable = $true
             continue
         }
-        if ($line -match '^\-{5,}\s*$') { continue }
-        if ([string]::IsNullOrWhiteSpace($line)) { continue }
-        if ($line -match '^\d+\s+upgrades?\s+available\.?\s*$') { continue }
-        if ($line -match $pattern) {
+        if (-not $inTable) { continue }
+        if ($line -match '^[\-\u2500\u2501=_]{3,}$') { continue }
+        if ($line -match '(?i)^\d+\s+upgrades?\s+available\.?$') { continue }
+        if ($line -match $rowPattern) {
+            $sourceValue = $null
+            if ($Matches['source']) { $sourceValue = $Matches['source'].Trim() }
             $packages.Add([pscustomobject]@{
-                Name      = $Matches.name.Trim()
-                Id        = $Matches.id.Trim()
-                Version   = $Matches.version.Trim()
-                Available = $Matches.available.Trim()
-                Source    = $null
+                Name      = $Matches['name'].Trim()
+                Id        = $Matches['id'].Trim()
+                Version   = $Matches['version'].Trim()
+                Available = $Matches['available'].Trim()
+                Source    = $sourceValue
             })
         }
     }
@@ -136,7 +210,11 @@ function ConvertFrom-SUWingetUpgradeOutput {
 
 function Test-SUWingetNoUpdatesOutput {
     param([string]$Text)
-    return ($Text -match '(?i)(no installed package|no applicable update|no applicable installer|no upgrades|找不到与输入条件匹配|没有可用的升级)')
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
+    $english = $Text -match '(?i)(no installed package|no applicable update|no applicable installer|no available upgrades?|no upgrades? (?:are )?available|no updates? (?:are )?available|no new (?:upgrades?|updates?)|no packages? (?:found|available)|no update found|nothing to update|already up[ -]?to[ -]?date)'
+    if ($english) { return $true }
+    $chinese = $Text -match '(\u627E\u4E0D\u5230\u4E0E\u8F93\u5165\u6761\u4EF6\u5339\u914D|\u672A\u627E\u5230\u4E0E\u8F93\u5165\u6761\u4EF6\u5339\u914D|\u6CA1\u6709\u53EF\u7528\u7684\u5347\u7EA7|\u6CA1\u6709\u53EF\u7528\u5347\u7EA7|\u6CA1\u6709\u53EF\u7528\u7684\u66F4\u65B0|\u6CA1\u6709\u53EF\u7528\u66F4\u65B0|\u672A\u627E\u5230\u53EF\u7528\u7684?(?:\u5347\u7EA7|\u66F4\u65B0)|\u65E0\u9700\u66F4\u65B0|\u6CA1\u6709\u627E\u5230(?:\u5DF2\u5B89\u88C5|\u4E0E\u8F93\u5165\u6761\u4EF6\u5339\u914D))'
+    return [bool]$chinese
 }
 
 function Get-SUWingetUpgrades {
@@ -145,12 +223,42 @@ function Get-SUWingetUpgrades {
         [string]$RootPath
     )
 
-    $winget = Get-SUWingetExecutable
-    $excludedSources = @($Config.winget.excludedSources | ForEach-Object { ([string]$_).ToLowerInvariant() })
-    $sources = @($Config.winget.sources | Where-Object { $excludedSources -notcontains ([string]$_).ToLowerInvariant() })
+    try {
+        $winget = Get-SUWingetExecutable
+    }
+    catch {
+        return [pscustomobject]@{
+            Ok        = $false
+            Packages  = @()
+            ErrorCode = 'winget_discovery_failed'
+            ErrorText = $_.Exception.Message
+            ExitCode  = $null
+        }
+    }
+
+    $wingetConfig = Get-SUConfigPropertyValue -Object $Config -Name 'winget'
+    if (-not (Test-SUConfigPropertyExists -Object $wingetConfig -Name 'sources')) {
+        $configuredSources = @('winget')
+    }
+    else {
+        $configuredSources = @(Get-SUConfigPropertyValue -Object $wingetConfig -Name 'sources' | Where-Object {
+            $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_)
+        } | ForEach-Object { ([string]$_).Trim() })
+    }
+    if (-not (Test-SUConfigPropertyExists -Object $wingetConfig -Name 'excludedSources')) {
+        $excludedSources = @('msstore')
+    }
+    else {
+        $excludedSources = @(Get-SUConfigPropertyValue -Object $wingetConfig -Name 'excludedSources' | Where-Object {
+            $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_)
+        } | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() })
+    }
+    $sources = @($configuredSources | Where-Object { $excludedSources -notcontains ([string]$_).ToLowerInvariant() })
     if ($sources.Count -eq 0) {
         return [pscustomobject]@{ Ok = $false; Packages = @(); ErrorCode = 'no_enabled_sources'; ErrorText = 'No winget source is enabled.'; ExitCode = $null }
     }
+    $timeoutSeconds = [int](Get-SUConfigPropertyValue -Object $wingetConfig -Name 'discoveryTimeoutSeconds' -Default 180)
+    if ($timeoutSeconds -lt 1) { $timeoutSeconds = 180 }
 
     $all = New-Object 'System.Collections.Generic.List[object]'
     $errors = New-Object 'System.Collections.Generic.List[string]'
@@ -159,7 +267,18 @@ function Get-SUWingetUpgrades {
             'upgrade', '--include-unknown', '--source', [string]$source,
             '--accept-source-agreements', '--disable-interactivity', '--output-locale', 'en-US'
         )
-        $capture = Invoke-SUProcessCapture -FilePath $winget -Arguments $args -TimeoutSeconds ([int]$Config.winget.discoveryTimeoutSeconds)
+        $capture = $null
+        try {
+            $capture = Invoke-SUProcessCapture -FilePath $winget -Arguments $args -TimeoutSeconds $timeoutSeconds
+        }
+        catch {
+            $errors.Add("${source}:exception:$($_.Exception.Message)")
+            continue
+        }
+        if ($null -eq $capture) {
+            $errors.Add("${source}:no_capture")
+            continue
+        }
         if ($capture.TimedOut) {
             return [pscustomobject]@{
                 Ok        = $false
@@ -170,15 +289,26 @@ function Get-SUWingetUpgrades {
                 ProcessId = $capture.ProcessId
             }
         }
-        $parsed = @(ConvertFrom-SUWingetUpgradeOutput -Text $capture.StdOut)
-        if ($capture.ExitCode -ne 0 -and $parsed.Count -eq 0 -and -not (Test-SUWingetNoUpdatesOutput -Text $capture.Combined)) {
-            $errors.Add("${source}:$($capture.ExitCode)")
+        $parsed = @(ConvertFrom-SUWingetUpgradeOutput -Text ([string]$capture.StdOut))
+        $exitCode = $capture.ExitCode
+        if ($exitCode -eq 0) {
+            if ($parsed.Count -gt 0) {
+                foreach ($package in $parsed) {
+                    $package.Source = [string]$source
+                    $all.Add($package)
+                }
+                continue
+            }
+            if (Test-SUWingetNoUpdatesOutput -Text ([string]$capture.Combined)) { continue }
+            $errors.Add("${source}:unrecognized_output")
             continue
         }
-        foreach ($package in $parsed) {
-            $package.Source = [string]$source
-            $all.Add($package)
+        if ($null -ne $exitCode -and $parsed.Count -eq 0 -and (Test-SUWingetNoUpdatesOutput -Text ([string]$capture.Combined))) { continue }
+        $detail = if ($null -eq $exitCode) { 'failed' } else { [string]$exitCode }
+        if ($capture.PSObject.Properties['Error'] -and -not [string]::IsNullOrWhiteSpace([string]$capture.Error)) {
+            $detail = "${detail} ($($capture.Error))"
         }
+        $errors.Add("${source}:$detail")
     }
 
     if ($errors.Count -gt 0 -and $all.Count -eq 0) {
@@ -249,13 +379,40 @@ function Get-SUWingetPackageInfo {
         [Parameter(Mandatory = $true)][object]$Config
     )
 
-    $winget = Get-SUWingetExecutable
+    try {
+        $winget = Get-SUWingetExecutable
+    }
+    catch {
+        return [pscustomobject]@{
+            Ok             = $false
+            Applicable     = $false
+            InstallerTypes = @()
+            SilentSafe     = $false
+            Error          = $_.Exception.Message
+            ProcessId      = $null
+        }
+    }
     $args = @(
         'show', '--id', [string]$Package.Id, '--exact', '--version', [string]$Package.Available,
         '--source', [string]$Package.Source, '--accept-source-agreements',
         '--disable-interactivity', '--output-locale', 'en-US'
     )
-    $capture = Invoke-SUProcessCapture -FilePath $winget -Arguments $args -TimeoutSeconds ([int]$Config.winget.discoveryTimeoutSeconds)
+    $capture = $null
+    $showTimeout = [int](Get-SUConfigPropertyValue -Object (Get-SUConfigPropertyValue -Object $Config -Name 'winget') -Name 'discoveryTimeoutSeconds' -Default 180)
+    if ($showTimeout -lt 1) { $showTimeout = 180 }
+    try {
+        $capture = Invoke-SUProcessCapture -FilePath $winget -Arguments $args -TimeoutSeconds $showTimeout
+    }
+    catch {
+        return [pscustomobject]@{
+            Ok             = $false
+            Applicable     = $false
+            InstallerTypes = @()
+            SilentSafe     = $false
+            Error          = $_.Exception.Message
+            ProcessId      = $null
+        }
+    }
     if ($capture.TimedOut) {
         return [pscustomobject]@{
             Ok             = $false
@@ -267,15 +424,19 @@ function Get-SUWingetPackageInfo {
         }
     }
     $types = New-Object 'System.Collections.Generic.List[string]'
-    foreach ($line in ($capture.StdOut -split "`r?`n")) {
-        if ($line -match '^\s*Installer Type:\s*(.+?)\s*$') {
+    $normalizedStdout = [string]$capture.StdOut
+    $normalizedStdout = $normalizedStdout -replace '\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)', ''
+    $normalizedStdout = $normalizedStdout -replace '\x1B\[[0-9;?]*[ -/]*[@-~]', ''
+    $normalizedStdout = $normalizedStdout -replace '\x1B[@-_]', ''
+    foreach ($line in ($normalizedStdout -split "[\r\n]+")) {
+        if ($line -match '^\s*(?:Installer Type|\u5B89\u88C5\u7A0B\u5E8F\u7C7B\u578B)\s*[:\uFF1A]\s*(.+?)\s*$') {
             $type = $Matches[1].Trim().ToLowerInvariant()
             if (-not [string]::IsNullOrWhiteSpace($type) -and -not $types.Contains($type)) {
                 $types.Add($type)
             }
         }
     }
-    $applicable = -not ($capture.Combined -match '(?i)No applicable installer found')
+    $applicable = -not ($capture.Combined -match '(?i)(No applicable installer found|\u627E\u4E0D\u5230\u9002\u7528\u7684\u5B89\u88C5\u7A0B\u5E8F|\u627E\u4E0D\u5230\u53EF\u7528\u7684\u5B89\u88C5\u7A0B\u5E8F|\u6CA1\u6709\u9002\u7528\u4E8E\u6B64\u7535\u8111\u7684\u5B89\u88C5\u7A0B\u5E8F)')
     $allowed = @($Config.winget.allowedSilentInstallerTypes | ForEach-Object { ([string]$_).ToLowerInvariant() })
     $silentSafe = $false
     if ($applicable -and $types.Count -gt 0) {
@@ -288,7 +449,7 @@ function Get-SUWingetPackageInfo {
         }
     }
     return [pscustomobject]@{
-        Ok             = ($capture.ExitCode -eq 0 -or $types.Count -gt 0 -or -not $applicable)
+        Ok             = ($capture.ExitCode -eq 0 -or -not $applicable)
         Applicable     = $applicable
         InstallerTypes = @($types.ToArray())
         SilentSafe     = $silentSafe
@@ -303,16 +464,80 @@ function Test-SUExclusion {
         [Parameter(Mandatory = $true)][object]$Config
     )
 
-    foreach ($pattern in @($Config.winget.excludeIds)) {
-        $wildcard = New-Object System.Management.Automation.WildcardPattern([string]$pattern, [System.Management.Automation.WildcardOptions]::IgnoreCase)
+    $winget = Get-SUConfigPropertyValue -Object $Config -Name 'winget'
+    $excludeIds = @(Get-SUConfigPropertyValue -Object $winget -Name 'excludeIds' | Where-Object {
+        $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_)
+    } | ForEach-Object { ([string]$_).Trim() })
+    foreach ($pattern in $excludeIds) {
+        $wildcard = New-Object System.Management.Automation.WildcardPattern($pattern, [System.Management.Automation.WildcardOptions]::IgnoreCase)
         if ($wildcard.IsMatch([string]$Package.Id)) {
             return 'excluded_id'
         }
     }
-    foreach ($pattern in @($Config.winget.excludeNamePatterns)) {
-        if ([string]$Package.Name -match [string]$pattern -or [string]$Package.Id -match [string]$pattern) {
-            return 'system_component_or_driver'
+    $namePatterns = @(Get-SUConfigPropertyValue -Object $winget -Name 'excludeNamePatterns' | Where-Object {
+        $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_)
+    } | ForEach-Object { [string]$_ })
+    foreach ($pattern in $namePatterns) {
+        try {
+            if ([string]$Package.Name -match $pattern -or [string]$Package.Id -match $pattern) {
+                return 'system_component_or_driver'
+            }
         }
+        catch { continue }
+    }
+    return $null
+}
+
+function Test-SUPackageFilter {
+    param(
+        [Parameter(Mandatory = $true)][object]$Config,
+        [AllowEmptyString()][string]$Id,
+        [AllowEmptyString()][string]$Name,
+        [AllowEmptyString()][string]$Source
+    )
+
+    $winget = Get-SUConfigPropertyValue -Object $Config -Name 'winget'
+    $sourceText = ([string]$Source).Trim()
+    $excludedSources = @(Get-SUConfigPropertyValue -Object $winget -Name 'excludedSources' | Where-Object {
+        $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_)
+    } | ForEach-Object { ([string]$_).Trim() })
+    foreach ($excluded in $excludedSources) {
+        if ($excluded.Equals($sourceText, [StringComparison]::OrdinalIgnoreCase)) {
+            return 'excluded_source'
+        }
+    }
+    if (Test-SUConfigPropertyExists -Object $winget -Name 'sources') {
+        $sources = @(Get-SUConfigPropertyValue -Object $winget -Name 'sources' | Where-Object {
+            $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_)
+        } | ForEach-Object { ([string]$_).Trim() })
+        $sourceAllowed = $false
+        if ($sources.Count -gt 0) {
+            foreach ($configured in $sources) {
+                if ($configured.Equals($sourceText, [StringComparison]::OrdinalIgnoreCase)) {
+                    $sourceAllowed = $true
+                    break
+                }
+            }
+        }
+        if (-not $sourceAllowed) { return 'excluded_source' }
+    }
+
+    $exclusion = Test-SUExclusion -Package ([pscustomobject]@{ Id = $Id; Name = $Name; Source = $Source }) -Config $Config
+    if ($exclusion) { return $exclusion }
+
+    $includeIds = @(Get-SUConfigPropertyValue -Object $winget -Name 'includeIds' | Where-Object {
+        $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_)
+    } | ForEach-Object { ([string]$_).Trim() })
+    if ($includeIds.Count -gt 0) {
+        $included = $false
+        foreach ($pattern in $includeIds) {
+            $wildcard = New-Object System.Management.Automation.WildcardPattern($pattern, [System.Management.Automation.WildcardOptions]::IgnoreCase)
+            if ($wildcard.IsMatch([string]$Id)) {
+                $included = $true
+                break
+            }
+        }
+        if (-not $included) { return 'not_included' }
     }
     return $null
 }
@@ -356,17 +581,23 @@ function Get-SUUpgradePlan {
             Reason         = $null
         }
 
-        $exclusion = Test-SUExclusion -Package $item -Config $Config
-        if ($exclusion) {
-            $item.ReasonCode = $exclusion
-            $item.Reason = Get-SUText "reason.$exclusion"
+        $filterReason = Test-SUPackageFilter -Config $Config -Id $item.Id -Name $item.Name -Source $item.Source
+        if ($filterReason) {
+            $item.ReasonCode = $filterReason
+            $item.Reason = Get-SUText "reason.$filterReason"
             $all.Add($item)
             $skipped.Add($item)
             continue
         }
 
         $item.Scope = Resolve-SUPackageScope -Package $item -ArpEntries $arp
-        if ([bool]$Config.winget.onlyUserScope -and $item.Scope -ne 'User') {
+        $onlyUserScopeValue = Get-SUConfigPropertyValue -Object $Config.winget -Name 'onlyUserScope' -Default $true
+        $skipUnknownScopeValue = Get-SUConfigPropertyValue -Object $Config.winget -Name 'skipUnknownScope' -Default $true
+        $skipUnsafeInstallerValue = Get-SUConfigPropertyValue -Object $Config.winget -Name 'skipUnsafeInstaller' -Default $true
+        $onlyUserScope = if ($null -eq $onlyUserScopeValue) { $true } else { [bool]$onlyUserScopeValue }
+        $skipUnknownScope = if ($null -eq $skipUnknownScopeValue) { $true } else { [bool]$skipUnknownScopeValue }
+        $skipUnsafeInstaller = if ($null -eq $skipUnsafeInstallerValue) { $true } else { [bool]$skipUnsafeInstallerValue }
+        if ($onlyUserScope -and $item.Scope -ne 'User') {
             if ($item.Scope -eq 'Machine') {
                 $item.ReasonCode = 'scope_machine'
             }
@@ -379,7 +610,7 @@ function Get-SUUpgradePlan {
             continue
         }
 
-        if ($item.Scope -eq 'Unknown' -and [bool]$Config.winget.skipUnknownScope) {
+        if ($item.Scope -eq 'Unknown' -and $skipUnknownScope) {
             $item.ReasonCode = 'scope_unknown'
             $item.Reason = Get-SUText "reason.$($item.ReasonCode)"
             $all.Add($item)
@@ -391,13 +622,13 @@ function Get-SUUpgradePlan {
         $item.InstallerTypes = @($info.InstallerTypes)
         $item.SilentSafe = [bool]$info.SilentSafe
         if (-not $info.Ok -or -not $info.Applicable) {
-            $item.ReasonCode = if (-not $info.Applicable) { 'no_applicable_installer' } else { 'inspection_failed' }
+            $item.ReasonCode = if (-not $info.Ok) { 'inspection_failed' } else { 'no_applicable_installer' }
             $item.Reason = Get-SUText "reason.$($item.ReasonCode)"
             $all.Add($item)
             $skipped.Add($item)
             continue
         }
-        if ([bool]$Config.winget.skipUnsafeInstaller -and -not $info.SilentSafe) {
+        if ($skipUnsafeInstaller -and -not $info.SilentSafe) {
             $item.ReasonCode = 'unsafe_interactive_installer'
             $item.Reason = Get-SUText "reason.$($item.ReasonCode)"
             $all.Add($item)
@@ -414,7 +645,7 @@ function Get-SUUpgradePlan {
     return [pscustomobject]@{
         DiscoverySucceeded = $true
         DiscoveryErrorCode = $null
-        DiscoveryErrorText = $null
+        DiscoveryErrorText = $discovery.ErrorText
         All                 = @($all.ToArray())
         Eligible            = @($eligible.ToArray())
         Skipped             = @($skipped.ToArray())
@@ -500,8 +731,34 @@ function Invoke-SUPackageUpdate {
     $argumentString = ConvertTo-SUArgumentString -Arguments $args
     $startedAt = Get-SUNowUtcString
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $process = Start-Process -FilePath $winget -ArgumentList $argumentString -WindowStyle Hidden -PassThru `
-        -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath -ErrorAction Stop
+    $process = $null
+    try {
+        $process = Start-Process -FilePath $winget -ArgumentList $argumentString -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath -ErrorAction Stop
+        try { [void]$process.Handle } catch { }
+    }
+    catch {
+        $endedAt = Get-SUNowUtcString
+        Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
+        return [pscustomobject]@{
+            Status              = 'failed'
+            ExitCode            = $null
+            ExitCodeHex         = $null
+            ErrorCode           = 'winget_failed'
+            ErrorText           = Get-SUErrorSummary -Text ([string]$_.Exception.Message)
+            FromVersion         = [string]$Package.FromVersion
+            AfterVersion        = $null
+            StartedAtUtc        = $startedAt
+            EndedAtUtc          = $endedAt
+            DurationSeconds     = [math]::Round($watch.Elapsed.TotalSeconds, 1)
+            TimedOut            = $false
+            LeavingProcess      = $false
+            ProcessId           = $null
+            UserInterrupted     = $false
+            InterruptReason     = $null
+            SafeCancelRequested = $false
+        }
+    }
     $pollMs = [math]::Max(100, [int]$Config.interruption.pollIntervalMilliseconds)
     $timeoutSeconds = [double]$Config.winget.packageTimeoutMinutes * 60.0
     $idleThresholdSeconds = [double]$Config.monitor.idleThresholdMinutes * 60.0
@@ -529,7 +786,7 @@ function Invoke-SUPackageUpdate {
                 $interrupted = $true
                 $interruptReason = 'pause_requested'
             }
-            else {
+            elseif ([bool]$Config.safety.requireIdle) {
                 $idle = Get-SUIdleSeconds
                 if ($null -eq $idle -or [double]$idle -lt $idleThresholdSeconds) {
                     $interrupted = $true
@@ -557,7 +814,11 @@ function Invoke-SUPackageUpdate {
     $combined = ''
     if (-not $timedOut) {
         try { $process.WaitForExit() } catch { }
-        try { $exitCode = [int]$process.ExitCode } catch { }
+        try {
+            $rawExitCode = $process.ExitCode
+            if ($null -ne $rawExitCode) { $exitCode = [int]$rawExitCode }
+        }
+        catch { $exitCode = $null }
         Start-Sleep -Milliseconds 150
         $stdout = Read-SUTextFileAuto -Path $stdoutPath
         $stderr = Read-SUTextFileAuto -Path $stderrPath
@@ -596,6 +857,8 @@ function Invoke-SUPackageUpdate {
         $errorCode = 'winget_failed'
     }
 
+    $processId = $process.Id
+    $process.Dispose()
     return [pscustomobject]@{
         Status              = $status
         ExitCode            = $exitCode
@@ -609,7 +872,7 @@ function Invoke-SUPackageUpdate {
         DurationSeconds     = [math]::Round($watch.Elapsed.TotalSeconds, 1)
         TimedOut            = $timedOut
         LeavingProcess      = $timedOut
-        ProcessId           = $process.Id
+        ProcessId           = $processId
         UserInterrupted     = $interrupted
         InterruptReason     = $interruptReason
         SafeCancelRequested = $safeCancelRequested

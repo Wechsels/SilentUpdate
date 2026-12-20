@@ -140,6 +140,7 @@ function Get-SUDefaultControl {
         schemaVersion  = 1
         manualPaused   = $false
         pausedAtUtc    = $null
+        pauseUntilUtc  = $null
         pauseReason    = $null
         stopRequested  = $false
         stopRequestedAtUtc = $null
@@ -149,7 +150,32 @@ function Get-SUDefaultControl {
 
 function Repair-SUControlShape {
     param([Parameter(Mandatory = $true)][object]$Control)
-    return (Merge-SUObjectDefaults -Defaults (Get-SUDefaultControl) -Actual $Control)
+    $repaired = Merge-SUObjectDefaults -Defaults (Get-SUDefaultControl) -Actual $Control
+    if ($null -ne $repaired.pauseUntilUtc -and [string]::IsNullOrWhiteSpace([string]$repaired.pauseUntilUtc)) {
+        $repaired.pauseUntilUtc = $null
+    }
+    return $repaired
+}
+
+function Test-SUControlPauseExpired {
+    param(
+        [Parameter(Mandatory = $true)][object]$Control,
+        [DateTime]$NowUtc = ([DateTime]::UtcNow)
+    )
+    if (-not [bool]$Control.manualPaused) { return $false }
+    if ([string]::IsNullOrWhiteSpace([string]$Control.pauseUntilUtc)) { return $false }
+    $until = ConvertTo-SUUtcDate -Value $Control.pauseUntilUtc
+    if ($null -eq $until) { return $false }
+    return ($until -le $NowUtc)
+}
+
+function Clear-SUControlPause {
+    param([Parameter(Mandatory = $true)][object]$Control)
+    $Control.manualPaused = $false
+    $Control.pausedAtUtc = $null
+    $Control.pauseUntilUtc = $null
+    $Control.pauseReason = $null
+    return $Control
 }
 
 function Read-SUControl {
@@ -158,10 +184,33 @@ function Read-SUControl {
         return (Get-SUDefaultControl)
     }
     try {
-        return (Repair-SUControlShape -Control (Read-SUJsonFile -Path $path))
+        $control = Repair-SUControlShape -Control (Read-SUJsonFile -Path $path)
     }
     catch {
         return (Get-SUDefaultControl)
+    }
+    if (-not (Test-SUControlPauseExpired -Control $control)) {
+        return $control
+    }
+
+    $lock = Enter-SUResourceLock -Kind 'Control' -TimeoutMilliseconds 5000
+    if ($null -eq $lock) {
+        return (Clear-SUControlPause -Control $control)
+    }
+    try {
+        $fresh = $control
+        try {
+            $fresh = Repair-SUControlShape -Control (Read-SUJsonFile -Path $path)
+        }
+        catch { }
+        if (Test-SUControlPauseExpired -Control $fresh) {
+            [void](Clear-SUControlPause -Control $fresh)
+            Write-SUControl -Control $fresh
+        }
+        return $fresh
+    }
+    finally {
+        Exit-SUResourceLock -Lock $lock
     }
 }
 

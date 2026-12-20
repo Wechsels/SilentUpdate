@@ -41,7 +41,17 @@ function Invoke-SUMonitorCycle {
             $s.monitor.lastCycleAtUtc = $now
             $s.monitor.lastHeartbeatAt = $now
         })
-        return [pscustomobject]@{ Action = 'paused' }
+        return [pscustomobject]@{ Action = 'paused'; Reason = 'manual_paused' }
+    }
+    if (-not (Test-SUScheduleWindow -Config $Config)) {
+        [void](Update-SUState -Mutate {
+            param($s)
+            $s.phase = 'paused'
+            $s.lastPauseReasons = @('outside_window')
+            $s.monitor.lastCycleAtUtc = $now
+            $s.monitor.lastHeartbeatAt = $now
+        })
+        return [pscustomobject]@{ Action = 'paused'; Reason = 'outside_window' }
     }
 
     $state = Read-SUState
@@ -50,7 +60,7 @@ function Invoke-SUMonitorCycle {
     $idleThresholdSeconds = [double]$Config.monitor.idleThresholdMinutes * 60.0
     $isIdle = ($null -ne $idle -and [double]$idle -ge $idleThresholdSeconds)
 
-    if (-not $isIdle) {
+    if ([bool]$Config.safety.requireIdle -and -not $isIdle) {
         if ($wasIdle) {
             Write-SULog -Event 'user_active_detected' -Config $Config -Data @{ idle_seconds = $idle; was_idle = $wasIdle }
         }
@@ -59,7 +69,7 @@ function Invoke-SUMonitorCycle {
             $s.lastIdleState = $false
             $s.idleSinceUtc = $null
             $s.phase = 'waiting_for_idle'
-            $s.lastPauseReasons = if ($null -eq $idle) { @('idle_probe_failed') } else { @('user_active') }
+            $s.lastPauseReasons = @(if ($null -eq $idle) { 'idle_probe_failed' } else { 'user_active' })
             $s.lastEvaluation = [pscustomobject]@{
                 CapturedAtUtc = $now
                 IdleSeconds = $idle
@@ -71,7 +81,7 @@ function Invoke-SUMonitorCycle {
         return [pscustomobject]@{ Action = 'waiting_for_idle'; IdleSeconds = $idle }
     }
 
-    if (-not $wasIdle) {
+    if ($isIdle -and -not $wasIdle) {
         $idleSince = [DateTime]::UtcNow.AddSeconds(-[double]$idle).ToString('o')
         Write-SULog -Event 'idle_entered' -Config $Config -Data @{ idle_seconds = $idle; idle_since = $idleSince }
         [void](Update-SUState -Mutate {
@@ -92,6 +102,10 @@ function Invoke-SUMonitorCycle {
     else {
         [void](Update-SUState -Mutate {
             param($s)
+            if (-not $isIdle) {
+                $s.lastIdleState = $false
+                $s.idleSinceUtc = $null
+            }
             $s.monitor.lastCycleAtUtc = $now
             $s.monitor.lastHeartbeatAt = $now
         })
@@ -103,7 +117,7 @@ function Invoke-SUMonitorCycle {
         $phase = if ($decision.Reason -eq 'daily_limit') { 'idle' } else { 'cooldown' }
         [void](Update-SUState -Mutate {
             param($s)
-            if ([string]$s.phase -ne 'paused') { $s.phase = $phase }
+            $s.phase = $phase
             $s.lastPauseReasons = @()
         })
         return [pscustomobject]@{ Action = 'no_work'; Decision = $decision; IdleSeconds = $idle }
@@ -177,7 +191,7 @@ function Start-SUMonitor {
                     $s.monitor.lastHeartbeatAt = Get-SUNowUtcString
                 })
                 if ($Once) { break }
-                $null = Wait-SUControlAware -Seconds ([math]::Max(5, [int]$config.monitor.intervalSeconds))
+                if ((Wait-SUControlAware -Seconds ([math]::Max(5, [int]$config.monitor.intervalSeconds))) -eq 'stop') { break }
                 continue
             }
 
@@ -203,7 +217,7 @@ function Start-SUMonitor {
                 param($s)
                 $s.monitor.running = $false
                 $s.monitor.lastHeartbeatAt = Get-SUNowUtcString
-                if ($s.phase -ne 'stopping') { $s.phase = 'stopped' } else { $s.phase = 'stopped' }
+                $s.phase = 'stopped'
                 $s.activePackage = $null
             })
         }
