@@ -19,6 +19,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
+      - name: Configure SHA-256 Git object format
+        shell: powershell
+        run: git config --global init.defaultObjectFormat sha256
+
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -76,6 +80,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Configure SHA-256 Git object format
+        run: git config --global init.defaultObjectFormat sha256
+
       - name: Checkout
         uses: actions/checkout@v4
 
