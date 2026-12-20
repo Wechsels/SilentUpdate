@@ -60,6 +60,23 @@ function Invoke-Test {
     }
 }
 
+function Invoke-IsolatedPowerShell {
+    param(
+        [Parameter(Mandatory = $true)][string]$ScriptPath,
+        [string[]]$Arguments = @()
+    )
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $items = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($item in @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $ScriptPath + '"'))) {
+        $items.Add($item)
+    }
+    foreach ($argument in @($Arguments)) {
+        $items.Add([string]$argument)
+    }
+    $process = Start-Process -FilePath $ps -WindowStyle Hidden -PassThru -Wait -ArgumentList $items.ToArray()
+    return $process.ExitCode
+}
+
 function New-BaselineSnapshot {
     return [pscustomobject]@{
         CapturedAtUtc      = Get-SUNowUtcString
@@ -387,6 +404,15 @@ Invoke-Test 'Installation is idempotent and deployed uninstall removes task, shi
         }
         catch { $collision = $_.Exception.Message -like '*unrelated scheduled task*' }
         Assert-True ($collision -and -not (Test-Path $foreignRoot)) 'A task name collision was not rejected before installation.'
+        $foreignOwned = Join-Path $tempBase 'other-owned-deployment'
+        $null = Install-SUDeployment -SourceRoot $projectRoot -RuntimeRoot $foreignOwned -CommandDirectory (Join-Path $tempBase 'other-owned-bin') -TaskName $taskName -NoTask
+        $foreignDisable = Invoke-IsolatedPowerShell -ScriptPath (Join-Path $foreignOwned 'scripts\set-monitor.ps1') -Arguments @('disable')
+        Assert-True ($foreignDisable -ne 0) 'set-monitor accepted a task owned by another runtime.'
+        $foreignTask = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction Stop
+        Assert-True ([bool]$foreignTask.Settings.Enabled) 'Foreign runtime changed another runtime task.'
+        Initialize-SUEnvironment -RootPath $foreignOwned
+        $null = Remove-SUDeployment -RuntimeRoot $foreignOwned -TaskName ''
+        Initialize-SUEnvironment -RootPath $projectRoot
         & (Join-Path $runtime 'scripts\set-monitor.ps1') disable
         Assert-True ((Get-ScheduledTask -TaskName $taskName -TaskPath '\').State -eq 'Disabled') 'The matching task was not disabled.'
 
@@ -424,6 +450,146 @@ Invoke-Test 'Installation is idempotent and deployed uninstall removes task, shi
         Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue | ForEach-Object {
             Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false -ErrorAction SilentlyContinue
         }
+    }
+}
+
+Invoke-Test 'Running monitor task can be disabled and re-enabled safely' {
+    $switchRoot = Join-Path $tempBase 'task-switch-root'
+    $runtime = Join-Path $switchRoot 'LocalAppData\SilentUpdate'
+    $bin = Join-Path $switchRoot 'LocalAppData\Microsoft\WindowsApps'
+    $taskName = "SilentUpdate-Switch-$PID"
+    $entry = Join-Path $runtime 'scripts\silentupdate.ps1'
+    $setMonitor = Join-Path $runtime 'scripts\set-monitor.ps1'
+    Initialize-SUEnvironment -RootPath $projectRoot
+    try {
+        $null = Install-SUDeployment -SourceRoot $projectRoot -RuntimeRoot $runtime -CommandDirectory $bin -TaskName $taskName -SkipStart
+        $pauseExit = Invoke-IsolatedPowerShell -ScriptPath $entry -Arguments @('pause')
+        Assert-True ($pauseExit -eq 0) "Failed to pause isolated runtime (exit $pauseExit)."
+        $enableExit = Invoke-IsolatedPowerShell -ScriptPath $setMonitor -Arguments @('enable')
+        Assert-True ($enableExit -eq 0) "Failed to start isolated monitor task (exit $enableExit)."
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 200
+            $task = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction Stop
+        } while ([string]$task.State -ne 'Running' -and $watch.Elapsed.TotalSeconds -lt 20)
+        Assert-True ([string]$task.State -eq 'Running' -and [bool]$task.Settings.Enabled) 'Isolated monitor task did not reach Running state.'
+        $disableExit = Invoke-IsolatedPowerShell -ScriptPath $setMonitor -Arguments @('disable')
+        Assert-True ($disableExit -eq 0) "Failed to disable running monitor task (exit $disableExit)."
+        $runningTask = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction Stop
+        Assert-True (-not [bool]$runningTask.Settings.Enabled) 'Running monitor task stayed enabled after disable.'
+        Assert-True ([string]$runningTask.State -eq 'Running') 'Monitor task stopped before the re-enable check.'
+        $reenableExit = Invoke-IsolatedPowerShell -ScriptPath $setMonitor -Arguments @('enable')
+        Assert-True ($reenableExit -eq 0) "Failed to re-enable running monitor task (exit $reenableExit)."
+        $task = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction Stop
+        Assert-True ([bool]$task.Settings.Enabled) 'Running monitor task stayed disabled after re-enable.'
+        $uninstallExit = Invoke-IsolatedPowerShell -ScriptPath $entry -Arguments @('uninstall')
+        Assert-True ($uninstallExit -eq 0) "Task-switch uninstall failed (exit $uninstallExit)."
+        Assert-True ($null -eq (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)) 'Task remained after task-switch uninstall.'
+        Assert-True (-not (Test-Path -LiteralPath $runtime)) 'Task-switch runtime remained after uninstall.'
+    }
+    finally {
+        if ($null -ne (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)) {
+            $statePath = Join-Path $runtime 'state.json'
+            if (Test-Path -LiteralPath $statePath) {
+                try {
+                    $state = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    if ([bool]$state.monitor.running -and [int]$state.monitor.processId -gt 0) {
+                        Stop-Process -Id ([int]$state.monitor.processId) -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                catch { }
+            }
+            Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue | ForEach-Object {
+                Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false -ErrorAction SilentlyContinue
+            }
+        }
+        if (Test-Path -LiteralPath $runtime) {
+            try { [void](Invoke-IsolatedPowerShell -ScriptPath $entry -Arguments @('uninstall')) } catch { }
+        }
+        Initialize-SUEnvironment -RootPath $projectRoot
+    }
+}
+
+Invoke-Test 'Missing monitor task disable is idempotent and clears autostart' {
+    $missingRoot = Join-Path $tempBase 'missing-task-root'
+    $missingRuntime = Join-Path $missingRoot 'LocalAppData\SilentUpdate'
+    $missingBin = Join-Path $missingRoot 'LocalAppData\Microsoft\WindowsApps'
+    $missingTask = "SilentUpdate-Missing-$PID"
+    $ownerRuntime = Join-Path $tempBase 'foreign-owner-runtime'
+    $foreignTask = "SilentUpdate-Owned-$PID"
+    $foreignRoot = Join-Path $tempBase 'foreign-backend-root'
+    $foreignRuntime = Join-Path $foreignRoot 'LocalAppData\SilentUpdate'
+    Initialize-SUEnvironment -RootPath $projectRoot
+    try {
+        $null = Install-SUDeployment -SourceRoot $projectRoot -RuntimeRoot $missingRuntime -CommandDirectory $missingBin -TaskName $missingTask -NoTask
+        $missingScript = Join-Path $missingRuntime 'scripts\set-monitor.ps1'
+        $disableExit = Invoke-IsolatedPowerShell -ScriptPath $missingScript -Arguments @('disable')
+        Assert-True ($disableExit -eq 0) "Disabling a missing monitor task failed (exit $disableExit)."
+        $enableExit = Invoke-IsolatedPowerShell -ScriptPath $missingScript -Arguments @('enable')
+        Assert-True ($enableExit -ne 0) 'Enabling a missing monitor task must fail.'
+
+        $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+        if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) {
+            $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+        }
+        Assert-True (Test-Path -LiteralPath $csc -PathType Leaf) 'Framework csc.exe was not found.'
+        $frameworkDir = Split-Path -Parent $csc
+        $backendDll = Join-Path $tempBase 'BackendServiceTest.dll'
+        $compilerArgs = @('/nologo', '/codepage:65001', '/target:library', '/platform:anycpu', '/optimize+', '/debug-', "/out:$backendDll")
+        foreach ($reference in @('mscorlib.dll', 'System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Web.Extensions.dll', 'System.IO.Compression.dll', 'System.IO.Compression.FileSystem.dll')) {
+            $compilerArgs += "/reference:$(Join-Path $frameworkDir $reference)"
+        }
+        $compilerArgs += @(
+            (Join-Path $projectRoot 'app\SilentUpdate.Tray\JsonUtil.cs'),
+            (Join-Path $projectRoot 'app\SilentUpdate.Tray\AppEnvironment.cs'),
+            (Join-Path $projectRoot 'app\SilentUpdate.Tray\NativeMethods.cs'),
+            (Join-Path $projectRoot 'app\SilentUpdate.Tray\BackendService.cs')
+        )
+        $compileOutput = @(& $csc @compilerArgs 2>&1 | ForEach-Object { [string]$_ })
+        Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $backendDll -PathType Leaf)) ("BackendService compilation failed: " + ($compileOutput -join ' | '))
+        Add-Type -AssemblyName System.Web.Extensions
+        $assembly = [Reflection.Assembly]::LoadFrom($backendDll)
+        $appEnvironmentType = $assembly.GetType('SilentUpdateTray.AppEnvironment', $true)
+        $backendType = $assembly.GetType('SilentUpdateTray.BackendService', $true)
+        $applyMethod = $backendType.GetMethod('ApplyAutoStart', [Reflection.BindingFlags]::Instance -bor [Reflection.BindingFlags]::Public)
+        Assert-True ($null -ne $applyMethod) 'BackendService.ApplyAutoStart was not found.'
+        $appEnvironmentType.GetField('TestMode').SetValue($null, $true)
+        $appEnvironmentType.GetField('TestTaskName').SetValue($null, $missingTask)
+        $appEnvironmentType.GetField('TestRoot').SetValue($null, $missingRoot)
+        $runValueFile = Join-Path $missingRoot 'autostart-run-value.txt'
+        [IO.File]::WriteAllText($runValueFile, '"C:\fake\SilentUpdate.exe" --tray', (New-Object Text.UTF8Encoding($false)))
+        $backend = [Activator]::CreateInstance($backendType, $true)
+        $result = $applyMethod.Invoke($backend, [object[]]@($false, $null))
+        $exitCode = [int]$result.GetType().GetField('ExitCode').GetValue($result)
+        Assert-True ($exitCode -eq 0) "ApplyAutoStart(false) failed while the task was missing (exit $exitCode)."
+        Assert-True (-not (Test-Path -LiteralPath $runValueFile)) 'ApplyAutoStart(false) left the Run value behind for a missing task.'
+
+        $null = Install-SUDeployment -SourceRoot $projectRoot -RuntimeRoot $ownerRuntime -CommandDirectory (Join-Path $tempBase 'foreign-owner-bin') -TaskName $foreignTask -SkipStart
+        $null = Install-SUDeployment -SourceRoot $projectRoot -RuntimeRoot $foreignRuntime -CommandDirectory (Join-Path $foreignRoot 'LocalAppData\Microsoft\WindowsApps') -TaskName $foreignTask -NoTask
+        $foreignRunFile = Join-Path $foreignRoot 'autostart-run-value.txt'
+        [IO.File]::WriteAllText($foreignRunFile, '"C:\fake\SilentUpdate.exe" --tray', (New-Object Text.UTF8Encoding($false)))
+        $appEnvironmentType.GetField('TestTaskName').SetValue($null, $foreignTask)
+        $appEnvironmentType.GetField('TestRoot').SetValue($null, $foreignRoot)
+        $foreignBackend = [Activator]::CreateInstance($backendType, $true)
+        $foreignResult = $applyMethod.Invoke($foreignBackend, [object[]]@($false, $null))
+        $foreignExit = [int]$foreignResult.GetType().GetField('ExitCode').GetValue($foreignResult)
+        Assert-True ($foreignExit -ne 0) 'ApplyAutoStart(false) treated an unrelated task as success.'
+        Assert-True (-not (Test-Path -LiteralPath $foreignRunFile)) 'ApplyAutoStart(false) left the Run value behind after a task error.'
+    }
+    finally {
+        foreach ($rootToRemove in @($missingRuntime, $ownerRuntime, $foreignRuntime)) {
+            if (Test-Path -LiteralPath $rootToRemove) {
+                try {
+                    Initialize-SUEnvironment -RootPath $rootToRemove
+                    $null = Remove-SUDeployment -RuntimeRoot $rootToRemove -TaskName '' -WaitTimeoutSeconds 5
+                }
+                catch { }
+            }
+        }
+        Get-ScheduledTask -TaskName $foreignTask -ErrorAction SilentlyContinue | ForEach-Object {
+            Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false -ErrorAction SilentlyContinue
+        }
+        Initialize-SUEnvironment -RootPath $projectRoot
     }
 }
 

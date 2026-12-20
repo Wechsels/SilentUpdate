@@ -227,6 +227,7 @@ namespace SilentUpdateTray
             var task = ProcessRunner.Run(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell\\v1.0\\powershell.exe"),
                 "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Quote(script) +
                 (enabled ? " enable" : " disable"), 30000);
+            if (!enabled) AppEnvironment.DeleteRunValue();
             if (!task.Success) return task;
             if (enabled)
             {
@@ -240,7 +241,6 @@ namespace SilentUpdateTray
                     return Failure("写入开机自启失败：" + ex.Message);
                 }
             }
-            else AppEnvironment.DeleteRunValue();
             return task;
         }
 
