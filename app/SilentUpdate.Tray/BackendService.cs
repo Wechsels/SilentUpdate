@@ -86,12 +86,27 @@ namespace SilentUpdateTray
             }
         }
 
+        private static bool IsRuntimeReady(RuntimeInfo info)
+        {
+            if (info == null || !info.Exists || string.IsNullOrEmpty(info.RootPath)) return false;
+            try
+            {
+                return File.Exists(info.InstallJsonPath) && File.Exists(info.CliScript) && File.Exists(info.ConfigPath)
+                    && File.Exists(Path.Combine(info.ScriptsPath, "set-monitor.ps1"));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public bool EnsureBackend(bool autoStart, bool force, Action<string> log)
         {
             RuntimeInfo info = LocateRuntime();
-            bool versionMatches = info.Exists && string.Equals(info.Version, AppEnvironment.AppVersion, StringComparison.OrdinalIgnoreCase);
+            bool ready = IsRuntimeReady(info);
+            bool versionMatches = ready && string.Equals(info.Version, AppEnvironment.AppVersion, StringComparison.OrdinalIgnoreCase);
             bool needInstall = force || !versionMatches;
-            if (!needInstall && autoStart && !IsMonitorAlive() && !TaskExists(AppEnvironment.TaskName))
+            if (!needInstall && autoStart && !IsMonitorAlive() && !TaskExists(info.TaskName))
             {
                 needInstall = true;
             }
@@ -106,9 +121,15 @@ namespace SilentUpdateTray
                     return false;
                 }
                 info = LocateRuntime();
+                if (!IsRuntimeReady(info))
+                {
+                    log("后台运行时未就绪：" + info.RootPath);
+                    return false;
+                }
             }
             lock (runtimeLock) runtime = info;
 
+            if (!string.IsNullOrEmpty(AppEnvironment.UiSmokeDirectory)) return true;
             CliResult auto = ApplyAutoStart(autoStart, log);
             if (!auto.Success)
             {
@@ -119,7 +140,8 @@ namespace SilentUpdateTray
 
         private CliResult InstallEmbedded(string runtimeRoot, Action<string> log)
         {
-            string tempRoot = AppEnvironment.SettingsDirectory;
+            // The deployment target must never contain the source or the child process TEMP.
+            string tempRoot = AppEnvironment.TestMode ? AppEnvironment.TestRoot : Path.GetTempPath();
             string temp = Path.Combine(tempRoot, ".bootstrap-" + System.Diagnostics.Process.GetCurrentProcess().Id + "-" + Guid.NewGuid().ToString("N"));
             try
             {
@@ -151,22 +173,27 @@ namespace SilentUpdateTray
                     + " -RuntimeRoot " + Quote(runtimeRoot)
                     + " -CommandDirectory " + Quote(AppEnvironment.CommandDirectory)
                     + " -TaskName " + Quote(AppEnvironment.TaskName)
-                    + " -UserId " + Quote(user);
+                    + " -UserId " + Quote(user) + " -SkipStart";
                 if (AppEnvironment.TestMode)
                 {
-                    // The Codex test harness can restrict CIM task registration for grandchildren of a WinExe.
-                    // Scheduler creation is covered by Run-Tests.ps1 in the same release test run.
+                    // Scheduler integration is tested separately with an isolated task.
                     args += " -NoTask";
                 }
                 log("正在注册计划任务和命令入口...");
-                CliResult result = ProcessRunner.Run(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32\\WindowsPowerShell\\v1.0\\powershell.exe"), args, 90000);
-                try { Directory.Delete(temp, true); } catch { }
-                return result;
+                return ProcessRunner.Run(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32\\WindowsPowerShell\\v1.0\\powershell.exe"), args, 90000);
             }
             catch (Exception ex)
             {
-                try { Directory.Delete(temp, true); } catch { }
                 return Failure(ex.Message);
+            }
+            finally
+            {
+                try
+                {
+                    if (Directory.Exists(temp) && (File.GetAttributes(temp) & FileAttributes.ReparsePoint) == 0)
+                        Directory.Delete(temp, true);
+                }
+                catch { }
             }
         }
 
@@ -179,7 +206,7 @@ namespace SilentUpdateTray
             }
             string powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32\\WindowsPowerShell\\v1.0\\powershell.exe");
             string args = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Quote(info.CliScript) + " " + command;
-            return ProcessRunner.Run(powershell, args, timeoutSeconds * 1000);
+            return ProcessRunner.RunUtf8(powershell, args, timeoutSeconds * 1000);
         }
 
         public void RunCliAsync(string command, int timeoutSeconds, Action<CliResult> callback)
@@ -195,6 +222,12 @@ namespace SilentUpdateTray
 
         public CliResult ApplyAutoStart(bool enabled, Action<string> log)
         {
+            // Verify the task's action against this runtime before starting or disabling it.
+            string script = Path.Combine(Runtime.ScriptsPath, "set-monitor.ps1");
+            var task = ProcessRunner.Run(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell\\v1.0\\powershell.exe"),
+                "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Quote(script) +
+                (enabled ? " enable" : " disable"), 30000);
+            if (!task.Success) return task;
             if (enabled)
             {
                 try
@@ -206,18 +239,9 @@ namespace SilentUpdateTray
                 {
                     return Failure("写入开机自启失败：" + ex.Message);
                 }
-                CliResult enable = ProcessRunner.Run(SchtasksPath, "/Change /TN " + Quote("\\" + AppEnvironment.TaskName) + " /ENABLE", 15000);
-                CliResult run = ProcessRunner.Run(SchtasksPath, "/Run /TN " + Quote("\\" + AppEnvironment.TaskName), 15000);
-                if (!enable.Success) return enable;
-                if (!run.Success && TaskExists(AppEnvironment.TaskName))
-                {
-                    return run;
-                }
-                return new CliResult();
             }
-
-            AppEnvironment.DeleteRunValue();
-            return ProcessRunner.Run(SchtasksPath, "/Change /TN " + Quote("\\" + AppEnvironment.TaskName) + " /DISABLE", 15000);
+            else AppEnvironment.DeleteRunValue();
+            return task;
         }
 
         public string EnsureStableCopy()
@@ -253,7 +277,10 @@ namespace SilentUpdateTray
                 if (monitor == null || !JsonUtil.GetBool(monitor, "running", false)) return false;
                 int pid = JsonUtil.GetInt(monitor, "processId", 0);
                 if (pid <= 0) return false;
-                return Process.GetProcessById(pid) != null;
+                using (Process process = Process.GetProcessById(pid))
+                {
+                    return process != null && !process.HasExited;
+                }
             }
             catch
             {
@@ -264,6 +291,21 @@ namespace SilentUpdateTray
         public CliResult UninstallBackend()
         {
             CliResult result = RunCli("uninstall", 70);
+            if (!result.Success)
+            {
+                AppEnvironment.WriteTrayLog("Backend uninstall failed (exit " + result.ExitCode + "); keeping tray settings and program files.");
+                return result;
+            }
+
+            RuntimeInfo remaining = LocateRuntime();
+            if (remaining.Exists)
+            {
+                result.ExitCode = 1;
+                result.Error = ((result.Error ?? "") + Environment.NewLine + "Backend runtime is still registered after uninstall: " + remaining.RootPath).Trim();
+                AppEnvironment.WriteTrayLog("Backend uninstall did not remove runtime; keeping tray settings and program files.");
+                return result;
+            }
+
             AppEnvironment.DeleteRunValue();
             try
             {
@@ -276,7 +318,15 @@ namespace SilentUpdateTray
             if (!string.Equals(current, stable, StringComparison.OrdinalIgnoreCase))
             {
                 try { if (File.Exists(stable)) File.Delete(stable); } catch { }
-                try { if (Directory.Exists(AppEnvironment.StableDirectory)) Directory.Delete(AppEnvironment.StableDirectory, true); } catch { }
+                try
+                {
+                    string stableDirectory = Path.GetFullPath(AppEnvironment.StableDirectory);
+                    if (Directory.Exists(stableDirectory) && Directory.GetFileSystemEntries(stableDirectory).Length == 0)
+                    {
+                        Directory.Delete(stableDirectory, false);
+                    }
+                }
+                catch { }
             }
             else
             {
@@ -332,6 +382,16 @@ namespace SilentUpdateTray
     {
         public static CliResult Run(string fileName, string arguments, int timeoutMilliseconds)
         {
+            return RunCore(fileName, arguments, timeoutMilliseconds, Encoding.Default, false);
+        }
+
+        public static CliResult RunUtf8(string fileName, string arguments, int timeoutMilliseconds)
+        {
+            return RunCore(fileName, arguments, timeoutMilliseconds, new UTF8Encoding(false), true);
+        }
+
+        private static CliResult RunCore(string fileName, string arguments, int timeoutMilliseconds, Encoding outputEncoding, bool markUtf8)
+        {
             CliResult result = new CliResult();
             StringBuilder stdout = new StringBuilder();
             StringBuilder stderr = new StringBuilder();
@@ -343,11 +403,12 @@ namespace SilentUpdateTray
                 start.WindowStyle = ProcessWindowStyle.Hidden;
                 start.RedirectStandardOutput = true;
                 start.RedirectStandardError = true;
-                start.StandardOutputEncoding = Encoding.Default;
-                start.StandardErrorEncoding = Encoding.Default;
+                start.StandardOutputEncoding = outputEncoding ?? Encoding.Default;
+                start.StandardErrorEncoding = outputEncoding ?? Encoding.Default;
+                if (markUtf8) start.EnvironmentVariables["SILENTUPDATE_UTF8"] = "1";
                 try
                 {
-                    string processTemp = Path.Combine(AppEnvironment.SettingsDirectory, ".process-temp");
+                    string processTemp = AppEnvironment.TestMode ? Path.Combine(AppEnvironment.TestRoot, ".process-temp") : Path.GetTempPath();
                     Directory.CreateDirectory(processTemp);
                     start.EnvironmentVariables["TEMP"] = processTemp;
                     start.EnvironmentVariables["TMP"] = processTemp;

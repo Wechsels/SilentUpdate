@@ -10,7 +10,10 @@ namespace SilentUpdateTray
 {
     internal static class JsonUtil
     {
-        private static readonly JavaScriptSerializer Serializer = new JavaScriptSerializer();
+        private static JavaScriptSerializer Serializer
+        {
+            get { return new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 }; }
+        }
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
         public static Dictionary<string, object> ReadObject(string path)
@@ -24,6 +27,11 @@ namespace SilentUpdateTray
             {
                 return new Dictionary<string, object>();
             }
+            return ParseObject(text);
+        }
+
+        public static Dictionary<string, object> ParseObject(string text)
+        {
             object value = Serializer.DeserializeObject(text);
             Dictionary<string, object> dict = value as Dictionary<string, object>;
             return dict ?? new Dictionary<string, object>();
@@ -42,15 +50,7 @@ namespace SilentUpdateTray
             {
                 if (File.Exists(path))
                 {
-                    try
-                    {
-                        File.Replace(temp, path, null);
-                    }
-                    catch
-                    {
-                        File.Copy(temp, path, true);
-                        File.Delete(temp);
-                    }
+                    File.Replace(temp, path, null);
                 }
                 else
                 {
@@ -184,17 +184,18 @@ namespace SilentUpdateTray
         public static Dictionary<string, object> GetDict(Dictionary<string, object> parent, string key)
         {
             if (parent == null) return null;
-            object value;
-            if (!parent.TryGetValue(key, out value)) return null;
-            return value as Dictionary<string, object>;
+            return GetAny(parent, key, null) as Dictionary<string, object>;
         }
 
         public static object GetAny(Dictionary<string, object> parent, string key, object fallback)
         {
             if (parent == null) return fallback;
             object value;
-            if (!parent.TryGetValue(key, out value) || value == null) return fallback;
-            return value;
+            if (parent.TryGetValue(key, out value)) return value ?? fallback;
+            // PowerShell emits PascalCase history fields and camelCase state fields.
+            foreach (var pair in parent)
+                if (string.Equals(pair.Key, key, StringComparison.OrdinalIgnoreCase)) return pair.Value ?? fallback;
+            return fallback;
         }
 
         public static string GetString(Dictionary<string, object> parent, string key, string fallback)
@@ -227,9 +228,8 @@ namespace SilentUpdateTray
         public static List<string> GetStringList(Dictionary<string, object> parent, string key)
         {
             List<string> result = new List<string>();
-            if (parent == null || !parent.ContainsKey(key)) return result;
-            IEnumerable items = parent[key] as IEnumerable;
-            if (items == null || parent[key] is string) return result;
+            IEnumerable items = GetAny(parent, key, null) as IEnumerable;
+            if (items == null || items is string) return result;
             foreach (object item in items)
             {
                 if (item != null) result.Add(Convert.ToString(item, CultureInfo.InvariantCulture));

@@ -27,7 +27,7 @@ namespace SilentUpdateTray
             }
             if (!string.IsNullOrEmpty(AppEnvironment.UiSmokeDirectory))
             {
-                return SelfTest.RunUiSmoke(AppEnvironment.UiSmokeDirectory);
+                return SelfTest.RunUiSmoke(AppEnvironment.UiSmokeDirectory, Array.IndexOf(args, "--check-window-paint") >= 0);
             }
 
             string mutexName = "Local\\SilentUpdate.Tray.Instance." + AppEnvironment.InstanceScope;
@@ -50,6 +50,7 @@ namespace SilentUpdateTray
                 }
                 try
                 {
+                    if (AppEnvironment.RequestExit) return 0;
                     BackendService backend = new BackendService();
                     TraySettings settings = TraySettings.Load();
                     bool showInitially = AppEnvironment.RequestShow;

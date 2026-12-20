@@ -4,9 +4,9 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
-using System.Text;
-using System.Threading;
+using System.Linq;
 using System.Windows.Forms;
+using Data = System.Collections.Generic.Dictionary<string, object>;
 
 namespace SilentUpdateTray
 {
@@ -15,658 +15,403 @@ namespace SilentUpdateTray
         private readonly BackendService backend;
         private readonly TrayApplicationContext trayContext;
         private TraySettings traySettings;
-        private readonly System.Windows.Forms.Timer refreshTimer;
-        private readonly List<Panel> pages = new List<Panel>();
-        private readonly List<NavButton> navButtons = new List<NavButton>();
-        private readonly string[] pageTitles = new string[] { "概览", "常规与安全设置", "更新策略与重试", "历史与日志", "关于与卸载" };
-        private readonly string[] pageSubtitles = new string[] {
-            "查看监控状态、安全条件与最近维护结果",
-            "控制托盘、开机自启、空闲判定和资源安全阈值",
-            "配置 winget 来源、静默安装边界、排除项和重试策略",
-            "检查每个软件的处理结果与后台运行日志",
-            "版本、运行目录、项目主页和完整卸载"
-        };
+        private readonly Timer refresh = new Timer { Interval = 2500 };
+        private readonly ToolTip tips = new ToolTip { AutoPopDelay = 15000 };
+        private readonly List<Canvas> pages = new List<Canvas>();
+        private readonly List<CommandButton> nav = new List<CommandButton>();
+        private readonly List<Button> actions = new List<Button>();
+        private readonly string[] titles = { "维护概览", "更新队列", "历史与日志", "运行计划", "安全条件", "更新策略", "关于" };
+        private readonly string[] icons = { "overview", "queue", "history", "plan", "shield", "policy", "about" };
+        private Label title, status, phase, detail, lastRun;
+        private readonly Label[] values = new Label[4];
+        private CommandButton pause;
+        private ProgressBar progress;
+        private bool allowClose, busy, ready, bootstrapFailed;
+        private int current;
+        private string bootstrapMessage = "正在准备后台组件…";
+        private Data messages = new Data();
+        private static int P(double value) { return Theme.P(value); }
 
-        private Panel contentHost;
-        private Label headerTitle;
-        private Label headerSubtitle;
-        private Label headerStatusLabel;
-        private Panel headerBadge;
-        private Panel headerPanel;
-        private ProgressBar busyBar;
-        private int currentPage = 0;
-        private bool allowClose = false;
-        private bool userHidden = false;
-        private bool initialShownHandled = false;
-        private bool actionRunning = false;
-        private bool configLoaded = false;
-        private string bootstrapMessage = "正在准备后台组件...";
-        private bool bootstrapSucceeded = false;
-
-        // Overview
-        private CardPanel statusBand;
-        private Label statusPhaseLabel;
-        private Label statusDetailLabel;
-        private Label statIdle;
-        private Label statPower;
-        private Label statQueue;
-        private Label statLastRun;
-        private Label overviewSummary;
-        private Label overviewActive;
-        private Label overviewPaths;
-        private Label overviewLogPath;
-        private Button overviewCheckButton;
-        private Button overviewUpdateButton;
-        private Button overviewPauseButton;
-        private Button overviewRefreshButton;
-
-        // General / safety
-        private ToggleSwitch toggleAutoStart;
-        private ToggleSwitch toggleHideTray;
-        private NumericUpDown numIdleMinutes;
-        private NumericUpDown numIntervalSeconds;
-        private NumericUpDown numStartupDelay;
-        private CheckBox chkRequireAc;
-        private CheckBox chkRequireIdle;
-        private CheckBox chkCpuEnabled;
-        private CheckBox chkDiskEnabled;
-        private CheckBox chkNetworkEnabled;
-        private NumericUpDown numCpuThreshold;
-        private NumericUpDown numCpuSamples;
-        private NumericUpDown numCpuInterval;
-        private NumericUpDown numMemMin;
-        private NumericUpDown numDiskThreshold;
-        private NumericUpDown numDiskSamples;
-        private NumericUpDown numDiskInterval;
-        private TextBox txtNetworkUrls;
-        private TextBox txtComputeNames;
-        private TextBox txtTransferNames;
-        private TextBox txtConflictNames;
-        private Label generalSavedLabel;
-        private Button generalSaveButton;
-        private Button generalReloadButton;
-
-        // Update policy
-        private TextBox txtSources;
-        private TextBox txtExcludedSources;
-        private TextBox txtAllowedInstallers;
-        private TextBox txtExcludeIds;
-        private TextBox txtExcludePatterns;
-        private TextBox txtSafeCancelIds;
-        private CheckBox chkOnlyUserScope;
-        private CheckBox chkSkipUnknownScope;
-        private CheckBox chkSkipUnsafeInstaller;
-        private NumericUpDown numPackageTimeout;
-        private NumericUpDown numRetryBase;
-        private NumericUpDown numRetryMax;
-        private NumericUpDown numRetryAttempts;
-        private NumericUpDown numDiscoveryFailure;
-        private Label updateSavedLabel;
-        private Button updateSaveButton;
-        private Button updateReloadButton;
-
-        // History / logs
-        private DataGridView historyGrid;
-        private TextBox logBox;
-        private Label historySummaryLabel;
-
-        // About
-        private Label aboutVersionLabel;
-        private Label aboutRuntimeLabel;
-        private Label aboutTaskLabel;
-        private Label aboutExeLabel;
-
-        public SettingsForm(BackendService backendService, TrayApplicationContext context, TraySettings settings)
+        public SettingsForm(BackendService service, TrayApplicationContext context, TraySettings settings, int testDpi = 0)
         {
-            backend = backendService;
+            backend = service;
             trayContext = context;
             traySettings = settings;
-
+            AutoScaleMode = AutoScaleMode.None;
+            var area = Screen.PrimaryScreen.WorkingArea;
+            using (var graphics = Graphics.FromHwnd(IntPtr.Zero))
+                Theme.Scale = Math.Max(.85f, Math.Min((testDpi > 0 ? testDpi : graphics.DpiX) / 96f,
+                    Math.Min((area.Width - 40) / 912f, (area.Height - 95) / 580f)));
             Text = "SilentUpdate";
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(1180, 760);
-            MinimumSize = new Size(980, 660);
-            BackColor = Theme.Background;
-            ForeColor = Theme.Text;
-            Font = Theme.Regular(9F);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
-
+            ClientSize = new Size(Math.Min(P(1080), area.Width - 40), Math.Min(P(704), area.Height - 95));
+            MinimumSize = SizeFromClientSize(new Size(P(912), P(560)));
+            Font = Theme.Face(14);
+            ForeColor = Theme.Ink;
+            BackColor = Color.White;
+            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            KeyPreview = true;
+            SuspendLayout();
             BuildShell();
-            BuildOverviewPage();
-            BuildGeneralPage();
-            BuildUpdatePolicyPage();
-            BuildHistoryPage();
-            BuildAboutPage();
+            BuildOverview();
+            BuildQueue();
+            BuildHistory();
+            BuildEditors();
+            BuildAbout();
+            ResumeLayout(true);
+            MountPages();
             SelectPage(0);
-
-            refreshTimer = new System.Windows.Forms.Timer();
-            refreshTimer.Interval = 2500;
-            refreshTimer.Tick += delegate
-            {
-                if (Visible && !userHidden && !actionRunning) RefreshOverview();
-            };
-            refreshTimer.Start();
-
-            Shown += delegate
-            {
-                if (!initialShownHandled)
-                {
-                    initialShownHandled = true;
-                    ReloadAllData(false);
-                }
-            };
+            refresh.Tick += delegate { if (Visible) ReadStatus(); };
+            VisibleChanged += delegate { refresh.Enabled = Visible && !allowClose; };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
-                if (!allowClose && e.CloseReason == CloseReason.UserClosing)
+                // WM_CLOSE sent directly (e.g. Process.CloseMainWindow) is TaskManagerClosing.
+                if (!allowClose && (e.CloseReason == CloseReason.UserClosing || e.CloseReason == CloseReason.TaskManagerClosing))
                 {
                     e.Cancel = true;
-                    userHidden = true;
-                    NativeMethods.HideWindow(Handle);
+                    Hide();
                 }
             };
+            FormClosed += delegate { refresh.Dispose(); tips.Dispose(); };
         }
 
-        public void PrepareForExit()
+        private static T Place<T>(Control host, T child, int x, int y, int width, int height,
+                                  AnchorStyles anchor = AnchorStyles.Left | AnchorStyles.Top) where T : Control
         {
-            allowClose = true;
-            refreshTimer.Stop();
+            child.SetBounds(P(x), P(y), P(width), P(height));
+            host.Controls.Add(child);
+            child.Anchor = anchor;
+            return child;
         }
 
-        public void RestoreFromTray()
-        {
-            userHidden = false;
-            if (!IsHandleCreated) Show();
-            else NativeMethods.ShowWindow(Handle);
-            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-        }
+        private const AnchorStyles Stretch = AnchorStyles.Left | AnchorStyles.Top | AnchorStyles.Right;
+        private const AnchorStyles RightTop = AnchorStyles.Right | AnchorStyles.Top;
+        private const AnchorStyles Fill = Stretch | AnchorStyles.Bottom;
 
-        protected override void WndProc(ref Message m)
+        private CommandButton ActionButton(Control host, string text, string kind, string glyph, Action action,
+                                           int x, int y, int w, int h, AnchorStyles anchor = AnchorStyles.Left | AnchorStyles.Top)
         {
-            const int WM_CLOSE = 0x0010;
-            if (m.Msg == WM_CLOSE && !allowClose)
-            {
-                userHidden = true;
-                NativeMethods.HideWindow(Handle);
-                m.Result = IntPtr.Zero;
-                return;
-            }
-            base.WndProc(ref m);
-        }
-
-        public int AutomationPageCount
-        {
-            get { return pages.Count; }
-        }
-
-        public string AutomationOverviewPathText
-        {
-            get { return overviewPaths == null ? "" : overviewPaths.Text; }
-        }
-
-        public void ShowPageForAutomation(int index)
-        {
-            SelectPage(index);
-            Application.DoEvents();
-        }
-
-        public void ReloadForAutomation()
-        {
-            ReloadAllData(true);
-            Application.DoEvents();
+            var button = Place(host, new CommandButton(text, kind, glyph, action), x, y, w, h, anchor);
+            actions.Add(button);
+            return button;
         }
 
         private void BuildShell()
         {
-            Panel sidebar = new Panel();
-            sidebar.Dock = DockStyle.Left;
-            sidebar.Width = 224;
-            sidebar.BackColor = Theme.Sidebar;
-            Controls.Add(sidebar);
-
-            Panel divider = new Panel();
-            divider.Dock = DockStyle.Right;
-            divider.Width = 1;
-            divider.BackColor = Theme.Line;
-            sidebar.Controls.Add(divider);
-
-            PictureBox brandIcon = new PictureBox();
-            brandIcon.Location = new Point(22, 22);
-            brandIcon.Size = new Size(30, 30);
-            brandIcon.SizeMode = PictureBoxSizeMode.CenterImage;
-            brandIcon.BackColor = Color.Transparent;
-            try { brandIcon.Image = Icon.ExtractAssociatedIcon(Application.ExecutablePath).ToBitmap(); } catch { }
-            sidebar.Controls.Add(brandIcon);
-
-            Label brand = Theme.Label("SilentUpdate", 9F, Theme.Text, true);
-            brand.Location = new Point(58, 21);
-            sidebar.Controls.Add(brand);
-            Label brandSub = Theme.Label("后台维护控制台", 8F, Theme.Muted, false);
-            brandSub.Location = new Point(61, 44);
-            sidebar.Controls.Add(brandSub);
-
-            Label navCaption = Theme.Label("导航", 8F, Theme.Muted, true);
-            navCaption.Location = new Point(28, 100);
-            sidebar.Controls.Add(navCaption);
-
-            string[] navText = new string[] { "概览", "常规与安全", "更新策略", "历史与日志", "关于" };
-            for (int i = 0; i < navText.Length; i++)
+            var rail = Place(this, new Canvas { BackColor = Theme.Rail }, 0, 0, 192, 704);
+            rail.Height = ClientSize.Height;
+            rail.Anchor |= AnchorStyles.Bottom;
+            rail.Paint += delegate(object sender, PaintEventArgs e)
             {
-                int pageIndex = i;
-                NavButton button = new NavButton(navText[i]);
-                button.Location = new Point(12, 128 + i * 46);
-                button.Width = 198;
-                button.Click += delegate { SelectPage(pageIndex); };
-                sidebar.Controls.Add(button);
-                navButtons.Add(button);
-            }
-
-            Label version = Theme.Label("v" + AppEnvironment.AppVersion + "  ·  用户级", 8F, Theme.Muted, false);
-            version.Location = new Point(25, 660);
-            version.Anchor = AnchorStyles.Left | AnchorStyles.Bottom;
-            sidebar.Controls.Add(version);
-
-            Panel main = new Panel();
-            main.Dock = DockStyle.Fill;
-            main.BackColor = Theme.Background;
-            main.Padding = new Padding(28, 18, 28, 22);
-            Controls.Add(main);
-            main.BringToFront();
-
-            Panel header = new Panel();
-            headerPanel = header;
-            header.Dock = DockStyle.Top;
-            header.Height = 100;
-            header.BackColor = Theme.Background;
-            headerTitle = Theme.Label("概览", 16F, Theme.Text, true);
-            headerTitle.Location = new Point(0, 10);
-            header.Controls.Add(headerTitle);
-            headerSubtitle = Theme.Label(pageSubtitles[0], 8.8F, Theme.Muted, false);
-            headerSubtitle.Location = new Point(2, 52);
-            header.Controls.Add(headerSubtitle);
-
-            headerBadge = new Panel();
-            headerBadge.Size = new Size(120, 28);
-            headerBadge.BackColor = Theme.AccentSoft;
-            headerBadge.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            header.Controls.Add(headerBadge);
-            headerStatusLabel = Theme.Label("", 8.5F, Theme.Muted, false);
-            headerStatusLabel.AutoSize = false;
-            headerStatusLabel.TextAlign = ContentAlignment.MiddleCenter;
-            headerStatusLabel.Location = new Point(8, 4);
-            headerStatusLabel.Size = new Size(104, 20);
-            headerBadge.Controls.Add(headerStatusLabel);
-
-            busyBar = new ProgressBar();
-            busyBar.Style = ProgressBarStyle.Marquee;
-            busyBar.MarqueeAnimationSpeed = 24;
-            busyBar.Size = new Size(104, 4);
-            busyBar.Visible = false;
-            header.Controls.Add(busyBar);
-
-            header.Resize += delegate
-            {
-                headerBadge.Location = new Point(Math.Max(0, header.ClientSize.Width - headerBadge.Width - 4), 26);
-                busyBar.Location = new Point(Math.Max(0, header.ClientSize.Width - busyBar.Width - 12), 66);
+                Brand.Draw(e.Graphics, P(22), P(27), P(32));
+                using (var p = new Pen(Theme.Line))
+                {
+                    e.Graphics.DrawLine(p, rail.Width - 1, 0, rail.Width - 1, rail.Height);
+                    e.Graphics.DrawLine(p, P(23), P(254), P(168), P(254));
+                }
             };
+            Place(rail, Theme.Label("SilentUpdate", 17, Theme.Ink, true), 60, 23, 131, 40);
+            for (int i = 0; i < titles.Length; i++)
+            {
+                int n = i;
+                var item = Place(rail, new CommandButton(titles[i], "nav", icons[i], delegate { SelectPage(n); }),
+                    13, 94 + 48 * i + (i >= 3 ? 35 : 0), 166, 42);
+                if (i == 6)
+                {
+                    item.Top = rail.Height - P(92);
+                    item.Anchor = AnchorStyles.Left | AnchorStyles.Bottom;
+                }
+                nav.Add(item);
+            }
+            var version = Place(rail, Theme.Label("v" + AppEnvironment.AppVersion + "   ·   当前用户", 12, Theme.Muted), 28, 0, 152, 24);
+            version.Top = rail.Height - P(44);
+            version.Anchor = AnchorStyles.Left | AnchorStyles.Bottom;
+            title = Place(this, Theme.Label("", 24, Theme.Ink, true), 222, 19, 230, 48);
+            status = Place(this, Theme.Label("", 13, Theme.Muted), 456, 27, 220, 32);
+            status.TextAlign = ContentAlignment.MiddleRight;
+            status.Width = ClientSize.Width - status.Left - P(85);
+            status.Anchor = Stretch;
+            var reload = Place(this, new CommandButton("", "outline", "refresh", RefreshCurrent), 0, 26, 36, 34);
+            reload.Left = ClientSize.Width - P(68);
+            reload.Anchor = RightTop;
+            reload.AccessibleName = "刷新";
+            tips.SetToolTip(reload, "刷新运行状态  (F5)");
+            progress = Place(this, new ProgressBar { Style = ProgressBarStyle.Marquee, Visible = false }, 224, 72, 824, 3, Stretch);
+            progress.Width = ClientSize.Width - progress.Left - P(32);
+            foreach (var name in titles)
+            {
+                var page = new Canvas { Visible = false, AccessibleName = name };
+                // Build each page on a single reference canvas before applying the actual window size.
+                page.Size = new Size(P(824), P(598));
+                pages.Add(page);
+            }
+        }
 
-            contentHost = new DoubleBufferedPanel();
-            contentHost.Dock = DockStyle.Fill;
-            contentHost.BackColor = Theme.Background;
-            main.Controls.Add(contentHost);
-            main.Controls.Add(header);
+        private void MountPages()
+        {
+            foreach (var page in pages)
+            {
+                page.Location = new Point(P(224), P(82));
+                Controls.Add(page);
+                page.Size = new Size(ClientSize.Width - P(256), ClientSize.Height - P(106));
+                page.Anchor = Fill;
+            }
         }
 
         private void SelectPage(int index)
         {
-            if (index < 0 || index >= pages.Count) return;
-            currentPage = index;
-            for (int i = 0; i < pages.Count; i++) pages[i].Visible = (i == index);
-            for (int i = 0; i < navButtons.Count; i++) navButtons[i].Selected = (i == index);
-            headerTitle.Text = pageTitles[index];
-            headerSubtitle.Text = pageSubtitles[index];
-
-            if (index == 0) RefreshOverview();
-            else if (index == 3)
+            current = index;
+            for (int i = 0; i < pages.Count; i++)
             {
-                RefreshHistory();
-                RefreshLogs();
+                nav[i].Selected = i == index;
+                nav[i].Invalidate();
+                pages[i].Visible = i == index;
             }
-            else if (index == 4) RefreshAbout();
+            title.Text = titles[index];
+            RefreshCurrent();
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == Keys.F5) { RefreshCurrent(); return true; }
+            if (keyData == (Keys.Control | Keys.S) && current >= 3 && current <= 5) { SaveSettings(); return true; }
+            if (keyData == (Keys.Control | Keys.Tab)) { SelectPage((current + 1) % pages.Count); return true; }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        public void PrepareForExit() { allowClose = true; refresh.Stop(); }
+        public void RestoreFromTray()
+        {
+            if (!Visible) Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            RefreshCurrent();
         }
 
         public void OnBootstrapCompleted(bool success, string message)
         {
-            bootstrapSucceeded = success;
+            ready = success && backend.Runtime.Exists;
+            bootstrapFailed = !success;
             bootstrapMessage = message;
-            if (InvokeRequired)
+            if (ready)
             {
-                BeginInvoke(new Action(delegate { OnBootstrapCompleted(success, message); }));
-                return;
+                messages = Read(Path.Combine(backend.Runtime.RootPath, "resources", "messages.json"));
+                LoadEditors();
             }
-            ReloadAllData(true);
+            RefreshCurrent();
         }
 
-        private void ReloadAllData(bool fromBootstrap)
+        private void RefreshCurrent()
         {
-            RuntimeInfo info = backend.LocateRuntime();
-            if (info.Exists)
-            {
-                LoadTraySettingsIntoEditors();
-                LoadConfigIntoEditors();
-                RefreshOverview();
-                RefreshHistory();
-                RefreshLogs();
-                RefreshAbout();
-                if (!fromBootstrap) SetHeaderStatus("已重新载入", false);
-            }
-            else
-            {
-                SetHeaderStatus(bootstrapMessage, true);
-            }
+            ReadStatus();
+            if (current == 2) RefreshHistory();
+            if (current == 2) RefreshLogs();
+            if (current == 6) RefreshAbout();
         }
 
-        private void SetHeaderStatus(string text, bool busy)
+        private void BuildOverview()
         {
-            if (InvokeRequired)
+            var page = pages[0];
+            var sky = Place(page, new NightSky(), 0, 0, 824, 194, Stretch);
+            phase = Place(sky, Theme.Label("", 28, Color.White, true), 26, 24, 530, 46, Stretch);
+            detail = Place(sky, Theme.Label("", 14, Color.FromArgb(228, 238, 255)), 28, 71, 533, 29, Stretch);
+            ActionButton(sky, "检查更新", "white", "search", TriggerCheck, 30, 125, 119, 39);
+            ActionButton(sky, "立即维护", "glass", "play", TriggerUpdate, 160, 125, 117, 39);
+            pause = ActionButton(sky, "暂停", "glass", "pause", PauseMenu, 288, 125, 94, 39);
+            string[] labels = { "已空闲", "电源", "维护时段", "队列" };
+            string[] symbols = { "clock", "power", "plan", "queue" };
+            var strip = Place(page, new Canvas(), 0, 207, 824, 101, Stretch);
+            for (int i = 0; i < 4; i++)
             {
-                BeginInvoke(new Action(delegate { SetHeaderStatus(text, busy); }));
-                return;
+                var cell = Place(strip, new Canvas(), i * 206, 0, 206, 100);
+                int n = i;
+                cell.Paint += delegate(object sender, PaintEventArgs e)
+                {
+                    if (n > 0) using (var pen = new Pen(Theme.Line)) e.Graphics.DrawLine(pen, 0, P(26), 0, P(73));
+                    Theme.Glyph(e.Graphics, symbols[n], Theme.Muted, P(17), P(23), P(17));
+                };
+                Place(cell, Theme.Label(labels[i], 13, Theme.Muted), 38, 18, 115, 27);
+                values[i] = Place(cell, Theme.Label("—", 17, Theme.Ink, true), 15, 44, 187, 34, Stretch);
             }
-            headerStatusLabel.Text = text ?? "";
-            int width = Math.Max(112, TextRenderer.MeasureText(headerStatusLabel.Text, headerStatusLabel.Font).Width + 22);
-            headerBadge.Width = width;
-            headerStatusLabel.Width = width - 16;
-            headerBadge.Visible = !string.IsNullOrWhiteSpace(headerStatusLabel.Text);
-            headerBadge.Location = new Point(Math.Max(0, headerPanel.ClientSize.Width - headerBadge.Width - 4), 26);
-            busyBar.Location = new Point(Math.Max(0, headerPanel.ClientSize.Width - busyBar.Width - 12), 66);
-            busyBar.Visible = busy;
-            Cursor = busy ? Cursors.AppStarting : Cursors.Default;
+            strip.Resize += delegate
+            {
+                for (int i = 0; i < strip.Controls.Count; i++)
+                    strip.Controls[i].SetBounds(i * strip.Width / 4, 0, strip.Width / 4, strip.Height);
+            };
+            strip.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                using (var pen = new Pen(Theme.Line)) e.Graphics.DrawLine(pen, 0, strip.Height - 1, strip.Width, strip.Height - 1);
+            };
+            Place(page, Theme.Label("最近更新", 18, Theme.Ink, true), 0, 324, 100, 37);
+            lastRun = Place(page, Theme.Label("", 13, Theme.Muted), 102, 325, 600, 37, Stretch);
+            Place(page, new CommandButton("查看全部", "link", "history", delegate { SelectPage(2); }), 719, 326, 105, 34, RightTop);
+            recent = MakeGrid(page, 372, 226, new[] { "软件", "版本变化", "结果", "时间" }, 32, 32, 15, 21);
         }
 
-        private void SetActionButtonsEnabled(bool enabled)
+        private static Data Read(string path)
         {
-            overviewCheckButton.Enabled = enabled;
-            overviewUpdateButton.Enabled = enabled;
-            overviewPauseButton.Enabled = enabled;
-            overviewRefreshButton.Enabled = enabled;
-            generalSaveButton.Enabled = enabled;
-            updateSaveButton.Enabled = enabled;
+            try { return JsonUtil.ReadObject(path); }
+            catch { return new Data(); }
         }
 
-        private void RefreshOverview()
+        internal static bool IsPaused(Data control)
         {
-            RuntimeInfo info = backend.Runtime;
-            if (!info.Exists)
+            DateTime until;
+            return JsonUtil.GetBool(control, "manualPaused", false) &&
+                (!DateTime.TryParse(JsonUtil.GetString(control, "pauseUntilUtc", ""), CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out until) || until > DateTime.UtcNow);
+        }
+
+        private static bool TryTime(string text, out DateTime value)
+        {
+            if (!DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out value)) return false;
+            value = value.ToLocalTime();
+            return true;
+        }
+
+        private static string LocalTime(Data data, string key)
+        {
+            DateTime time;
+            return TryTime(JsonUtil.GetString(data, key, ""), out time) ? time.ToString("MM-dd  HH:mm") : "—";
+        }
+
+        private void ReadStatus()
+        {
+            var info = backend.Runtime;
+            var state = Read(info.StatePath);
+            var control = Read(info.ControlPath);
+            var config = Read(info.ConfigPath);
+            var monitor = JsonUtil.GetDict(state, "monitor");
+            var maintenance = JsonUtil.GetDict(state, "lastMaintenance");
+            var window = JsonUtil.GetDict(JsonUtil.GetDict(config, "schedule"), "window");
+            var active = JsonUtil.GetDict(state, "activePackage");
+            var orphan = JsonUtil.GetDict(state, "orphanProcess");
+            var reasons = JsonUtil.GetStringList(state, "lastPauseReasons");
+            bool paused = IsPaused(control);
+            bool running = JsonUtil.GetBool(monitor, "running", false);
+            string stage = JsonUtil.GetString(state, "phase", "starting");
+            string heading = JsonUtil.GetString(messages, "phase." + stage, "准备中");
+            string text = string.Join("；", reasons.Select(r => JsonUtil.GetString(messages, "reason." + r, r)));
+            double threshold = JsonUtil.GetDouble(JsonUtil.GetDict(config, "monitor"), "idleThresholdMinutes", 30);
+            bool limited = JsonUtil.GetBool(window, "enabled", false);
+            string schedule = limited ? JsonUtil.GetString(window, "start", "") + " – " + JsonUtil.GetString(window, "end", "") : "全天";
+            if (stage == "waiting_for_idle" && !reasons.Contains("idle_probe_failed"))
             {
-                statusPhaseLabel.Text = bootstrapSucceeded ? "后台组件未就绪" : "正在准备后台组件";
-                statusDetailLabel.Text = bootstrapMessage;
-                statIdle.Text = "—";
-                statPower.Text = AppEnvironment.IsOnAcPower() ? "已接通 AC" : "电池供电";
-                statQueue.Text = "—";
-                statLastRun.Text = "—";
-                overviewSummary.Text = bootstrapMessage;
-                overviewActive.Text = "正在安装：无";
-                overviewPaths.Text = "运行目录：" + info.RootPath;
-                overviewUpdateButton.Enabled = false;
-                overviewCheckButton.Enabled = false;
-                overviewPauseButton.Enabled = false;
-                return;
+                heading = "等待电脑空闲";
+                text = "连续空闲 " + threshold + " 分钟后检查安全条件，满足时自动更新。";
             }
-
-            Dictionary<string, object> state = SafeRead(info.StatePath);
-            Dictionary<string, object> control = SafeRead(info.ControlPath);
-            Dictionary<string, object> config = SafeRead(info.ConfigPath);
-            Dictionary<string, object> monitorConfig = JsonUtil.GetDict(config, "monitor");
-            string phase = JsonUtil.GetString(state, "phase", "starting");
-            bool manualPaused = JsonUtil.GetBool(control, "manualPaused", false);
-            string phaseText = manualPaused ? "已手动暂停" : TranslatePhase(phase);
-
+            else if (reasons.Contains("outside_window")) { heading = "等待维护时段"; text = "仅在所选日期的 " + schedule + " 启动自动维护。"; }
+            else if (stage == "idle") { heading = "等待下一次维护"; text = "当前没有到期的更新任务。"; }
+            else if (stage == "maintaining") text = "正在评估更新，安装期间不会强制结束进程。";
+            else if (stage == "config_error") text = "请在“关于”中打开配置文件，修正后重新载入。";
+            if (!running && stage != "maintaining" && stage != "config_error")
+            {
+                heading = "后台监控未运行";
+                text = "请检查登录自启和计划任务的运行状态。";
+            }
+            if (paused)
+            {
+                heading = "自动维护已暂停";
+                string until = LocalTime(control, "pauseUntilUtc");
+                text = until == "—" ? "手动恢复前，后台不会启动新的更新。" : "将在 " + until + " 自动恢复。";
+            }
+            if (active != null) { heading = "正在安装更新"; text = JsonUtil.GetString(active, "name", "") + "   " + JsonUtil.GetString(active, "toVersion", ""); }
+            if (orphan != null) { heading = "等待安装程序退出"; text = JsonUtil.GetString(orphan, "packageId", "") + " 已超时，后续更新暂缓。"; }
+            if (!ready) { heading = bootstrapFailed ? "后台启动失败" : "正在启动"; text = bootstrapMessage; }
+            if (ready && running && stage == "paused" && !paused && reasons.Contains("manual_paused"))
+                { heading = "等待重新评估"; text = "自动维护已恢复，下次检查时重新评估。"; }
+            if (!busy)
+            {
+                status.Text = !ready ? heading : paused ? "自动维护已暂停" : running ? "后台监控中" : "监控未运行";
+                status.ForeColor = ready && running && !paused ? Theme.Green : Theme.Muted;
+                foreach (var button in actions) button.Enabled = ready;
+            }
+            phase.Text = heading;
+            detail.Text = text;
+            pause.Text = paused ? "恢复" : "暂停";
+            pause.Glyph = paused ? "play" : "pause";
             double? idle = NativeMethods.GetIdleSeconds();
-            double idleThreshold = JsonUtil.GetDouble(monitorConfig, "idleThresholdMinutes", 30) * 60.0;
-            string idleText = idle.HasValue ? FormatDuration((int)idle.Value) : "未知";
-            string powerText = AppEnvironment.IsOnAcPower() ? "已接通 AC" : "电池供电";
-
-            int queueCount = CountList(state, "queue");
-            Dictionary<string, object> lastMaintenance = JsonUtil.GetDict(state, "lastMaintenance");
-            string outcome = JsonUtil.GetString(lastMaintenance, "outcome", "");
-            string lastRun = lastMaintenance == null ? "尚未执行" : TranslateOutcome(outcome);
-
-            statusPhaseLabel.Text = phaseText;
-            string detail = manualPaused
-                ? "自动维护已暂停，后台监控仍在运行"
-                : (idle.HasValue && idle.Value >= idleThreshold
-                    ? "空闲阈值已满足，等待其他安全条件"
-                    : "检测到键鼠活动，达到阈值后再评估");
-            statusDetailLabel.Text = detail;
-            statIdle.Text = idle.HasValue ? FormatDurationShort((int)idle.Value) : "未知";
-            statPower.Text = powerText;
-            statQueue.Text = queueCount.ToString(CultureInfo.InvariantCulture) + " 项";
-            statLastRun.Text = lastRun;
-            overviewPauseButton.Text = manualPaused ? "恢复" : "暂停";
-            overviewPauseButton.Enabled = !actionRunning;
-            overviewCheckButton.Enabled = !actionRunning;
-            overviewUpdateButton.Enabled = !actionRunning;
-            overviewRefreshButton.Enabled = !actionRunning;
-
-            Color bandColor = manualPaused ? Theme.WarnSoft : Theme.AccentSoft;
-            Color labelColor = manualPaused ? Theme.Warn : Theme.AccentDark;
-            if (phase == "blocked" || phase == "interrupted") { bandColor = Theme.WarnSoft; labelColor = Theme.Warn; }
-            statusBand.BackColor = bandColor;
-            statusPhaseLabel.ForeColor = labelColor;
-
-            string activeText = "正在安装：无";
-            Dictionary<string, object> active = state.ContainsKey("activePackage") ? state["activePackage"] as Dictionary<string, object> : null;
-            if (active != null)
-            {
-                activeText = "正在安装：" + JsonUtil.GetString(active, "name", "") + "（" + JsonUtil.GetString(active, "id", "") + "）";
-            }
-            Dictionary<string, object> orphan = state.ContainsKey("orphanProcess") ? state["orphanProcess"] as Dictionary<string, object> : null;
-            if (orphan != null)
-            {
-                activeText += "  ·  等待超时进程自然结束 PID " + JsonUtil.GetString(orphan, "processId", "?");
-            }
-            overviewActive.Text = activeText;
-
-            if (lastMaintenance != null)
-            {
-                overviewSummary.Text = "上次维护：" + TranslateOutcome(outcome)
-                    + "  ·  处理 " + JsonUtil.GetInt(lastMaintenance, "processed", 0)
-                    + "  ·  成功 " + JsonUtil.GetInt(lastMaintenance, "succeeded", 0)
-                    + "  ·  失败 " + JsonUtil.GetInt(lastMaintenance, "failed", 0)
-                    + "  ·  剩余 " + JsonUtil.GetInt(lastMaintenance, "pending", queueCount);
-            }
-            else
-            {
-                overviewSummary.Text = "上次维护：尚未执行。首次自动维护会在空闲和所有安全条件满足后运行。";
-            }
-            overviewPaths.Text = "运行目录： " + info.RootPath;
-            overviewLogPath.Text = "日志：" + Path.Combine(info.LogsPath, "silentupdate.log");
+            values[0].Text = !idle.HasValue ? "未知" : idle < 60 ? (int)idle.Value + " 秒" :
+                idle < 3600 ? (int)idle.Value / 60 + " 分钟" : (int)idle.Value / 3600 + " 小时 " + (int)idle.Value / 60 % 60 + " 分";
+            var power = SystemInformation.PowerStatus.PowerLineStatus;
+            values[1].Text = power == PowerLineStatus.Online ? "已接通电源" : power == PowerLineStatus.Offline ? "电池供电" : "未知";
+            values[2].Text = schedule;
+            var queue = Items(state, "queue").ToList();
+            values[3].Text = queue.Count + " 项待处理";
+            lastRun.Text = maintenance == null ? "" : "上次维护   " + JsonUtil.GetInt(maintenance, "succeeded", 0)
+                + " 成功  ·  " + JsonUtil.GetInt(maintenance, "failed", 0) + " 失败  ·  " + LocalTime(maintenance, "endedAtUtc");
+            if (current == 1 && !showPreview) ShowQueue(queue);
+            if ((current == 0 || current == 2) && File.GetLastWriteTimeUtc(info.HistoryPath) != historyStamp) RefreshHistory();
         }
 
-        public void TriggerCheck()
+        private void PauseMenu()
         {
-            RunAction("check", 240, "正在检查可更新软件", true);
-        }
-
-        public void TriggerUpdate()
-        {
-            RunAction("update", 900, "正在执行手动维护", true);
+            if (IsPaused(Read(backend.Runtime.ControlPath))) { TriggerPauseToggle(); return; }
+            var menu = new ContextMenuStrip { Font = Theme.Face(14) };
+            menu.Items.Add("暂停 1 小时", null, delegate { PauseFor(60); });
+            menu.Items.Add("暂停 4 小时", null, delegate { PauseFor(240); });
+            menu.Items.Add("暂停 24 小时", null, delegate { PauseFor(1440); });
+            menu.Items.Add("暂停至手动恢复", null, delegate { PauseFor(0); });
+            menu.Closed += delegate { menu.Dispose(); };
+            menu.Show(pause, 0, pause.Height);
         }
 
         public void TriggerPauseToggle()
         {
-            Dictionary<string, object> control = SafeRead(backend.Runtime.ControlPath);
-            bool paused = JsonUtil.GetBool(control, "manualPaused", false);
-            RunAction(paused ? "resume" : "pause", 40, paused ? "正在恢复自动维护" : "正在暂停自动维护", false);
+            if (IsPaused(Read(backend.Runtime.ControlPath))) RunCommand("resume", "正在恢复自动维护…", 40);
+            else PauseFor(0);
+        }
+        public void PauseFor(int minutes) { RunCommand(minutes > 0 ? "pause --minutes " + minutes : "pause", "正在暂停自动维护…", 40); }
+        public void TriggerCheck() { RunCommand("check --json", "正在检查更新…", 600); }
+        public void TriggerUpdate()
+        {
+            if (!ready || busy) return;
+            if (MessageBox.Show(this, "手动维护将跳过空闲等待、暂停和维护时段，仍会检查电源与资源。将按已保存的策略处理队列或执行到期的发现。继续吗？",
+                "立即维护", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.OK)
+                RunCommand("update", "正在执行手动维护…", 86400);
         }
 
-        private void RunAction(string command, int timeoutSeconds, string busyText, bool showOutput)
+        private void SetBusy(bool value, string text)
         {
-            if (actionRunning) return;
-            if (!backend.Runtime.Exists)
+            busy = value;
+            foreach (var button in actions) button.Enabled = !busy && ready;
+            progress.Visible = busy;
+            status.Text = text;
+            status.ForeColor = Theme.Blue;
+        }
+
+        private void RunCommand(string command, string text, int timeout)
+        {
+            if (!ready || busy) return;
+            SetBusy(true, text);
+            backend.RunCliAsync(command, timeout, delegate(CliResult result)
             {
-                MessageBox.Show(this, bootstrapMessage, "SilentUpdate", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-            actionRunning = true;
-            SetActionButtonsEnabled(false);
-            SetHeaderStatus(busyText, true);
-            backend.RunCliAsync(command, timeoutSeconds, delegate(CliResult result)
-            {
-                try
+                trayContext.PostToUi(delegate
                 {
-                    BeginInvoke(new Action(delegate
+                    SetBusy(false, "");
+                    RefreshCurrent();
+                    try
                     {
-                        actionRunning = false;
-                        SetActionButtonsEnabled(true);
-                        SetHeaderStatus(result.Success ? "操作完成" : "操作未完成", false);
-                        ReloadAfterAction();
-                        if (showOutput)
+                        if (result.TimedOut) throw new TimeoutException("等待命令超时。请在历史与日志中确认进度；正在运行的进程会继续。");
+                        if (command == "check --json")
                         {
-                            ShowOutputDialog("检查结果", result.Combined, result.Success);
+                            var plan = JsonUtil.ParseObject(result.Output);
+                            if (!result.Success || !JsonUtil.GetBool(plan, "DiscoverySucceeded", false))
+                                throw new Exception(JsonUtil.GetString(plan, "DiscoveryErrorText", result.Combined));
+                            ShowPreview(plan);
                         }
-                        else if (!result.Success)
-                        {
-                            MessageBox.Show(this, string.IsNullOrEmpty(result.Combined) ? "操作失败，退出码 " + result.ExitCode : result.Combined, "SilentUpdate", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                        }
-                    }));
-                }
-                catch { }
+                        else if (!result.Success || command == "update")
+                            MessageBox.Show(this, result.Combined, "SilentUpdate", MessageBoxButtons.OK,
+                                result.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                    }
+                    catch (Exception ex) { Warn(ex.Message + (result.Error.Length == 0 ? "" : Environment.NewLine + result.Error)); }
+                });
             });
         }
 
-        private void ReloadAfterAction()
-        {
-            RefreshOverview();
-            RefreshHistory();
-            RefreshLogs();
-            if (currentPage == 4) RefreshAbout();
-        }
-
-        private void ShowOutputDialog(string title, string output, bool success)
-        {
-            using (Form dialog = new Form())
-            {
-                dialog.Text = title + " - SilentUpdate";
-                dialog.StartPosition = FormStartPosition.CenterParent;
-                dialog.ClientSize = new Size(760, 480);
-                dialog.MinimumSize = new Size(640, 400);
-                dialog.BackColor = Theme.Background;
-                dialog.Font = Theme.Regular(9.5F);
-                dialog.ShowIcon = false;
-                dialog.MaximizeBox = false;
-
-                Label heading = Theme.Label(success ? "操作已完成" : "操作未完成", 14F, success ? Theme.Success : Theme.Warn, true);
-                heading.Location = new Point(22, 18);
-                dialog.Controls.Add(heading);
-
-                TextBox text = new TextBox();
-                text.Multiline = true;
-                text.ReadOnly = true;
-                text.ScrollBars = ScrollBars.Both;
-                text.WordWrap = true;
-                text.Font = new Font("Consolas", 9.2F);
-                text.BackColor = Theme.Surface;
-                text.ForeColor = Theme.Text;
-                text.Text = string.IsNullOrWhiteSpace(output) ? "命令已完成，没有返回文本。" : output.Replace("\r\n", "\n").Replace("\n", Environment.NewLine);
-                text.Location = new Point(22, 56);
-                text.Size = new Size(716, 356);
-                text.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
-                dialog.Controls.Add(text);
-
-                Button close = Theme.Button("关闭", true);
-                close.Location = new Point(646, 426);
-                close.Anchor = AnchorStyles.Bottom | AnchorStyles.Right;
-                close.Click += delegate { dialog.Close(); };
-                dialog.Controls.Add(close);
-                dialog.AcceptButton = close;
-                dialog.CancelButton = close;
-                if (Visible) dialog.ShowDialog(this); else dialog.ShowDialog();
-            }
-        }
-
-        private static Dictionary<string, object> SafeRead(string path)
-        {
-            try { return JsonUtil.ReadObject(path); }
-            catch { return new Dictionary<string, object>(); }
-        }
-
-        private static int CountList(Dictionary<string, object> dict, string key)
-        {
-            if (dict == null || !dict.ContainsKey(key) || dict[key] == null) return 0;
-            object[] array = dict[key] as object[];
-            if (array != null) return array.Length;
-            System.Collections.IEnumerable enumerable = dict[key] as System.Collections.IEnumerable;
-            if (enumerable == null || dict[key] is string) return 0;
-            int count = 0;
-            foreach (object item in enumerable) count++;
-            return count;
-        }
-
-        private static string FormatDuration(int seconds)
-        {
-            if (seconds < 0) seconds = 0;
-            if (seconds < 60) return seconds + " 秒";
-            if (seconds < 3600) return (seconds / 60) + " 分 " + (seconds % 60) + " 秒";
-            return (seconds / 3600) + " 小时 " + ((seconds % 3600) / 60) + " 分钟";
-        }
-
-        private static string FormatDurationShort(int seconds)
-        {
-            if (seconds < 60) return seconds + " 秒";
-            if (seconds < 3600) return (seconds / 60) + " 分钟";
-            return (seconds / 3600) + " 小时";
-        }
-
-        private static string FormatTime(object value)
-        {
-            if (value == null) return "无";
-            try
-            {
-                DateTime time;
-                if (value is DateTime) time = ((DateTime)value).ToLocalTime();
-                else if (DateTime.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out time)) time = time.ToLocalTime();
-                else return Convert.ToString(value, CultureInfo.InvariantCulture);
-                return time.ToString("yyyy-MM-dd HH:mm:ss");
-            }
-            catch { return Convert.ToString(value, CultureInfo.InvariantCulture); }
-        }
-
-        private static string TranslatePhase(string phase)
-        {
-            switch (phase)
-            {
-                case "starting": return "正在启动";
-                case "waiting_for_idle": return "等待用户空闲";
-                case "idle": return "空闲，等待维护窗口";
-                case "maintaining": return "正在维护";
-                case "paused": return "已暂停";
-                case "blocked": return "因安全条件暂停";
-                case "cooldown": return "重试冷却中";
-                case "interrupted": return "已中断并保存进度";
-                case "stopping": return "正在停止";
-                case "stopped": return "已停止";
-                case "config_error": return "配置错误";
-                default: return string.IsNullOrEmpty(phase) ? "未知" : phase;
-            }
-        }
-
-        private static string TranslateOutcome(string outcome)
-        {
-            switch (outcome)
-            {
-                case "completed": return "全部成功";
-                case "partial_success": return "部分成功";
-                case "interrupted": return "已中断并保存进度";
-                case "blocked": return "安全检查未通过";
-                case "busy": return "已有维护在运行";
-                case "paused": return "已暂停";
-                case "no_work": return "无需维护";
-                case "no_updates": return "没有可自动更新的软件";
-                case "discovery_failed": return "检查更新失败";
-                default: return string.IsNullOrEmpty(outcome) ? "未知" : outcome;
-            }
-        }
+        private void Warn(string text) { MessageBox.Show(this, text, "SilentUpdate", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        public int AutomationPageCount { get { return pages.Count; } }
+        public string AutomationOverviewPathText { get { return backend.Runtime.RootPath; } }
+        public void ShowPageForAutomation(int index) { SelectPage(index); Application.DoEvents(); }
+        public void ReloadForAutomation() { OnBootstrapCompleted(true, ""); Application.DoEvents(); }
     }
 }

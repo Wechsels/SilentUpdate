@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
 
@@ -16,7 +17,7 @@ namespace SilentUpdateTray
         {
             List<Dictionary<string, object>> checks = new List<Dictionary<string, object>>();
             AddCheck(checks, "test_environment", AppEnvironment.TestMode, "self-test requires --test-root for isolation");
-            AddCheck(checks, "version", AppEnvironment.AppVersion == "1.1.0", "version=" + AppEnvironment.AppVersion);
+            AddCheck(checks, "version", Application.ProductVersion.StartsWith(AppEnvironment.AppVersion + "."), "version=" + AppEnvironment.AppVersion);
             AddCheck(checks, "idle_api", NativeMethods.GetIdleSeconds().HasValue, "GetLastInputInfo returned a value");
 
             long payloadSize = 0;
@@ -89,7 +90,74 @@ namespace SilentUpdateTray
             return all ? 0 : 1;
         }
 
-        public static int RunUiSmoke(string outputDirectory)
+        [DllImport("gdi32.dll", SetLastError = true)]
+        private static extern bool BitBlt(IntPtr target, int x, int y, int width, int height,
+                                          IntPtr source, int sx, int sy, int operation);
+
+        // DrawToBitmap paints on a fresh surface and can hide stale pixels in the
+        // buffer used by WM_PAINT. Read only this test window's own client DC.
+        private static void CapturePage(SettingsForm form, string path, bool checkWindow)
+        {
+            form.Refresh();
+            Application.DoEvents();
+            using (var reference = new Bitmap(form.Width, form.Height))
+            {
+                if (!checkWindow)
+                {
+                    form.DrawToBitmap(reference, new Rectangle(Point.Empty, form.Size));
+                    reference.Save(path, ImageFormat.Png);
+                    return;
+                }
+                using (var actual = new Bitmap(form.ClientSize.Width, form.ClientSize.Height, PixelFormat.Format24bppRgb))
+                {
+                    using (var source = form.CreateGraphics())
+                    using (var target = Graphics.FromImage(actual))
+                    {
+                        IntPtr from = source.GetHdc(), to = target.GetHdc();
+                        try
+                        {
+                            if (!BitBlt(to, 0, 0, actual.Width, actual.Height, from, 0, 0, 0x00CC0020))
+                                throw new System.ComponentModel.Win32Exception();
+                        }
+                        finally { target.ReleaseHdc(to); source.ReleaseHdc(from); }
+                    }
+                    actual.Save(path, ImageFormat.Png);
+                    form.DrawToBitmap(reference, new Rectangle(Point.Empty, form.Size));
+                    CheckButtons(form, form, actual, reference);
+                }
+            }
+        }
+
+        private static void CheckButtons(Form form, Control parent, Bitmap actual, Bitmap reference)
+        {
+            foreach (Control control in parent.Controls)
+            {
+                if (!control.Visible) continue;
+                if (!(control is CommandButton || control is Switch))
+                {
+                    if (control.HasChildren) CheckButtons(form, control, actual, reference);
+                    continue;
+                }
+                var origin = control.PointToScreen(Point.Empty);
+                var client = form.PointToClient(origin);
+                var window = new Point(origin.X - form.Left, origin.Y - form.Top);
+                int differences = 0, samples = 0;
+                for (int y = 0; y < control.Height; y += 2)
+                for (int x = 0; x < control.Width; x += 2)
+                {
+                    if (!form.ClientRectangle.Contains(client.X + x, client.Y + y)) continue;
+                    var a = actual.GetPixel(client.X + x, client.Y + y);
+                    var b = reference.GetPixel(window.X + x, window.Y + y);
+                    if (Math.Abs(a.R - b.R) + Math.Abs(a.G - b.G) + Math.Abs(a.B - b.B) > 60) differences++;
+                    samples++;
+                }
+                if (differences > samples * .02)
+                    throw new InvalidDataException("Window paint mismatch: " + (control.AccessibleName ?? control.Text)
+                        + " (" + differences + "/" + samples + " samples)");
+            }
+        }
+
+        public static int RunUiSmoke(string outputDirectory, bool checkWindow)
         {
             bool ok = false;
             string error = "";
@@ -112,7 +180,9 @@ namespace SilentUpdateTray
                 settings.AutoStart = true;
                 settings.HideTray = false;
                 settings.Save();
-                form = new SettingsForm(backend, null, settings);
+                int dpi;
+                int.TryParse(Environment.GetEnvironmentVariable("SILENTUPDATE_TEST_DPI"), out dpi);
+                form = new SettingsForm(backend, null, settings, dpi);
                 form.StartPosition = FormStartPosition.Manual;
                 form.Location = new Point(40, 40);
                 form.Show();
@@ -122,47 +192,35 @@ namespace SilentUpdateTray
                 System.Threading.Thread.Sleep(250);
                 Application.DoEvents();
 
-                string[] names = new string[] { "01-overview.png", "02-general-safety.png", "03-update-policy.png", "04-history-logs.png", "05-about.png" };
+                string[] names = new string[] { "01-overview.png", "02-queue.png", "03-history.png", "04-schedule.png", "05-safety.png", "06-policy.png", "07-about.png" };
                 if (form.AutomationPageCount < names.Length) throw new InvalidOperationException("Unexpected page count: " + form.AutomationPageCount);
                 for (int i = 0; i < names.Length; i++)
                 {
                     form.ShowPageForAutomation(i);
                     System.Threading.Thread.Sleep(180);
                     Application.DoEvents();
-                    string imagePath = Path.Combine(outputDirectory, names[i]);
-                    using (Bitmap bitmap = new Bitmap(form.Width, form.Height))
-                    {
-                        form.DrawToBitmap(bitmap, new Rectangle(0, 0, form.Width, form.Height));
-                        bitmap.Save(imagePath, ImageFormat.Png);
-                    }
+                    CapturePage(form, Path.Combine(outputDirectory, names[i]), checkWindow);
                     screenshots.Add(names[i]);
                 }
 
-                form.Size = new Size(1000, 680);
-                string[] compactNames = new string[] { "06-overview-compact.png", "07-general-compact.png" };
+                string[] compactNames = new string[] { "08-overview-compact.png", "09-schedule-compact.png" };
                 for (int i = 0; i < compactNames.Length; i++)
                 {
-                    form.ShowPageForAutomation(i);
-                    form.Size = new Size(1000, 680);
+                    form.ShowPageForAutomation(i == 0 ? 0 : 3);
+                    form.ClientSize = new Size(Theme.P(912), Theme.P(560));
                     System.Threading.Thread.Sleep(180);
                     Application.DoEvents();
-                    using (Bitmap bitmap = new Bitmap(form.Width, form.Height))
-                    {
-                        form.DrawToBitmap(bitmap, new Rectangle(0, 0, form.Width, form.Height));
-                        bitmap.Save(Path.Combine(outputDirectory, compactNames[i]), ImageFormat.Png);
-                    }
+                    CapturePage(form, Path.Combine(outputDirectory, compactNames[i]), checkWindow);
                     screenshots.Add(compactNames[i]);
                 }
                 form.ShowPageForAutomation(0);
-                form.Size = new Size(1400, 880);
+                form.Hide();
+                form.RestoreFromTray();
+                form.ClientSize = new Size(Theme.P(1300), Theme.P(790));
                 System.Threading.Thread.Sleep(180);
                 Application.DoEvents();
-                using (Bitmap wide = new Bitmap(form.Width, form.Height))
-                {
-                    form.DrawToBitmap(wide, new Rectangle(0, 0, form.Width, form.Height));
-                    wide.Save(Path.Combine(outputDirectory, "08-overview-wide.png"), ImageFormat.Png);
-                }
-                screenshots.Add("08-overview-wide.png");
+                CapturePage(form, Path.Combine(outputDirectory, "10-overview-wide.png"), checkWindow);
+                screenshots.Add("10-overview-wide.png");
 
                 form.AutomationSetIdleMinutes(31);
                 bool safetySaved = form.AutomationSaveSettings();
@@ -174,6 +232,15 @@ namespace SilentUpdateTray
                 double savedTimeout = JsonUtil.GetDouble(JsonUtil.GetDict(savedConfig, "winget"), "packageTimeoutMinutes", 0);
                 configSavePassed = safetySaved && policySaved && Math.Abs(savedIdle - 31.0) < 0.01 && Math.Abs(savedTimeout - 46.0) < 0.01;
                 if (!configSavePassed) throw new InvalidOperationException("Settings form failed to persist config edits.");
+                form.VerifyEditorFlows();
+                var timed = backend.RunCli("pause --minutes 60", 20);
+                if (!timed.Success || !SettingsForm.IsPaused(JsonUtil.ReadObject(backend.Runtime.ControlPath)))
+                    throw new InvalidOperationException("Timed pause failed: " + timed.Combined);
+                var queue = backend.RunCli("queue --json", 20);
+                if (!queue.Success || !queue.Output.Contains("Obsidian.Obsidian"))
+                    throw new InvalidOperationException("Queue command failed: " + queue.Combined);
+                if (!backend.RunCli("resume", 20).Success || SettingsForm.IsPaused(JsonUtil.ReadObject(backend.Runtime.ControlPath)))
+                    throw new InvalidOperationException("Resume failed.");
                 ok = true;
             }
             catch (Exception ex)
@@ -201,6 +268,8 @@ namespace SilentUpdateTray
             report["testRoot"] = AppEnvironment.TestRoot;
             report["overviewPathText"] = overviewPathText;
             report["configSavePassed"] = configSavePassed;
+            report["windowPaint"] = checkWindow;
+            report["scale"] = Theme.Scale;
             JsonUtil.WriteObjectAtomic(Path.Combine(outputDirectory, "ui-smoke.json"), report);
             return ok ? 0 : 1;
         }
@@ -214,9 +283,10 @@ namespace SilentUpdateTray
                 history["schemaVersion"] = 1;
                 object[] entries = new object[]
                 {
-                    SampleEntry("skipped", "Microsoft.Edge", "Microsoft Edge", "159.0.4402.55", "159.0.4402.70", "", "scope_machine", "机器级安装需要管理员权限，已跳过以避免 UAC 打扰", -120),
-                    SampleEntry("failed", "Vendor.Demo.App", "Demo App", "1.4.0", "1.5.0", "1.4.0", "winget_failed", "模拟错误摘要：无法静默升级", -70),
-                    SampleEntry("success", "Vendor.Sample.Tool", "Sample Tool", "2.1.0", "2.2.0", "2.2.0", "", "更新成功", -30)
+                    SampleEntry("skipped", "Microsoft.Edge", "Microsoft Edge", "131.0", "132.0", "", "scope_machine", "机器级安装", -120),
+                    SampleEntry("failed", "Obsidian.Obsidian", "Obsidian", "1.7.5", "1.7.7", "1.7.5", "winget_failed", "安装未完成", -70),
+                    SampleEntry("success", "GitHub.GitHubDesktop", "GitHub Desktop", "3.4.9", "3.4.10", "3.4.10", "", "更新成功", -42),
+                    SampleEntry("success", "Microsoft.VisualStudioCode", "Visual Studio Code", "1.96.1", "1.96.2", "1.96.2", "", "更新成功", -30)
                 };
                 history["entries"] = entries;
                 JsonUtil.WriteObjectAtomic(runtime.HistoryPath, history);
@@ -229,11 +299,16 @@ namespace SilentUpdateTray
                 maintenance["endedAtUtc"] = DateTime.UtcNow.AddMinutes(-2).ToString("o");
                 maintenance["outcome"] = "partial_success";
                 maintenance["processed"] = 3;
-                maintenance["succeeded"] = 1;
+                maintenance["succeeded"] = 2;
                 maintenance["failed"] = 1;
                 maintenance["pending"] = 1;
                 maintenance["reasons"] = new object[0];
                 state["phase"] = "waiting_for_idle";
+                state["monitor"] = new { running = true, lastHeartbeatAt = DateTime.UtcNow.ToString("o") };
+                state["queue"] = new object[] {
+                    new { Id = "Obsidian.Obsidian", Name = "Obsidian", FromVersion = "1.7.5", ToVersion = "1.7.7",
+                        Status = "failed", NextEligibleAtUtc = DateTime.UtcNow.AddHours(2).ToString("o") }
+                };
                 state["lastFullRunDate"] = DateTime.Now.ToString("yyyy-MM-dd");
                 state["lastMaintenance"] = maintenance;
                 JsonUtil.WriteObjectAtomic(runtime.StatePath, state);
@@ -243,10 +318,10 @@ namespace SilentUpdateTray
                 StringBuilder logs = new StringBuilder();
                 logs.AppendLine(DateTime.Now.AddMinutes(-5).ToString("yyyy-MM-dd HH:mm:ss zzz") + " [INFO] [monitor_started] 后台监控已启动 | process_id=4242");
                 logs.AppendLine(DateTime.Now.AddMinutes(-4).ToString("yyyy-MM-dd HH:mm:ss zzz") + " [INFO] [maintenance_start] 开始维护评估 | trigger=automatic work=full");
-                logs.AppendLine(DateTime.Now.AddMinutes(-3).ToString("yyyy-MM-dd HH:mm:ss zzz") + " [INFO] [package_success] 单个软件更新成功 | package_id=Vendor.Sample.Tool from=2.1.0 after=2.2.0");
-                logs.AppendLine(DateTime.Now.AddMinutes(-2).ToString("yyyy-MM-dd HH:mm:ss zzz") + " [WARN] [package_failed] 单个软件更新失败，隔离并继续后续项目 | package_id=Vendor.Demo.App error_code=winget_failed");
-                logs.AppendLine(DateTime.Now.AddMinutes(-2).ToString("yyyy-MM-dd HH:mm:ss zzz") + " [INFO] [maintenance_complete] 维护执行结束 | outcome=partial_success processed=3 succeeded=1 failed=1 pending=1");
-                File.AppendAllText(logPath, logs.ToString(), new UTF8Encoding(false));
+                logs.AppendLine(DateTime.Now.AddMinutes(-3).ToString("yyyy-MM-dd HH:mm:ss zzz") + " [INFO] [package_success] 软件更新成功 | package_id=GitHub.GitHubDesktop from=3.4.9 after=3.4.10");
+                logs.AppendLine(DateTime.Now.AddMinutes(-2).ToString("yyyy-MM-dd HH:mm:ss zzz") + " [WARN] [package_failed] 软件更新失败 | package_id=Obsidian.Obsidian error_code=winget_failed");
+                logs.AppendLine(DateTime.Now.AddMinutes(-2).ToString("yyyy-MM-dd HH:mm:ss zzz") + " [INFO] [maintenance_complete] 维护执行结束 | processed=3 succeeded=2 failed=1 pending=1");
+                File.WriteAllText(logPath, logs.ToString(), new UTF8Encoding(false));
             }
             catch { }
         }
@@ -258,11 +333,11 @@ namespace SilentUpdateTray
             entry["runId"] = "smoke-demo";
             entry["trigger"] = "automatic";
             entry["packageId"] = id;
-            entry["name"] = name;
+            entry["Name"] = name;
             entry["fromVersion"] = from;
             entry["toVersion"] = to;
             entry["afterVersion"] = after;
-            entry["status"] = status;
+            entry["Status"] = status;
             entry["reasonCode"] = code;
             entry["reason"] = reason;
             entry["exitCodeHex"] = status == "failed" ? "0x8A150001" : "";

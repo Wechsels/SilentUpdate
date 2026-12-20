@@ -43,7 +43,7 @@ namespace SilentUpdateTray
             notifyIcon.DoubleClick += delegate { ShowSettings(); };
 
             menu = new ContextMenuStrip();
-            menu.Font = Theme.Regular(9.2F);
+            menu.Font = SystemFonts.MenuFont;
             menu.ShowImageMargin = false;
             statusItem = new ToolStripMenuItem("正在读取状态...");
             statusItem.Enabled = false;
@@ -66,6 +66,11 @@ namespace SilentUpdateTray
                 form.TriggerPauseToggle();
             };
             menu.Items.Add(pauseItem);
+            foreach (int hours in new[] { 1, 4, 24 })
+            {
+                int minutes = hours * 60;
+                menu.Items.Add("暂停 " + hours + " 小时", null, delegate { form.PauseFor(minutes); });
+            }
             menu.Items.Add(new ToolStripSeparator());
             autoStartItem = new ToolStripMenuItem("开机自启");
             autoStartItem.CheckOnClick = false;
@@ -80,7 +85,8 @@ namespace SilentUpdateTray
                     {
                         uiInvoker.BeginInvoke(new Action(delegate
                         {
-                            form.OnBootstrapCompleted(true, result.Success ? "后台组件已就绪" : "开机自启设置警告：" + result.Combined);
+                            form.SetAutoStart(settings.AutoStart);
+                            if (!result.Success) MessageBox.Show("开机自启设置警告：" + result.Combined, "SilentUpdate");
                         }));
                     }
                     catch { }
@@ -95,6 +101,7 @@ namespace SilentUpdateTray
             notifyIcon.ContextMenuStrip = menu;
 
             form = new SettingsForm(backend, this, settings);
+            autoStartItem.Enabled = false;
             ApplyTraySettings(settings, false);
             UpdateMenuState();
 
@@ -134,8 +141,7 @@ namespace SilentUpdateTray
             string final = ok ? "后台组件已就绪" : (string.IsNullOrEmpty(lastMessage) ? "后台组件初始化失败" : lastMessage);
             bootstrapText = final;
             AppEnvironment.WriteTrayLog("bootstrap finish ok=" + ok + " message=" + final);
-            try { form.OnBootstrapCompleted(ok, final); } catch { }
-            try { uiInvoker.BeginInvoke(new Action(UpdateTrayStatus)); } catch { }
+            PostToUi(delegate { form.OnBootstrapCompleted(ok, final); autoStartItem.Enabled = ok; UpdateTrayStatus(); });
         }
 
         internal void ApplyTraySettings(TraySettings newSettings)
@@ -169,14 +175,9 @@ namespace SilentUpdateTray
                 uiInvoker.BeginInvoke(new Action(ShowSettings));
                 return;
             }
-            AppEnvironment.WriteTrayLog("show settings requested visibleBefore=" + form.Visible);
             form.RestoreFromTray();
-            AppEnvironment.WriteTrayLog("show settings form shown");
             form.Activate();
-            AppEnvironment.WriteTrayLog("show settings activated");
             form.BringToFront();
-            AppEnvironment.WriteTrayLog("show settings completed visibleAfter=" + form.Visible);
-            form.OnBootstrapCompleted(true, bootstrapText);
         }
 
         private void ListenForSignals()
@@ -206,9 +207,9 @@ namespace SilentUpdateTray
             Dictionary<string, object> control = new Dictionary<string, object>();
             try { state = JsonUtil.ReadObject(info.StatePath); } catch { }
             try { control = JsonUtil.ReadObject(info.ControlPath); } catch { }
-            bool paused = JsonUtil.GetBool(control, "manualPaused", false);
+            bool paused = SettingsForm.IsPaused(control);
             string phase = JsonUtil.GetString(state, "phase", "");
-            string phaseText = paused ? "已手动暂停" : TranslatePhase(phase);
+            string phaseText = paused ? "已手动暂停" : TranslatePhase(phase, state);
             statusItem.Text = "状态：" + (string.IsNullOrEmpty(phaseText) ? bootstrapText : phaseText);
             pauseItem.Text = paused ? "恢复自动维护" : "暂停自动维护";
             autoStartItem.Checked = settings.AutoStart;
@@ -227,8 +228,8 @@ namespace SilentUpdateTray
             {
                 Dictionary<string, object> state = JsonUtil.ReadObject(info.StatePath);
                 Dictionary<string, object> control = JsonUtil.ReadObject(info.ControlPath);
-                bool paused = JsonUtil.GetBool(control, "manualPaused", false);
-                string phase = paused ? "已暂停" : TranslatePhase(JsonUtil.GetString(state, "phase", ""));
+                bool paused = SettingsForm.IsPaused(control);
+                string phase = paused ? "已暂停" : TranslatePhase(JsonUtil.GetString(state, "phase", ""), state);
                 string text = "SilentUpdate · " + phase;
                 if (text.Length > 63) text = text.Substring(0, 63);
                 notifyIcon.Text = text;
@@ -239,7 +240,7 @@ namespace SilentUpdateTray
             }
         }
 
-        private static string TranslatePhase(string phase)
+        private static string TranslatePhase(string phase, Dictionary<string, object> state)
         {
             switch (phase)
             {
@@ -247,7 +248,7 @@ namespace SilentUpdateTray
                 case "waiting_for_idle": return "等待空闲";
                 case "idle": return "空闲待命";
                 case "maintaining": return "正在维护";
-                case "paused": return "已暂停";
+                case "paused": return JsonUtil.GetStringList(state, "lastPauseReasons").Contains("outside_window") ? "等待维护时段" : "等待重新评估";
                 case "blocked": return "安全条件暂停";
                 case "cooldown": return "重试冷却";
                 case "interrupted": return "已中断并保存进度";

@@ -267,7 +267,7 @@ namespace SilentUpdateTray
         {
             try
             {
-                Directory.CreateDirectory(SettingsDirectory);
+                if (!Directory.Exists(SettingsDirectory)) return;
                 string path = Path.Combine(SettingsDirectory, "tray.log");
                 File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + (message ?? "") + Environment.NewLine, new UTF8Encoding(false));
             }
