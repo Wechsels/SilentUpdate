@@ -1,0 +1,215 @@
+function Wait-SUControlAware {
+    param(
+        [Parameter(Mandatory = $true)][double]$Seconds,
+        [string]$RootPath
+    )
+    if ($Seconds -le 0) { return 'elapsed' }
+    $initial = Read-SUControl
+    $initialStamp = [string]$initial.updatedAtUtc
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($watch.Elapsed.TotalSeconds -lt $Seconds) {
+        $remainingMs = [int](($Seconds - $watch.Elapsed.TotalSeconds) * 1000)
+        Start-Sleep -Milliseconds ([math]::Max(50, [math]::Min(500, $remainingMs)))
+        $current = Read-SUControl
+        if ($current.stopRequested) { return 'stop' }
+        if ([string]$current.updatedAtUtc -ne $initialStamp) { return 'changed' }
+    }
+    return 'elapsed'
+}
+
+function Invoke-SUMonitorCycle {
+    param(
+        [Parameter(Mandatory = $true)][object]$Config
+    )
+
+    $now = Get-SUNowUtcString
+    $control = Read-SUControl
+    if ($control.stopRequested) {
+        [void](Update-SUState -Mutate {
+            param($s)
+            $s.phase = 'stopping'
+            $s.monitor.lastCycleAtUtc = $now
+            $s.monitor.lastHeartbeatAt = $now
+        })
+        return [pscustomobject]@{ Action = 'stop' }
+    }
+    if ($control.manualPaused) {
+        [void](Update-SUState -Mutate {
+            param($s)
+            $s.phase = 'paused'
+            $s.lastPauseReasons = @('manual_paused')
+            $s.monitor.lastCycleAtUtc = $now
+            $s.monitor.lastHeartbeatAt = $now
+        })
+        return [pscustomobject]@{ Action = 'paused' }
+    }
+
+    $state = Read-SUState
+    $wasIdle = [bool]$state.lastIdleState
+    $idle = Get-SUIdleSeconds
+    $idleThresholdSeconds = [double]$Config.monitor.idleThresholdMinutes * 60.0
+    $isIdle = ($null -ne $idle -and [double]$idle -ge $idleThresholdSeconds)
+
+    if (-not $isIdle) {
+        if ($wasIdle) {
+            Write-SULog -Event 'user_active_detected' -Config $Config -Data @{ idle_seconds = $idle; was_idle = $wasIdle }
+        }
+        [void](Update-SUState -Mutate {
+            param($s)
+            $s.lastIdleState = $false
+            $s.idleSinceUtc = $null
+            $s.phase = 'waiting_for_idle'
+            $s.lastPauseReasons = if ($null -eq $idle) { @('idle_probe_failed') } else { @('user_active') }
+            $s.lastEvaluation = [pscustomobject]@{
+                CapturedAtUtc = $now
+                IdleSeconds = $idle
+                IdleThresholdSeconds = $idleThresholdSeconds
+            }
+            $s.monitor.lastCycleAtUtc = $now
+            $s.monitor.lastHeartbeatAt = $now
+        })
+        return [pscustomobject]@{ Action = 'waiting_for_idle'; IdleSeconds = $idle }
+    }
+
+    if (-not $wasIdle) {
+        $idleSince = [DateTime]::UtcNow.AddSeconds(-[double]$idle).ToString('o')
+        Write-SULog -Event 'idle_entered' -Config $Config -Data @{ idle_seconds = $idle; idle_since = $idleSince }
+        [void](Update-SUState -Mutate {
+            param($s)
+            $s.lastIdleState = $true
+            $s.idleSinceUtc = $idleSince
+            $s.phase = 'idle'
+            $s.lastPauseReasons = @()
+            $s.lastEvaluation = [pscustomobject]@{
+                CapturedAtUtc = $now
+                IdleSeconds = $idle
+                IdleThresholdSeconds = $idleThresholdSeconds
+            }
+            $s.monitor.lastCycleAtUtc = $now
+            $s.monitor.lastHeartbeatAt = $now
+        })
+    }
+    else {
+        [void](Update-SUState -Mutate {
+            param($s)
+            $s.monitor.lastCycleAtUtc = $now
+            $s.monitor.lastHeartbeatAt = $now
+        })
+    }
+
+    $state = Read-SUState
+    $decision = Get-SUQueueDecision -State $state -Config $Config
+    if ($decision.Type -eq 'none') {
+        $phase = if ($decision.Reason -eq 'daily_limit') { 'idle' } else { 'cooldown' }
+        [void](Update-SUState -Mutate {
+            param($s)
+            if ([string]$s.phase -ne 'paused') { $s.phase = $phase }
+            $s.lastPauseReasons = @()
+        })
+        return [pscustomobject]@{ Action = 'no_work'; Decision = $decision; IdleSeconds = $idle }
+    }
+
+    $result = Invoke-SUMaintenance -Trigger 'automatic' -Config $Config
+    [void](Update-SUState -Mutate {
+        param($s)
+        $s.monitor.lastCycleAtUtc = Get-SUNowUtcString
+        $s.monitor.lastHeartbeatAt = Get-SUNowUtcString
+    })
+    return [pscustomobject]@{ Action = 'maintenance'; Result = $result; Decision = $decision; IdleSeconds = $idle }
+}
+
+function Start-SUMonitor {
+    param([switch]$Once)
+
+    $lock = Enter-SUResourceLock -Kind 'Monitor' -TimeoutMilliseconds 0
+    if ($null -eq $lock) {
+        Write-SULog -Event 'monitor_already_running' -Level 'WARN'
+        return 0
+    }
+
+    $exitCode = 0
+    try {
+        try {
+            $config = Read-SUConfig
+        }
+        catch {
+            Write-SULog -Event 'monitor_config_error' -Level 'ERROR' -Data @{ error = $_.Exception.Message }
+            $exitCode = 1
+            return 1
+        }
+
+        $bootTime = $null
+        try {
+            $bootTime = (Get-CimInstance -ClassName 'Win32_OperatingSystem' -ErrorAction Stop).LastBootUpTime.ToUniversalTime().ToString('o')
+        }
+        catch {
+            $bootTime = [DateTime]::UtcNow.AddMilliseconds(-[Environment]::TickCount64).ToString('o')
+        }
+
+        Write-SULog -Event 'monitor_started' -Config $config -Data @{
+            process_id = $PID; boot_time_utc = $bootTime
+        }
+        [void](Update-SUState -Mutate {
+            param($s)
+            $s.monitor.processId = $PID
+            $s.monitor.startedAtUtc = Get-SUNowUtcString
+            $s.monitor.lastHeartbeatAt = Get-SUNowUtcString
+            $s.monitor.running = $true
+            $s.phase = 'starting'
+            $s.activePackage = $null
+        })
+
+        if (-not $Once -and [double]$config.monitor.startupDelaySeconds -gt 0) {
+            $null = Wait-SUControlAware -Seconds ([double]$config.monitor.startupDelaySeconds)
+        }
+
+        while ($true) {
+            try {
+                $config = Read-SUConfig
+            }
+            catch {
+                Write-SULog -Event 'monitor_config_error' -Level 'ERROR' -Data @{ error = $_.Exception.Message }
+                [void](Update-SUState -Mutate {
+                    param($s)
+                    $s.phase = 'config_error'
+                    $s.lastPauseReasons = @('config_invalid')
+                    $s.monitor.lastCycleAtUtc = Get-SUNowUtcString
+                    $s.monitor.lastHeartbeatAt = Get-SUNowUtcString
+                })
+                if ($Once) { break }
+                $null = Wait-SUControlAware -Seconds ([math]::Max(5, [int]$config.monitor.intervalSeconds))
+                continue
+            }
+
+            $cycle = Invoke-SUMonitorCycle -Config $config
+            if ($cycle.Action -eq 'stop') { break }
+            if ($Once) { break }
+            $wait = Wait-SUControlAware -Seconds ([double]$config.monitor.intervalSeconds)
+            if ($wait -eq 'stop') { break }
+        }
+
+        Write-SULog -Event 'monitor_stopping' -Config $config -Data @{ process_id = $PID }
+    }
+    catch {
+        $exitCode = 1
+        try {
+            Write-SULog -Event 'monitor_error' -Level 'ERROR' -Data @{ error = $_.Exception.Message; type = $_.Exception.GetType().FullName }
+        }
+        catch { }
+    }
+    finally {
+        try {
+            [void](Update-SUState -Mutate {
+                param($s)
+                $s.monitor.running = $false
+                $s.monitor.lastHeartbeatAt = Get-SUNowUtcString
+                if ($s.phase -ne 'stopping') { $s.phase = 'stopped' } else { $s.phase = 'stopped' }
+                $s.activePackage = $null
+            })
+        }
+        catch { }
+        try { Write-SULog -Event 'monitor_exit' -Data @{ process_id = $PID; exit_code = $exitCode } } catch { }
+        Exit-SUResourceLock -Lock $lock
+    }
+    return $exitCode
+}

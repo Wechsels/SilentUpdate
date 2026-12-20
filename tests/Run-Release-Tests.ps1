@@ -1,0 +1,241 @@
+[CmdletBinding()]
+param(
+    [switch]$SkipBackendTests,
+    [switch]$KeepArtifacts
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$projectRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $projectRoot 'build\Build-Common.ps1')
+$runId = [Guid]::NewGuid().ToString('N')
+$artifactBase = Join-Path (Join-Path $projectRoot 'tests\artifacts') ("release-$runId")
+[void](New-Item -ItemType Directory -Path $artifactBase -Force)
+$results = New-Object 'System.Collections.Generic.List[object]'
+$failed = 0
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class SilentUpdateTestWindow {
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+}
+'@
+
+function Add-Result {
+    param([string]$Name, [bool]$Ok, [string]$Detail)
+    $script:results.Add([pscustomobject]@{ name = $Name; ok = $Ok; detail = $Detail })
+    if ($Ok) { Write-Host "[PASS] $Name" }
+    else { $script:failed++; Write-Host "[FAIL] $Name :: $Detail" }
+}
+
+function Wait-ProcessExit {
+    param([Diagnostics.Process]$Process, [int]$TimeoutMilliseconds)
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($watch.ElapsedMilliseconds -lt $TimeoutMilliseconds) {
+        if ($null -eq (Get-Process -Id $Process.Id -ErrorAction SilentlyContinue)) { return $true }
+        Start-Sleep -Milliseconds 150
+    }
+    return ($null -eq (Get-Process -Id $Process.Id -ErrorAction SilentlyContinue))
+}
+
+function Test-ProcessAlive {
+    param([Diagnostics.Process]$Process)
+    return ($null -ne (Get-Process -Id $Process.Id -ErrorAction SilentlyContinue))
+}
+
+function Invoke-ProcessWithTimeout {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments,
+        [int]$TimeoutMilliseconds
+    )
+    $started = Start-Process -FilePath $FilePath -ArgumentList $Arguments -PassThru
+    $exited = Wait-ProcessExit -Process $started -TimeoutMilliseconds $TimeoutMilliseconds
+    $exitCode = $null
+    if ($exited) {
+        try { $started.Refresh(); $exitCode = $started.ExitCode } catch { }
+    }
+    if (-not $exited) {
+        return [pscustomobject]@{ Exited = $false; ExitCode = $null; Process = $started }
+    }
+    return [pscustomobject]@{ Exited = $true; ExitCode = $exitCode; Process = $started }
+}
+
+try {
+    Write-Host "Building release..."
+    & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $projectRoot 'build\Build-Release.ps1')
+    Add-Result 'release build' ($LASTEXITCODE -eq 0) "build exit code $LASTEXITCODE"
+
+    Write-Host "Rebuilding release to verify repeatability..."
+    & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $projectRoot 'build\Build-Release.ps1')
+    Add-Result 'repeat build' ($LASTEXITCODE -eq 0) "second build exit code $LASTEXITCODE"
+
+    $exe = Join-Path $projectRoot 'dist\SilentUpdate.exe'
+    $zip = Join-Path $projectRoot 'dist\SilentUpdate-v1.1.0-win.zip'
+    $checksums = Join-Path $projectRoot 'dist\SHA256SUMS.txt'
+    $buildInfoPath = Join-Path $projectRoot 'dist\build-info.json'
+    $buildInfo = Get-Content -LiteralPath $buildInfoPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    Add-Result 'final artifacts have no MOTW' ((-not (Test-FileHasMotw -Path $exe)) -and (-not (Test-FileHasMotw -Path $zip))) 'dist EXE and release ZIP have no Zone.Identifier'
+
+    $signature = Get-AuthenticodeSignature -LiteralPath $exe
+    $signingConfigured = (-not [string]::IsNullOrWhiteSpace($env:SILENTUPDATE_SIGN_PFX)) -or (-not [string]::IsNullOrWhiteSpace($env:SILENTUPDATE_SIGN_CERT_THUMBPRINT))
+    if ($signingConfigured) {
+        $signatureOk = $signature.Status -eq 'Valid' -and $buildInfo.signature.signed -eq $true -and $buildInfo.signature.status -eq 'Valid'
+    }
+    else {
+        $signatureOk = $signature.Status -eq 'NotSigned' -and $buildInfo.signature.signed -eq $false -and $buildInfo.signature.status -eq 'NotSigned'
+    }
+    Add-Result 'signature status explicitly reported' $signatureOk "authenticode=$($signature.Status), buildInfo=$($buildInfo.signature.status), configured=$signingConfigured"
+
+    $forbiddenBuildPatterns = @('Set-MpPreference', 'Add-MpPreference', 'Set-ItemProperty', 'New-ItemProperty', 'reg\.exe.*(/add|add\b)', 'Zone\.Map\.Remote', 'Attachments\\SaveZoneInformation')
+    $buildSources = @(
+        (Get-Content -LiteralPath (Join-Path $projectRoot 'build\Build-Release.ps1') -Raw -Encoding UTF8),
+        (Get-Content -LiteralPath (Join-Path $projectRoot 'build\Build-Common.ps1') -Raw -Encoding UTF8)
+    ) -join "`n"
+    $forbiddenMatches = @($forbiddenBuildPatterns | Where-Object { $buildSources -match $_ })
+    Add-Result 'no global security policy changes in build scripts' ($forbiddenMatches.Count -eq 0) "forbiddenMatches=$($forbiddenMatches -join ',')"
+
+    $motwScope = Join-Path $artifactBase 'motw-scope'
+    [void](New-Item -ItemType Directory -Path $motwScope -Force)
+    $motwTarget = Join-Path $motwScope 'trusted-target.exe'
+    $motwOther = Join-Path $motwScope 'untouched-other.exe'
+    Copy-Item -LiteralPath $exe -Destination $motwTarget
+    Copy-Item -LiteralPath $exe -Destination $motwOther
+    $zoneText = "[ZoneTransfer]`r`nZoneId=3`r`nHostUrl=https://example.invalid/motw-test`r`n"
+    Set-Content -LiteralPath ($motwTarget + ':Zone.Identifier') -Value $zoneText -Encoding UTF8 -NoNewline
+    Set-Content -LiteralPath ($motwOther + ':Zone.Identifier') -Value $zoneText -Encoding UTF8 -NoNewline
+    $targetWasMarked = Test-FileHasMotw -Path $motwTarget
+    $cleanup = Remove-TrustedMotw -Path $motwTarget -AllowedRoot $motwScope
+    $targetIsClean = -not (Test-FileHasMotw -Path $motwTarget)
+    $otherStillMarked = Test-FileHasMotw -Path $motwOther
+    $outsideRejected = $false
+    try { Remove-TrustedMotw -Path $exe -AllowedRoot $motwScope | Out-Null } catch { $outsideRejected = $true }
+    Add-Result 'targeted MOTW cleanup only touches explicit target' ($targetWasMarked -and $cleanup.WasMarked -and $targetIsClean -and $otherStillMarked -and $outsideRejected) "targetClean=$targetIsClean otherStillMarked=$otherStillMarked outsideRejected=$outsideRejected"
+
+    $exeItem = Get-Item -LiteralPath $exe
+    Add-Result 'small executable' ($exeItem.Length -lt 500KB -and $exeItem.Length -gt 50KB) "size=$($exeItem.Length)"
+    Add-Result 'release archive and checksums' ((Test-Path -LiteralPath $zip) -and (Test-Path -LiteralPath $checksums)) "zip=$([math]::Round((Get-Item -LiteralPath $zip).Length / 1KB))KB"
+
+    $hashOk = $true
+    foreach ($line in (Get-Content -LiteralPath $checksums)) {
+        if ($line -match '^([0-9a-f]{64})\s+(.+)$') {
+            $actual = (Get-FileHash -LiteralPath (Join-Path (Split-Path -Parent $checksums) $Matches[2]) -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $Matches[1]) { $hashOk = $false }
+        }
+    }
+    Add-Result 'SHA256 verification' $hashOk 'all release artifacts match SHA256SUMS.txt'
+
+    $extractDir = Join-Path $artifactBase 'extracted-release'
+    Expand-Archive -LiteralPath $zip -DestinationPath $extractDir -Force
+    $extractedExe = Join-Path $extractDir 'SilentUpdate.exe'
+    Add-Result 'archive extraction' ((Test-Path -LiteralPath $extractedExe) -and (Test-Path -LiteralPath (Join-Path $extractDir 'LICENSE'))) 'exe and license present'
+    Add-Result 'extracted EXE has no MOTW' (-not (Test-FileHasMotw -Path $extractedExe)) 'Zone.Identifier absent after release ZIP extraction'
+
+    $selfRoot = Join-Path $artifactBase 'self-test-root'
+    $selfReport = Join-Path $artifactBase 'self-test-report.json'
+    $selfRun = Invoke-ProcessWithTimeout -FilePath $extractedExe -Arguments @('--self-test', $selfReport, '--test-root', $selfRoot, '--test-task', "SilentUpdate-ReleaseSelf-$PID") -TimeoutMilliseconds 30000
+    $selfOk = $false
+    if ($selfRun.Exited -and (Test-Path -LiteralPath $selfReport)) {
+        $report = Get-Content -LiteralPath $selfReport -Raw -Encoding UTF8 | ConvertFrom-Json
+        $selfOk = $selfRun.ExitCode -eq 0 -and $report.ok
+    }
+    Add-Result 'tray self-test' $selfOk "exit=$($selfRun.ExitCode)"
+
+    $uiRoot = Join-Path $artifactBase 'ui-root'
+    $uiOut = Join-Path $artifactBase 'ui-shots'
+    [void](New-Item -ItemType Directory -Path $uiRoot, $uiOut -Force)
+    $uiTask = "SilentUpdate-ReleaseSmoke-$PID"
+    $uiRun = Invoke-ProcessWithTimeout -FilePath $exe -Arguments @('--ui-smoke', $uiOut, '--test-root', $uiRoot, '--test-task', $uiTask) -TimeoutMilliseconds 90000
+    $uiReportPath = Join-Path $uiOut 'ui-smoke.json'
+    $uiOk = $false
+    $uiDetail = "exit=$($uiRun.ExitCode)"
+    if ($uiRun.Exited -and (Test-Path -LiteralPath $uiReportPath)) {
+        $uiReport = Get-Content -LiteralPath $uiReportPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $pngs = @(Get-ChildItem -LiteralPath $uiOut -Filter '*.png')
+        $uiOk = $uiRun.ExitCode -eq 0 -and $uiReport.ok -and $uiReport.configSavePassed -and $pngs.Count -eq 8
+        $uiDetail = "pages=$($pngs.Count), configSave=$($uiReport.configSavePassed)"
+    }
+    Add-Result 'settings UI smoke test' $uiOk $uiDetail
+
+    Write-Host "Running tray bootstrap, single-instance and autostart integration..."
+    $trayRoot = Join-Path $artifactBase 'tray-root'
+    $trayRuntime = Join-Path $trayRoot 'LocalAppData\SilentUpdate'
+    $trayCommands = Join-Path $trayRoot 'LocalAppData\Microsoft\WindowsApps'
+    $trayTask = "SilentUpdate-ReleaseTray-$PID"
+    & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $projectRoot 'install.ps1') `
+        -RuntimeRoot $trayRuntime -CommandDirectory $trayCommands -TaskName $trayTask
+    $installOk = $LASTEXITCODE -eq 0
+    $first = $null
+    try {
+        $first = Start-Process -FilePath $exe -ArgumentList @('--tray', '--test-root', $trayRoot, '--test-task', $trayTask) -PassThru
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 500
+            $runValueFile = Join-Path $trayRoot 'autostart-run-value.txt'
+            $runValue = if (Test-Path -LiteralPath $runValueFile) { Get-Content -LiteralPath $runValueFile -Raw -Encoding UTF8 } else { $null }
+        } while ([string]::IsNullOrWhiteSpace([string]$runValue) -and $watch.Elapsed.TotalSeconds -lt 25 -and (Test-ProcessAlive -Process $first))
+        $alive = Test-ProcessAlive -Process $first
+        $task = Get-ScheduledTask -TaskName $trayTask -ErrorAction SilentlyContinue
+        $stableExe = Join-Path $trayRoot 'LocalAppData\Programs\SilentUpdate\SilentUpdate.exe'
+        $trayOk = $installOk -and $alive -and ($null -ne $task) -and (Test-Path -LiteralPath $stableExe) -and ($runValue -like "*$stableExe*--tray*")
+        Add-Result 'tray background process and autostart' $trayOk "alive=$alive task=$($task.State) stableCopy=$(Test-Path -LiteralPath $stableExe) runValue=$runValue"
+
+        $second = Invoke-ProcessWithTimeout -FilePath $exe -Arguments @('--show', '--test-root', $trayRoot, '--test-task', $trayTask) -TimeoutMilliseconds 10000
+        $stillSingle = (Test-ProcessAlive -Process $first) -and $second.Exited -and $second.ExitCode -eq 0
+        Add-Result 'single instance show signal' $stillSingle "secondExit=$($second.ExitCode) firstAlive=$(Test-ProcessAlive -Process $first)"
+
+        Start-Sleep -Seconds 1
+        $firstProcess = Get-Process -Id $first.Id -ErrorAction SilentlyContinue
+        $windowHandle = if ($null -ne $firstProcess) { $firstProcess.MainWindowHandle } else { [IntPtr]::Zero }
+        $shownBeforeHide = $windowHandle -ne [IntPtr]::Zero -and [SilentUpdateTestWindow]::IsWindowVisible($windowHandle)
+        if ($shownBeforeHide) {
+            try { [void]$firstProcess.CloseMainWindow() } catch { }
+            Start-Sleep -Seconds 1
+        }
+        $firstProcess = Get-Process -Id $first.Id -ErrorAction SilentlyContinue
+        $hiddenAfterClose = $null -ne $firstProcess -and -not [SilentUpdateTestWindow]::IsWindowVisible($windowHandle)
+        $secondShow = Invoke-ProcessWithTimeout -FilePath $exe -Arguments @('--show', '--test-root', $trayRoot, '--test-task', $trayTask) -TimeoutMilliseconds 10000
+        Start-Sleep -Seconds 1
+        $firstProcess = Get-Process -Id $first.Id -ErrorAction SilentlyContinue
+        $shownAgain = $null -ne $firstProcess -and [SilentUpdateTestWindow]::IsWindowVisible($windowHandle)
+        Add-Result 'show again after window hide' ($shownBeforeHide -and $hiddenAfterClose -and $secondShow.Exited -and $shownAgain) "shown=$shownBeforeHide hidden=$hiddenAfterClose shownAgain=$shownAgain"
+
+        $exitSignal = Invoke-ProcessWithTimeout -FilePath $exe -Arguments @('--exit', '--test-root', $trayRoot, '--test-task', $trayTask) -TimeoutMilliseconds 10000
+        $firstExited = Wait-ProcessExit -Process $first -TimeoutMilliseconds 15000
+        Add-Result 'graceful tray exit signal' ($exitSignal.Exited -and $exitSignal.ExitCode -eq 0 -and $firstExited) "signalExit=$($exitSignal.ExitCode) firstExited=$firstExited"
+    }
+    finally {
+        if ($null -ne $first -and (Test-ProcessAlive -Process $first)) {
+            [void](Wait-ProcessExit -Process $first -TimeoutMilliseconds 5000)
+        }
+        $trayLog = Join-Path $trayRuntime 'tray.log'
+        if (Test-Path -LiteralPath $trayLog) {
+            Copy-Item -LiteralPath $trayLog -Destination (Join-Path $artifactBase 'tray-integration.log') -Force
+        }
+        if (Test-Path -LiteralPath (Join-Path $trayRuntime 'scripts\silentupdate.ps1')) {
+            & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $trayRuntime 'scripts\silentupdate.ps1') uninstall | Out-Null
+        }
+        Remove-ItemProperty -Path 'HKCU:\Software\SilentUpdateTest' -Name 'SilentUpdate' -ErrorAction SilentlyContinue
+        Get-ScheduledTask -TaskName $trayTask -ErrorAction SilentlyContinue | ForEach-Object {
+            Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false -ErrorAction SilentlyContinue
+        }
+    }
+
+    if (-not $SkipBackendTests) {
+        Write-Host "Running backend PowerShell test suite..."
+        & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Run-Tests.ps1')
+        Add-Result 'backend test suite (12 cases)' ($LASTEXITCODE -eq 0) "exit code $LASTEXITCODE"
+    }
+}
+catch {
+    $failed++
+    Add-Result 'release test harness' $false $_.Exception.Message
+}
+
+$passedCount = @($results | Where-Object { $_.ok }).Count
+Write-Host ""
+Write-Host "Release checks passed: $passedCount / $($results.Count); failed: $failed"
+$results | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $artifactBase 'release-test-summary.json') -Encoding UTF8
+Write-Host "Artifacts: $artifactBase"
+if ($failed -gt 0) { exit 1 }
+exit 0

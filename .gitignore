@@ -1,0 +1,12 @@
+/tmp/
+/logs/
+/config.json
+/state.json
+/control.json
+/history.json
+/install.json
+*.tmp
+*.log
+tests/artifacts/
+.tmp-*/
+/dist/

@@ -1,0 +1,219 @@
+[CmdletBinding()]
+param(
+    [string]$OutputDirectory,
+    [string]$SigningPfxPath = $env:SILENTUPDATE_SIGN_PFX,
+    [string]$SigningPfxPassword = $env:SILENTUPDATE_SIGN_PFX_PASSWORD,
+    [string]$SigningCertThumbprint = $env:SILENTUPDATE_SIGN_CERT_THUMBPRINT,
+    [string]$TimestampUrl = $(if ($env:SILENTUPDATE_TIMESTAMP_URL) { $env:SILENTUPDATE_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }),
+    [switch]$RequireSignature
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$projectRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'Build-Common.ps1')
+if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
+    $OutputDirectory = Join-Path $projectRoot 'dist'
+}
+$OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
+$version = (Get-Content -LiteralPath (Join-Path $projectRoot 'VERSION') -Raw -Encoding UTF8).Trim()
+$assemblyInfo = Get-Content -LiteralPath (Join-Path $projectRoot 'app\SilentUpdate.Tray\AssemblyInfo.cs') -Raw -Encoding UTF8
+if ($assemblyInfo -notmatch ('AssemblyVersion\("' + [regex]::Escape($version) + '\.0"\)')) {
+    throw "VERSION ($version) does not match AssemblyInfo.cs."
+}
+$psd1 = Get-Content -LiteralPath (Join-Path $projectRoot 'src\SilentUpdate\SilentUpdate.psd1') -Raw -Encoding UTF8
+if ($psd1 -notmatch ("ModuleVersion\s*=\s*'" + [regex]::Escape($version) + "'")) {
+    throw "VERSION ($version) does not match SilentUpdate.psd1."
+}
+
+$csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+if (-not (Test-Path -LiteralPath $csc)) {
+    throw "64-bit .NET Framework C# compiler was not found: $csc"
+}
+$frameworkDir = Split-Path -Parent $csc
+$work = Join-Path $projectRoot 'build\.stage'
+$payloadRoot = Join-Path $work 'payload'
+$releaseRoot = Join-Path $work 'release'
+$payloadZip = Join-Path $work 'SilentUpdate.Payload.zip'
+$iconPath = Join-Path $work 'SilentUpdate.ico'
+foreach ($dir in @($work, $OutputDirectory)) {
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    [void](New-Item -ItemType Directory -Path $dir -Force)
+}
+[void](New-Item -ItemType Directory -Path $payloadRoot -Force)
+[void](New-Item -ItemType Directory -Path $releaseRoot -Force)
+
+foreach ($file in @('install.ps1', 'uninstall.ps1', 'VERSION')) {
+    Copy-Item -LiteralPath (Join-Path $projectRoot $file) -Destination (Join-Path $payloadRoot $file) -Force
+}
+foreach ($dir in @('src', 'scripts', 'resources')) {
+    Copy-Item -LiteralPath (Join-Path $projectRoot $dir) -Destination (Join-Path $payloadRoot $dir) -Recurse -Force
+}
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[IO.Compression.ZipFile]::CreateFromDirectory($payloadRoot, $payloadZip, [IO.Compression.CompressionLevel]::Optimal, $false)
+
+Add-Type -AssemblyName System.Drawing
+if (-not ('SilentUpdate.BuildIconNative' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace SilentUpdate {
+    public static class BuildIconNative {
+        [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr hIcon);
+    }
+}
+'@
+}
+$bitmap = New-Object Drawing.Bitmap 64, 64, ([Drawing.Imaging.PixelFormat]::Format32bppArgb)
+$graphics = [Drawing.Graphics]::FromImage($bitmap)
+try {
+    $graphics.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $graphics.Clear([Drawing.Color]::Transparent)
+    $bg = New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(255, 22, 59, 54))
+    $graphics.FillEllipse($bg, 2, 2, 60, 60)
+    $ring = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(255, 35, 164, 119)), 4
+    $graphics.DrawEllipse($ring, 7, 7, 50, 50)
+    $white = New-Object Drawing.Pen ([Drawing.Color]::White, 6)
+    $white.StartCap = [Drawing.Drawing2D.LineCap]::Round
+    $white.EndCap = [Drawing.Drawing2D.LineCap]::Round
+    $white.LineJoin = [Drawing.Drawing2D.LineJoin]::Round
+    $graphics.DrawLine($white, 32, 17, 32, 39)
+    $graphics.DrawLine($white, 32, 39, 22, 29)
+    $graphics.DrawLine($white, 32, 39, 42, 29)
+    $graphics.DrawLine($white, 20, 48, 44, 48)
+    $hicon = $bitmap.GetHicon()
+    try {
+        $icon = [Drawing.Icon]::FromHandle($hicon)
+        $stream = [IO.File]::Create($iconPath)
+        try { $icon.Save($stream) } finally { $stream.Dispose(); $icon.Dispose() }
+    }
+    finally { [SilentUpdate.BuildIconNative]::DestroyIcon($hicon) | Out-Null }
+}
+finally {
+    $graphics.Dispose()
+    $bitmap.Dispose()
+}
+
+$sourceFiles = @(Get-ChildItem -LiteralPath (Join-Path $projectRoot 'app\SilentUpdate.Tray') -Filter '*.cs' -File | Sort-Object Name | ForEach-Object { $_.FullName })
+$exePath = Join-Path $OutputDirectory 'SilentUpdate.exe'
+$compilerArgs = New-Object 'System.Collections.Generic.List[string]'
+foreach ($arg in @(
+    '/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/debug-', '/checked-',
+    "/win32icon:$iconPath",
+    "/win32manifest:$(Join-Path $projectRoot 'app\SilentUpdate.Tray\app.manifest')",
+    "/resource:$payloadZip,SilentUpdate.Payload.zip",
+    "/out:$exePath"
+)) { $compilerArgs.Add($arg) }
+foreach ($ref in @('mscorlib.dll', 'System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Web.Extensions.dll', 'System.IO.Compression.dll', 'System.IO.Compression.FileSystem.dll')) {
+    $compilerArgs.Add("/reference:$(Join-Path $frameworkDir $ref)")
+}
+foreach ($source in $sourceFiles) { $compilerArgs.Add($source) }
+& $csc @compilerArgs
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exePath)) {
+    throw "C# compilation failed with exit code $LASTEXITCODE."
+}
+
+$signatureStatus = 'NotSigned'
+$signed = $false
+$signerSubject = ''
+if (-not [string]::IsNullOrWhiteSpace($SigningPfxPath) -or -not [string]::IsNullOrWhiteSpace($SigningCertThumbprint)) {
+    if (-not [string]::IsNullOrWhiteSpace($SigningPfxPath) -and -not [string]::IsNullOrWhiteSpace($SigningCertThumbprint)) {
+        throw 'Specify either SigningPfxPath or SigningCertThumbprint, not both.'
+    }
+    $certificate = $null
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($SigningPfxPath)) {
+            if (-not (Test-Path -LiteralPath $SigningPfxPath -PathType Leaf)) {
+                throw "Signing PFX was not found: $SigningPfxPath"
+            }
+            if ([string]::IsNullOrEmpty($SigningPfxPassword)) {
+                throw 'SILENTUPDATE_SIGN_PFX_PASSWORD / SigningPfxPassword is required for PFX signing.'
+            }
+            $certificate = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($SigningPfxPath, $SigningPfxPassword)
+        }
+        else {
+            $thumb = ($SigningCertThumbprint -replace '\s', '').ToUpperInvariant()
+            $certificate = Get-ChildItem -Path Cert:\CurrentUser\My | Where-Object { $_.Thumbprint -eq $thumb } | Select-Object -First 1
+            if ($null -eq $certificate) {
+                throw "Code-signing certificate was not found in Cert:\CurrentUser\My: $thumb"
+            }
+        }
+        if (-not $certificate.HasPrivateKey) {
+            throw 'The selected signing certificate does not have an accessible private key.'
+        }
+        $signature = Set-AuthenticodeSignature -LiteralPath $exePath -Certificate $certificate -HashAlgorithm SHA256 -TimestampServer $TimestampUrl -ErrorAction Stop
+        if ($signature.Status -ne 'Valid') {
+            throw "Authenticode signing failed: $($signature.Status) $($signature.StatusMessage)"
+        }
+        $signatureStatus = [string]$signature.Status
+        $signed = $true
+        $signerSubject = [string]$certificate.Subject
+    }
+    finally {
+        if ($null -ne $certificate) { $certificate.Dispose() }
+    }
+}
+elseif ($RequireSignature) {
+    throw 'RequireSignature was set, but no signing certificate was configured via SILENTUPDATE_SIGN_PFX or SILENTUPDATE_SIGN_CERT_THUMBPRINT.'
+}
+
+$exeMotw = Remove-TrustedMotw -Path $exePath -AllowedRoot $OutputDirectory
+
+Copy-Item -LiteralPath $exePath -Destination (Join-Path $releaseRoot 'SilentUpdate.exe') -Force
+foreach ($file in @('README.md', 'LICENSE', 'VERSION')) {
+    Copy-Item -LiteralPath (Join-Path $projectRoot $file) -Destination (Join-Path $releaseRoot $file) -Force
+}
+$archivePath = Join-Path $OutputDirectory "SilentUpdate-v$version-win.zip"
+if (Test-Path -LiteralPath $archivePath) { Remove-Item -LiteralPath $archivePath -Force }
+[IO.Compression.ZipFile]::CreateFromDirectory($releaseRoot, $archivePath, [IO.Compression.CompressionLevel]::Optimal, $false)
+$archiveMotw = Remove-TrustedMotw -Path $archivePath -AllowedRoot $OutputDirectory
+
+$verifyRoot = Join-Path $work 'verify-extract'
+[void](New-Item -ItemType Directory -Path $verifyRoot -Force)
+[IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $verifyRoot)
+$verifiedExe = Join-Path $verifyRoot 'SilentUpdate.exe'
+if (-not (Test-Path -LiteralPath $verifiedExe)) { throw 'Release archive verification failed: SilentUpdate.exe is missing.' }
+if ((Get-FileHash -LiteralPath $verifiedExe -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash) {
+    throw 'Release archive verification failed: extracted EXE hash differs from dist EXE.'
+}
+if (Test-FileHasMotw -Path $verifiedExe) {
+    throw 'Release archive verification failed: extracted EXE unexpectedly has Zone.Identifier.'
+}
+
+$hashLines = New-Object 'System.Collections.Generic.List[string]'
+foreach ($file in @($exePath, $archivePath)) {
+    $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hashLines.Add("$hash  $(Split-Path -Leaf $file)")
+}
+[IO.File]::WriteAllLines((Join-Path $OutputDirectory 'SHA256SUMS.txt'), $hashLines, (New-Object Text.UTF8Encoding($false)))
+$info = [pscustomobject]@{
+    product = 'SilentUpdate'
+    version = $version
+    builtAtUtc = [DateTime]::UtcNow.ToString('o')
+    executable = $exePath
+    executableBytes = (Get-Item -LiteralPath $exePath).Length
+    payloadBytes = (Get-Item -LiteralPath $payloadZip).Length
+    archive = $archivePath
+    archiveBytes = (Get-Item -LiteralPath $archivePath).Length
+    sha256 = $hashLines.ToArray()
+    motw = [pscustomobject]@{
+        exeUnblocked = $true
+        archiveUnblocked = $true
+        exeWasMarkedBeforeBuildCleanup = $exeMotw.WasMarked
+        archiveWasMarkedBeforeBuildCleanup = $archiveMotw.WasMarked
+        extractedExeHasMotw = $false
+    }
+    signature = [pscustomobject]@{
+        status = $signatureStatus
+        signed = $signed
+        signerSubject = $signerSubject
+        credentialConfigured = (-not [string]::IsNullOrWhiteSpace($SigningPfxPath) -or -not [string]::IsNullOrWhiteSpace($SigningCertThumbprint))
+    }
+}
+$info | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'build-info.json') -Encoding UTF8
+Remove-Item -LiteralPath $work -Recurse -Force
+Write-Host ("Built SilentUpdate {0}: {1} bytes, archive {2} bytes" -f $version, $info.executableBytes, $info.archiveBytes)
+Write-Host ("MOTW: EXE/archive unblocked; extracted EXE verified clean. Authenticode: {0}" -f $signatureStatus)
+if (-not $signed) {
+    Write-Host 'Signature note: this is an unsigned development build. A file downloaded from the internet receives a new MOTW and Windows may still show an unknown-publisher warning; configure SILENTUPDATE_SIGN_PFX or SILENTUPDATE_SIGN_CERT_THUMBPRINT for official releases.'
+}

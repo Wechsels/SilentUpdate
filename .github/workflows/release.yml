@@ -1,0 +1,98 @@
+name: Build, Test and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify Windows toolchain
+        shell: powershell
+        run: |
+          $PSVersionTable
+          winget --version
+          git --version
+
+      - name: Build and run release test suite
+        shell: powershell
+        run: |
+          .\tests\Run-Release-Tests.ps1
+
+      - name: Optional Authenticode signing rebuild
+        shell: powershell
+        env:
+          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+          SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:SIGNING_PFX_BASE64)) {
+            $pfx = Join-Path $env:RUNNER_TEMP 'silentupdate-signing.pfx'
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX_BASE64))
+            try {
+              .\build\Build-Release.ps1 -SigningPfxPath $pfx -SigningPfxPassword $env:SIGNING_PFX_PASSWORD -RequireSignature
+              if ($LASTEXITCODE -ne 0) { throw "Signed build failed with exit code $LASTEXITCODE" }
+              $sig = Get-AuthenticodeSignature -LiteralPath '.\dist\SilentUpdate.exe'
+              if ($sig.Status -ne 'Valid') { throw "Authenticode verification failed: $($sig.Status)" }
+              Write-Host "Authenticode signature verified: $($sig.SignerCertificate.Subject)"
+            }
+            finally {
+              Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+            }
+          }
+          else {
+            Write-Host 'Signing secrets are not configured; uploading the explicitly reported unsigned development build.'
+          }
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SilentUpdate-${{ github.sha }}
+          path: |
+            dist/SilentUpdate.exe
+            dist/SilentUpdate-v1.1.0-win.zip
+            dist/SHA256SUMS.txt
+            dist/build-info.json
+          if-no-files-found: error
+
+  github-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: SilentUpdate-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 && \
+            gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber || \
+            gh release create "${GITHUB_REF_NAME}" release-assets/* \
+              --verify-tag \
+              --title "SilentUpdate ${GITHUB_REF_NAME}" \
+              --notes-file docs/RELEASE_NOTES_v1.1.0.md
