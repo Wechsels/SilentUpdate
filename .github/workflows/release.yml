@@ -38,6 +38,20 @@ jobs:
         run: |
           .\tests\Run-Release-Tests.ps1
 
+      - name: Publish release test summary
+        if: always()
+        shell: powershell
+        run: |
+          $summary = Get-ChildItem -Path '.\tests\artifacts' -Filter 'release-test-summary.json' -Recurse -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if ($null -ne $summary) {
+            '### SilentUpdate release test summary' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            '```json' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            Get-Content -LiteralPath $summary.FullName -Raw -Encoding UTF8 | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+
       - name: Optional Authenticode signing rebuild
         shell: powershell
         env:
