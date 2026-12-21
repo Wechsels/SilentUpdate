@@ -1956,6 +1956,24 @@ namespace SilentUpdateTray
                         ? "all captured pages matched actual client paint"
                         : "paintIssues=" + paintIssues.Count + "; " + string.Join(" ; ", paintIssues.Take(5).ToArray()));
 
+                string semanticIssue = VerifyUiSemantics(form);
+                AddCheck(checks, "ui_semantic_presentation", string.IsNullOrEmpty(semanticIssue),
+                    string.IsNullOrEmpty(semanticIssue) ? "reason labels, outcome colors, progress and queue semantics verified" : semanticIssue);
+
+                Stopwatch repairWatch = Stopwatch.StartNew();
+                bool repairCachedFirst = backend.NeedsAdminRepair;
+                long repairFirstMs = repairWatch.ElapsedMilliseconds;
+                repairWatch.Restart();
+                bool repairCachedSecond = backend.NeedsAdminRepair;
+                long repairSecondMs = repairWatch.ElapsedMilliseconds;
+                repairWatch.Restart();
+                bool repairNonBlocking = backend.NeedsAdminRepairNonBlocking;
+                long repairNonBlockingMs = repairWatch.ElapsedMilliseconds;
+                bool repairProbeOk = repairCachedFirst == repairCachedSecond && repairCachedFirst == repairNonBlocking &&
+                    repairSecondMs < 1000 && repairNonBlockingMs < 1000;
+                AddCheck(checks, "admin_repair_probe_cached", repairProbeOk, string.Format(CultureInfo.InvariantCulture,
+                    "value={0} first={1}ms second={2}ms nonBlocking={3}ms", repairCachedFirst, repairFirstMs, repairSecondMs, repairNonBlockingMs));
+
                 form.ShowPageForAutomation(0);
                 Application.DoEvents();
                 ok = true;
@@ -2869,6 +2887,168 @@ if ($Command -eq 'update') {
     exit 0
 }
 exit 0";
+
+        private static string VerifyUiSemantics(SettingsForm form)
+        {
+            MethodInfo reasonLabel = FindMethod(typeof(SettingsForm), "ReasonLabel", 1, false);
+            MethodInfo buildFeedback = FindMethod(typeof(SettingsForm), "BuildUpdateFeedback", 3, false);
+            MethodInfo formatProgress = FindMethod(typeof(SettingsForm), "FormatUpdateProgressText", 1, false);
+            MethodInfo showQueue = FindMethod(typeof(SettingsForm), "ShowQueue", 1, false);
+            if (reasonLabel == null || buildFeedback == null || formatProgress == null || showQueue == null)
+                return "semantic presentation methods were not found.";
+            string[] codes = new string[]
+            {
+                "version_unverified_stale_arp", "needs_manual_review", "unknown_id", "source_mismatch",
+                "source_unverified", "ambiguous_source", "ambiguous_candidate", "downgrade_blocked",
+                "version_downgrade", "version_unparseable", "version_not_changed", "not_eligible",
+                "invalid_candidate", "discovery_partial_failure"
+            };
+            for (int i = 0; i < codes.Length; i++)
+            {
+                string label = Convert.ToString(reasonLabel.Invoke(form, new object[] { codes[i] }));
+                if (string.IsNullOrEmpty(label) || string.Equals(label, codes[i], StringComparison.OrdinalIgnoreCase) ||
+                    label.IndexOf("其他安全或维护条件", StringComparison.Ordinal) >= 0)
+                    return "reason label missing for " + codes[i] + ": " + label;
+            }
+            string manualLabel = Convert.ToString(reasonLabel.Invoke(form, new object[] { "needs_manual_review" }));
+            if (manualLabel.IndexOf("自动重试", StringComparison.Ordinal) < 0)
+                return "needs_manual_review reason label mismatch: " + manualLabel;
+
+            Dictionary<string, object> data = new Dictionary<string, object>();
+            data["Outcome"] = "partial_success";
+            data["Processed"] = 1;
+            data["Succeeded"] = 0;
+            data["Failed"] = 1;
+            data["Pending"] = 0;
+            data["Reasons"] = new object[0];
+            data["Skipped"] = new object[0];
+            Dictionary<string, object> reasonTextItem = new Dictionary<string, object>();
+            reasonTextItem["Name"] = "Obsidian";
+            reasonTextItem["Status"] = "failed";
+            reasonTextItem["ErrorText"] = "";
+            reasonTextItem["ReasonText"] = "安装程序返回理由";
+            Dictionary<string, object> codeItem = new Dictionary<string, object>();
+            codeItem["Name"] = "StaleApp";
+            codeItem["Status"] = "failed";
+            codeItem["ErrorText"] = "";
+            codeItem["ReasonCode"] = "version_unverified_stale_arp";
+            data["Items"] = new object[] { reasonTextItem, codeItem };
+            CliResult result = new CliResult();
+            result.ExitCode = 1;
+            object feedback = buildFeedback.Invoke(form, new object[] { data, false, result });
+            string feedbackText = Convert.ToString(feedback.GetType().GetField("Text").GetValue(feedback));
+            Color feedbackColor = (Color)feedback.GetType().GetField("Color").GetValue(feedback);
+            if (feedbackColor.ToArgb() != Theme.Red.ToArgb()) return "partial_success feedback should be red: " + feedbackColor;
+            if (feedbackText.IndexOf("部分成功", StringComparison.Ordinal) < 0 ||
+                feedbackText.IndexOf("安全检查未通过", StringComparison.Ordinal) >= 0 ||
+                feedbackText.IndexOf("安装程序返回理由", StringComparison.Ordinal) < 0 ||
+                feedbackText.IndexOf("ARP", StringComparison.Ordinal) < 0 ||
+                feedbackText.IndexOf("version_unverified_stale_arp", StringComparison.Ordinal) >= 0)
+                return "partial_success feedback text missing reason fallback: " + feedbackText.Replace("\r", " ").Replace("\n", " | ");
+
+            Dictionary<string, object> skippedData = new Dictionary<string, object>();
+            skippedData["Outcome"] = "no_updates";
+            skippedData["AllSkipped"] = true;
+            skippedData["Processed"] = 0;
+            skippedData["Succeeded"] = 0;
+            skippedData["Failed"] = 0;
+            skippedData["Pending"] = 0;
+            skippedData["SkippedCount"] = 1;
+            skippedData["Reasons"] = new object[0];
+            Dictionary<string, object> skippedItem = new Dictionary<string, object>();
+            skippedItem["Name"] = "Blocked Tool";
+            skippedItem["ReasonCode"] = "scope_machine";
+            skippedData["Skipped"] = new object[] { skippedItem };
+            skippedData["Items"] = new object[0];
+            object skippedFeedback = buildFeedback.Invoke(form, new object[] { skippedData, false, result });
+            Color skippedColor = (Color)skippedFeedback.GetType().GetField("Color").GetValue(skippedFeedback);
+            string skippedText = Convert.ToString(skippedFeedback.GetType().GetField("Text").GetValue(skippedFeedback));
+            if (skippedColor.ToArgb() == Theme.Green.ToArgb() || skippedText.IndexOf("全部被跳过", StringComparison.Ordinal) < 0)
+                return "no_updates AllSkipped must not be green or claim updates: " + skippedText.Replace("\r", " ").Replace("\n", " | ");
+
+            Dictionary<string, object> blockedData = new Dictionary<string, object>();
+            blockedData["Outcome"] = "blocked";
+            blockedData["Processed"] = 0;
+            blockedData["Failed"] = 0;
+            blockedData["Reasons"] = new object[] { "cpu_high" };
+            blockedData["Items"] = new object[0];
+            object blockedFeedback = buildFeedback.Invoke(form, new object[] { blockedData, false, result });
+            string blockedText = Convert.ToString(blockedFeedback.GetType().GetField("Text").GetValue(blockedFeedback));
+            if (blockedText.IndexOf("未开始", StringComparison.Ordinal) < 0)
+                return "blocked processed=0 must be shown as not started: " + blockedText.Replace("\r", " ").Replace("\n", " | ");
+
+            Dictionary<string, object> blockedPartial = new Dictionary<string, object>();
+            blockedPartial["Outcome"] = "blocked";
+            blockedPartial["Processed"] = 1;
+            blockedPartial["Failed"] = 1;
+            blockedPartial["Reasons"] = new object[0];
+            blockedPartial["Items"] = new object[0];
+            object blockedPartialFeedback = buildFeedback.Invoke(form, new object[] { blockedPartial, false, result });
+            string blockedPartialText = Convert.ToString(blockedPartialFeedback.GetType().GetField("Text").GetValue(blockedPartialFeedback));
+            Color blockedPartialColor = (Color)blockedPartialFeedback.GetType().GetField("Color").GetValue(blockedPartialFeedback);
+            if (blockedPartialText.IndexOf("未开始", StringComparison.Ordinal) >= 0 ||
+                blockedPartialText.IndexOf("安全检查未通过", StringComparison.Ordinal) >= 0 ||
+                blockedPartialColor.ToArgb() != Theme.Red.ToArgb())
+                return "blocked with failures must not be shown as safety-not-started: " + blockedPartialText.Replace("\r", " ").Replace("\n", " | ");
+
+            CliProgress packageEnd = new CliProgress();
+            packageEnd.Event = "package_end";
+            packageEnd.Status = "failed";
+            packageEnd.ErrorText = "raw-output";
+            packageEnd.ReasonText = "本地化原因";
+            packageEnd.Verification = "none";
+            string packageText = Convert.ToString(formatProgress.Invoke(form, new object[] { packageEnd }));
+            if (packageText.IndexOf("本地化原因", StringComparison.Ordinal) < 0 ||
+                packageText.IndexOf("未能核实安装后版本", StringComparison.Ordinal) < 0 ||
+                packageText.IndexOf("raw-output", StringComparison.Ordinal) >= 0)
+                return "package_end progress should prefer reasonText and note verification=none: " + packageText;
+            CliProgress partialEnd = new CliProgress();
+            partialEnd.Event = "update_end";
+            partialEnd.Outcome = "partial_success";
+            partialEnd.Processed = 2;
+            partialEnd.Failed = 1;
+            string partialProgress = Convert.ToString(formatProgress.Invoke(form, new object[] { partialEnd }));
+            if (partialProgress.IndexOf("失败", StringComparison.Ordinal) < 0 ||
+                partialProgress.IndexOf("正在整理结果", StringComparison.Ordinal) >= 0 ||
+                partialProgress.IndexOf("安全检查未通过", StringComparison.Ordinal) >= 0)
+                return "update_end partial_success progress text mismatch: " + partialProgress;
+
+            FieldInfo showPreviewField = typeof(SettingsForm).GetField("showPreview", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (showPreviewField != null) showPreviewField.SetValue(form, false);
+            List<Dictionary<string, object>> rows = new List<Dictionary<string, object>>();
+            Dictionary<string, object> manual = new Dictionary<string, object>();
+            manual["Id"] = "Vendor.Manual";
+            manual["Name"] = "Manual App";
+            manual["FromVersion"] = "1.0";
+            manual["ToVersion"] = "1.1";
+            manual["Status"] = "needs_manual_review";
+            manual["LastErrorText"] = "连续多次版本未变化";
+            manual["NextEligibleAtUtc"] = "";
+            rows.Add(manual);
+            Dictionary<string, object> failed = new Dictionary<string, object>();
+            failed["Id"] = "Vendor.Failed";
+            failed["Name"] = "Failed App";
+            failed["FromVersion"] = "1.0";
+            failed["ToVersion"] = "1.1";
+            failed["Status"] = "failed";
+            failed["LastErrorText"] = "模拟失败原因";
+            failed["NextEligibleAtUtc"] = DateTime.UtcNow.AddHours(1).ToString("o");
+            rows.Add(failed);
+            showQueue.Invoke(form, new object[] { rows });
+            Application.DoEvents();
+            DataGridView grid = GetQueueGrid(form);
+            if (grid == null || grid.Rows.Count != 2) return "queue grid did not render semantic test rows.";
+            string manualStatus = Convert.ToString(grid.Rows[0].Cells[4].Value);
+            string manualReason = Convert.ToString(grid.Rows[0].Cells[5].Value);
+            string failedReason = Convert.ToString(grid.Rows[1].Cells[5].Value);
+            if (manualStatus.IndexOf("需人工确认", StringComparison.Ordinal) < 0 ||
+                manualReason.IndexOf("已暂停自动重试", StringComparison.Ordinal) < 0 ||
+                manualReason.IndexOf("连续多次版本未变化", StringComparison.Ordinal) < 0)
+                return "queue needs_manual_review row display mismatch: status=" + manualStatus + " reason=" + manualReason;
+            if (failedReason.IndexOf("模拟失败原因", StringComparison.Ordinal) < 0)
+                return "queue failed row missing LastErrorText: " + failedReason;
+            return "";
+        }
 
         private static void AddCheck(List<Dictionary<string, object>> checks, string name, bool ok, string detail)
         {

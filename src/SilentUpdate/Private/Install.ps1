@@ -382,6 +382,328 @@ function Copy-SURuntimeFiles {
     }
 }
 
+function Get-SUAdministratorsSid {
+    return (New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null))
+}
+
+function Get-SUSystemSid {
+    return (New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null))
+}
+
+function Get-SUInteractiveUserSid {
+    try { return [System.Security.Principal.WindowsIdentity]::GetCurrent().User } catch { return $null }
+}
+
+function Test-SUSidTrustedForWrite {
+    param([System.Security.Principal.SecurityIdentifier]$Sid)
+    if ($null -eq $Sid) { return $false }
+    if ($Sid.Equals((Get-SUAdministratorsSid))) { return $true }
+    if ($Sid.Equals((Get-SUSystemSid))) { return $true }
+    return $false
+}
+
+function Get-SUWriteRightsMask {
+    $mask = [System.Security.AccessControl.FileSystemRights]::WriteData
+    $mask = $mask -bor [System.Security.AccessControl.FileSystemRights]::AppendData
+    $mask = $mask -bor [System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes
+    $mask = $mask -bor [System.Security.AccessControl.FileSystemRights]::WriteAttributes
+    $mask = $mask -bor [System.Security.AccessControl.FileSystemRights]::Delete
+    $mask = $mask -bor [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles
+    $mask = $mask -bor [System.Security.AccessControl.FileSystemRights]::ChangePermissions
+    $mask = $mask -bor [System.Security.AccessControl.FileSystemRights]::TakeOwnership
+    return $mask
+}
+
+function Set-SUExplicitPathAcl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][bool]$IsDirectory,
+        [Parameter(Mandatory = $true)][object[]]$Rules,
+        [object]$Owner
+    )
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    if ($IsDirectory) {
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    }
+    else {
+        $acl = New-Object System.Security.AccessControl.FileSecurity
+    }
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($rule in $Rules) {
+        $entry = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            [System.Security.Principal.SecurityIdentifier]$rule.Sid,
+            [System.Security.AccessControl.FileSystemRights]$rule.Rights,
+            [System.Security.AccessControl.InheritanceFlags]$rule.Inheritance,
+            [System.Security.AccessControl.PropagationFlags]$rule.Propagation,
+            [System.Security.AccessControl.AccessControlType]::Allow)
+        $acl.AddAccessRule($entry)
+    }
+    if ($null -ne $Owner) {
+        try { $acl.SetOwner([System.Security.Principal.SecurityIdentifier]$Owner) }
+        catch { throw ("Unable to set owner on '{0}': {1}" -f $Path, $_.Exception.Message) }
+    }
+    try { Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop }
+    catch { throw ("Unable to set ACL on '{0}': {1}" -f $Path, $_.Exception.Message) }
+}
+
+function Set-SUCodeTreeAcl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][object]$AdminSid,
+        [Parameter(Mandatory = $true)][object]$SystemSid,
+        [Parameter(Mandatory = $true)][object]$UserSid
+    )
+    if (-not (Test-Path -LiteralPath $Root)) { return }
+    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $none = [System.Security.AccessControl.InheritanceFlags]::None
+    $propNone = [System.Security.AccessControl.PropagationFlags]::None
+    $dirRules = @(
+        @{ Sid = $AdminSid; Rights = [System.Security.AccessControl.FileSystemRights]::FullControl; Inheritance = $inherit; Propagation = $propNone },
+        @{ Sid = $SystemSid; Rights = [System.Security.AccessControl.FileSystemRights]::FullControl; Inheritance = $inherit; Propagation = $propNone },
+        @{ Sid = $UserSid; Rights = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute; Inheritance = $inherit; Propagation = $propNone }
+    )
+    $fileRules = @(
+        @{ Sid = $AdminSid; Rights = [System.Security.AccessControl.FileSystemRights]::FullControl; Inheritance = $none; Propagation = $propNone },
+        @{ Sid = $SystemSid; Rights = [System.Security.AccessControl.FileSystemRights]::FullControl; Inheritance = $none; Propagation = $propNone },
+        @{ Sid = $UserSid; Rights = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute; Inheritance = $none; Propagation = $propNone }
+    )
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    $stack.Push($Root)
+    while ($stack.Count -gt 0) {
+        $current = $stack.Pop()
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to set ACL on a reparse point: $current"
+        }
+        if ($item.PSIsContainer) {
+            Set-SUExplicitPathAcl -Path $current -IsDirectory $true -Rules $dirRules -Owner $AdminSid
+            foreach ($child in @(Get-ChildItem -LiteralPath $current -Force -ErrorAction Stop)) {
+                $stack.Push($child.FullName)
+            }
+        }
+        else {
+            Set-SUExplicitPathAcl -Path $current -IsDirectory $false -Rules $fileRules -Owner $AdminSid
+        }
+    }
+}
+
+function Set-SUDataTreeAcl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][object]$AdminSid,
+        [Parameter(Mandatory = $true)][object]$SystemSid,
+        [Parameter(Mandatory = $true)][object]$UserSid
+    )
+    if (-not (Test-Path -LiteralPath $Root)) { return }
+    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $none = [System.Security.AccessControl.InheritanceFlags]::None
+    $propNone = [System.Security.AccessControl.PropagationFlags]::None
+    $dirRules = @(
+        @{ Sid = $AdminSid; Rights = [System.Security.AccessControl.FileSystemRights]::FullControl; Inheritance = $inherit; Propagation = $propNone },
+        @{ Sid = $SystemSid; Rights = [System.Security.AccessControl.FileSystemRights]::FullControl; Inheritance = $inherit; Propagation = $propNone },
+        @{ Sid = $UserSid; Rights = [System.Security.AccessControl.FileSystemRights]::Modify; Inheritance = $inherit; Propagation = $propNone }
+    )
+    $fileRules = @(
+        @{ Sid = $AdminSid; Rights = [System.Security.AccessControl.FileSystemRights]::FullControl; Inheritance = $none; Propagation = $propNone },
+        @{ Sid = $SystemSid; Rights = [System.Security.AccessControl.FileSystemRights]::FullControl; Inheritance = $none; Propagation = $propNone },
+        @{ Sid = $UserSid; Rights = [System.Security.AccessControl.FileSystemRights]::Modify; Inheritance = $none; Propagation = $propNone }
+    )
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    $stack.Push($Root)
+    while ($stack.Count -gt 0) {
+        $current = $stack.Pop()
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to set ACL on a reparse point: $current"
+        }
+        if ($item.PSIsContainer) {
+            Set-SUExplicitPathAcl -Path $current -IsDirectory $true -Rules $dirRules
+            foreach ($child in @(Get-ChildItem -LiteralPath $current -Force -ErrorAction Stop)) {
+                $stack.Push($child.FullName)
+            }
+        }
+        else {
+            Set-SUExplicitPathAcl -Path $current -IsDirectory $false -Rules $fileRules
+        }
+    }
+}
+
+function Set-SUAdminProtectedRuntimeAcl {
+    param([Parameter(Mandatory = $true)][string]$RuntimeRoot)
+
+    $runtime = Get-SUNormalizedPath -Path $RuntimeRoot
+    if (-not (Test-Path -LiteralPath $runtime)) { throw "Runtime root not found: $runtime" }
+    $item = Get-Item -LiteralPath $runtime -Force -ErrorAction Stop
+    if (-not $item.PSIsContainer) { throw "Runtime root is not a directory: $runtime" }
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing to set ACL on a reparse point: $runtime"
+    }
+
+    $admin = Get-SUAdministratorsSid
+    $system = Get-SUSystemSid
+    $user = Get-SUInteractiveUserSid
+    if ($null -eq $user) { throw 'Unable to determine the interactive user SID.' }
+
+    $inherit = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $noneInherit = [System.Security.AccessControl.InheritanceFlags]::None
+    $fileInherit = [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $propNone = [System.Security.AccessControl.PropagationFlags]::None
+    $propInheritOnly = [System.Security.AccessControl.PropagationFlags]::InheritOnly
+    $full = [System.Security.AccessControl.FileSystemRights]::FullControl
+    $read = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
+    $modify = [System.Security.AccessControl.FileSystemRights]::Modify
+
+    $rootRules = @(
+        @{ Sid = $admin; Rights = $full; Inheritance = $inherit; Propagation = $propNone },
+        @{ Sid = $system; Rights = $full; Inheritance = $inherit; Propagation = $propNone },
+        @{ Sid = $user; Rights = $read; Inheritance = $inherit; Propagation = $propNone },
+        @{ Sid = $user; Rights = [System.Security.AccessControl.FileSystemRights]::CreateFiles; Inheritance = $noneInherit; Propagation = $propNone },
+        @{ Sid = $user; Rights = $modify; Inheritance = $fileInherit; Propagation = $propInheritOnly }
+    )
+    Set-SUExplicitPathAcl -Path $runtime -IsDirectory $true -Rules $rootRules -Owner $admin
+
+    foreach ($name in @('scripts', 'modules', 'resources')) {
+        $codePath = Join-Path $runtime $name
+        if (Test-Path -LiteralPath $codePath) {
+            Set-SUCodeTreeAcl -Root $codePath -AdminSid $admin -SystemSid $system -UserSid $user
+        }
+    }
+    foreach ($name in @('logs', 'tmp')) {
+        $dataPath = Join-Path $runtime $name
+        if (Test-Path -LiteralPath $dataPath) {
+            Set-SUDataTreeAcl -Root $dataPath -AdminSid $admin -SystemSid $system -UserSid $user
+        }
+    }
+    $dataFileRules = @(
+        @{ Sid = $admin; Rights = $full; Inheritance = $noneInherit; Propagation = $propNone },
+        @{ Sid = $system; Rights = $full; Inheritance = $noneInherit; Propagation = $propNone },
+        @{ Sid = $user; Rights = $modify; Inheritance = $noneInherit; Propagation = $propNone }
+    )
+    foreach ($name in @('config.json', 'state.json', 'control.json', 'history.json', 'monitor.suspended', 'admin-repair-required.txt')) {
+        $dataFile = Join-Path $runtime $name
+        if (Test-Path -LiteralPath $dataFile) {
+            $dataItem = Get-Item -LiteralPath $dataFile -Force -ErrorAction Stop
+            if ($dataItem.PSIsContainer) { continue }
+            Set-SUExplicitPathAcl -Path $dataFile -IsDirectory $false -Rules $dataFileRules
+        }
+    }
+    $installJson = Join-Path $runtime 'install.json'
+    if (Test-Path -LiteralPath $installJson) {
+        $installRules = @(
+            @{ Sid = $admin; Rights = $full; Inheritance = $noneInherit; Propagation = $propNone },
+            @{ Sid = $system; Rights = $full; Inheritance = $noneInherit; Propagation = $propNone },
+            @{ Sid = $user; Rights = $read; Inheritance = $noneInherit; Propagation = $propNone }
+        )
+        Set-SUExplicitPathAcl -Path $installJson -IsDirectory $false -Rules $installRules -Owner $admin
+    }
+}
+
+function Test-SUPathAclPolicy {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][bool]$IsDirectory,
+        [Parameter(Mandatory = $true)][ValidateSet('Code', 'Data', 'Root')][string]$Mode
+    )
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    try {
+        if ($IsDirectory) {
+            $info = New-Object IO.DirectoryInfo($Path)
+        }
+        else {
+            $info = New-Object IO.FileInfo($Path)
+        }
+        $sections = [System.Security.AccessControl.AccessControlSections]::Access -bor [System.Security.AccessControl.AccessControlSections]::Owner
+        $acl = $info.GetAccessControl($sections)
+    }
+    catch { return $false }
+    if (-not $acl.AreAccessRulesProtected) { return $false }
+    $admin = Get-SUAdministratorsSid
+    $system = Get-SUSystemSid
+    $user = Get-SUInteractiveUserSid
+    try {
+        $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+    }
+    catch { return $false }
+    if ($null -eq $owner) { return $false }
+    if (-not $owner.Equals($admin) -and -not $owner.Equals($system)) { return $false }
+    $writeMask = Get-SUWriteRightsMask
+    foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
+        $rights = [System.Security.AccessControl.FileSystemRights]$rule.FileSystemRights
+        $writePart = $rights -band $writeMask
+        if ($writePart -eq 0) { continue }
+        $sid = [System.Security.Principal.SecurityIdentifier]$rule.IdentityReference
+        if ($sid.Equals($admin) -or $sid.Equals($system)) { continue }
+        $allowed = $false
+        if ($Mode -eq 'Root' -and $null -ne $user -and $sid.Equals($user)) {
+            $flags = [System.Security.AccessControl.InheritanceFlags]$rule.InheritanceFlags
+            $propagation = [System.Security.AccessControl.PropagationFlags]$rule.PropagationFlags
+            if (($propagation -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0 -and
+                ($flags -band [System.Security.AccessControl.InheritanceFlags]::ObjectInherit) -ne 0 -and
+                ($flags -band [System.Security.AccessControl.InheritanceFlags]::ContainerInherit) -eq 0) {
+                $allowed = $true
+            }
+            elseif ($flags -eq [System.Security.AccessControl.InheritanceFlags]::None -and
+                (([int]$writePart -band (-bnot [int][System.Security.AccessControl.FileSystemRights]::WriteData)) -eq 0)) {
+                $allowed = $true
+            }
+        }
+        elseif ($Mode -eq 'Data' -and $null -ne $user -and $sid.Equals($user)) {
+            $allowed = $true
+        }
+        if (-not $allowed) { return $false }
+    }
+    return $true
+}
+
+function Test-SUPathTreeAclPolicy {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][ValidateSet('Code', 'Data')][string]$Mode
+    )
+    if (-not (Test-Path -LiteralPath $Root)) { return $true }
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    $stack.Push($Root)
+    while ($stack.Count -gt 0) {
+        $current = $stack.Pop()
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        if (-not (Test-SUPathAclPolicy -Path $current -IsDirectory ([bool]$item.PSIsContainer) -Mode $Mode)) { return $false }
+        if ($item.PSIsContainer) {
+            foreach ($child in @(Get-ChildItem -LiteralPath $current -Force -ErrorAction Stop)) {
+                $stack.Push($child.FullName)
+            }
+        }
+    }
+    return $true
+}
+
+function Test-SUAdminProtectedRuntimeForHighestTask {
+    param([Parameter(Mandatory = $true)][string]$RuntimeRoot)
+    $runtime = Get-SUNormalizedPath -Path $RuntimeRoot
+    if (-not (Test-Path -LiteralPath $runtime)) { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $runtime 'scripts\start-hidden.vbs'))) { return $false }
+    if (-not (Test-SUPathAclPolicy -Path $runtime -IsDirectory $true -Mode 'Root')) { return $false }
+    foreach ($name in @('scripts', 'modules', 'resources')) {
+        $codePath = Join-Path $runtime $name
+        if (Test-Path -LiteralPath $codePath) {
+            if (-not (Test-SUPathTreeAclPolicy -Root $codePath -Mode 'Code')) { return $false }
+        }
+    }
+    $installJson = Join-Path $runtime 'install.json'
+    if (Test-Path -LiteralPath $installJson) {
+        if (-not (Test-SUPathAclPolicy -Path $installJson -IsDirectory $false -Mode 'Code')) { return $false }
+    }
+    return $true
+}
+
+function Assert-SUAdminProtectedRuntimeForHighestTask {
+    param([Parameter(Mandatory = $true)][string]$RuntimeRoot)
+    if (-not (Test-SUAdminProtectedRuntimeForHighestTask -RuntimeRoot $RuntimeRoot)) {
+        throw (Get-SUText 'error.highest_task_requires_protected_runtime' @($RuntimeRoot))
+    }
+}
+
 function Install-SUDeployment {
     param(
         [Parameter(Mandatory = $true)][string]$SourceRoot,
@@ -390,7 +712,9 @@ function Install-SUDeployment {
         [string]$TaskName = 'SilentUpdate-Monitor',
         [string]$UserId = "$env:USERDOMAIN\$env:USERNAME",
         [switch]$NoTask,
-        [switch]$SkipStart
+        [switch]$SkipStart,
+        [string]$SeedConfigPath,
+        [string]$SeedDataRoot
     )
 
     $source = Get-SUNormalizedPath -Path $SourceRoot
@@ -460,6 +784,37 @@ function Install-SUDeployment {
         Copy-SURuntimeFiles -SourceRoot $source -RuntimeRoot $runtime
         Initialize-SUEnvironment -RootPath $runtime
         Initialize-SUDirectories
+        if ($null -eq $existingMetadata) {
+            if (-not [string]::IsNullOrWhiteSpace($SeedConfigPath) -and (Test-Path -LiteralPath $SeedConfigPath -PathType Leaf)) {
+                $seedText = [IO.File]::ReadAllText($SeedConfigPath, (New-Object Text.UTF8Encoding($false)))
+                if (-not [string]::IsNullOrWhiteSpace($seedText)) {
+                    $null = $seedText | ConvertFrom-Json
+                    [IO.File]::WriteAllText((Join-Path $runtime 'config.json'), $seedText, (New-Object Text.UTF8Encoding($false)))
+                }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($SeedDataRoot) -and (Test-Path -LiteralPath $SeedDataRoot -PathType Container)) {
+                foreach ($dataName in @('state.json', 'control.json', 'history.json')) {
+                    $seedFile = Join-Path $SeedDataRoot $dataName
+                    if (Test-Path -LiteralPath $seedFile -PathType Leaf) {
+                        $seedItem = Get-Item -LiteralPath $seedFile -Force -ErrorAction Stop
+                        if (($seedItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                            Copy-Item -LiteralPath $seedFile -Destination (Join-Path $runtime $dataName) -Force
+                        }
+                    }
+                }
+                $seedLogs = Join-Path $SeedDataRoot 'logs'
+                if (Test-Path -LiteralPath $seedLogs -PathType Container) {
+                    $seedLogsItem = Get-Item -LiteralPath $seedLogs -Force -ErrorAction Stop
+                    if (($seedLogsItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                        foreach ($logFile in @(Get-ChildItem -LiteralPath $seedLogs -File -Force -ErrorAction SilentlyContinue)) {
+                            if (($logFile.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                                Copy-Item -LiteralPath $logFile.FullName -Destination (Join-Path (Join-Path $runtime 'logs') $logFile.Name) -Force
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Write-SUDefaultConfigIfMissing
         $config = Read-SUConfig
         Initialize-SUStateFileIfMissing
@@ -514,8 +869,12 @@ function Install-SUDeployment {
 
     $taskStatus = $null
     $started = $false
+    $needsProtectedAcl = (Test-SUAdminModeEnabled -Config $config) -and (Test-SUElevated)
     if (-not $NoTask) {
         try {
+            if ($needsProtectedAcl) {
+                Set-SUAdminProtectedRuntimeAcl -RuntimeRoot $runtime
+            }
             $taskStatus = Register-SUMonitorTask -RuntimeRoot $runtime -TaskName $TaskName -Config $config -UserId $UserId
         }
         catch {
@@ -538,6 +897,9 @@ function Install-SUDeployment {
             throw
         }
         Write-SUJsonAtomic -Path $metadataPath -Object $metadata -Depth 6
+        if ($needsProtectedAcl) {
+            Set-SUAdminProtectedRuntimeAcl -RuntimeRoot $runtime
+        }
         if (-not $SkipStart) {
             $current = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop
             if ($current.State -ne 'Running') {
@@ -548,7 +910,23 @@ function Install-SUDeployment {
         $taskStatus = Get-SUTaskStatus -TaskName $TaskName
     }
     else {
-        Write-SUJsonAtomic -Path $metadataPath -Object $metadata -Depth 6
+        try {
+            Write-SUJsonAtomic -Path $metadataPath -Object $metadata -Depth 6
+            if ($needsProtectedAcl) {
+                Set-SUAdminProtectedRuntimeAcl -RuntimeRoot $runtime
+            }
+        }
+        catch {
+            if ($null -eq $existingMetadata) {
+                if (-not $shimExisted -and (Test-Path -LiteralPath $shimPath)) {
+                    try { Remove-Item -LiteralPath $shimPath -Force -ErrorAction SilentlyContinue } catch { }
+                }
+                if (Test-Path -LiteralPath $runtime) {
+                    try { Remove-Item -LiteralPath $runtime -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+                }
+            }
+            throw
+        }
     }
 
     Write-SULog -Event 'installed' -Config $config -Data @{

@@ -200,6 +200,10 @@ try {
         Assert-True (@($defaults.winget.includeIds).Count -eq 0) 'Default winget.includeIds must be empty.'
         Assert-True ($null -ne $defaults.PSObject.Properties['elevation']) 'Default elevation section is missing.'
         Assert-True ([bool]$defaults.elevation.enabled -eq $false) 'Default elevation.enabled must be false.'
+        Assert-True ($null -ne $defaults.winget.PSObject.Properties['allowOutputOnlyVerification']) 'Default winget.allowOutputOnlyVerification is missing.'
+        Assert-True ([bool]$defaults.winget.allowOutputOnlyVerification -eq $false) 'Output-only verification must default to false.'
+        Assert-True ($null -ne $defaults.winget.PSObject.Properties['acceptStaleArpIds'] -and @($defaults.winget.acceptStaleArpIds).Count -eq 0) 'Default acceptStaleArpIds must be an empty array.'
+        Assert-True ([int]$defaults.winget.staleArpReviewThreshold -eq 2) 'Default staleArpReviewThreshold must be 2.'
 
         Set-PolicyConfigJson -Root $root -Json '{"monitor":{"intervalSeconds":120},"safety":{"cpu":{"thresholdPercent":50}},"winget":{"sources":["winget"],"excludeIds":["Legacy.*"]}}'
         $merged = Read-SUConfig
@@ -213,6 +217,9 @@ try {
         Assert-True ($null -ne $merged.winget.PSObject.Properties['includeIds']) 'Old config did not receive winget.includeIds default.'
         Assert-True (@($merged.winget.includeIds).Count -eq 0) 'Old config includeIds default should be empty.'
         Assert-True ($null -ne $merged.PSObject.Properties['elevation'] -and [bool]$merged.elevation.enabled -eq $false) 'Old config did not receive elevation.enabled=false default.'
+        Assert-True ($null -ne $merged.winget.PSObject.Properties['allowOutputOnlyVerification'] -and [bool]$merged.winget.allowOutputOnlyVerification -eq $false) 'Old config did not receive winget.allowOutputOnlyVerification=false default.'
+        Assert-True ($null -ne $merged.winget.PSObject.Properties['acceptStaleArpIds'] -and @($merged.winget.acceptStaleArpIds).Count -eq 0) 'Old config did not receive empty acceptStaleArpIds default.'
+        Assert-True ([int]$merged.winget.staleArpReviewThreshold -eq 2) 'Old config did not receive staleArpReviewThreshold default.'
         Test-SUConfig -Config $merged
 
         Set-PolicyConfigJson -Root $root -Json '{}'
@@ -228,6 +235,11 @@ try {
             @{ Name = 'boolean as number'; Mutate = { param($c) $c.safety.requireIdle = 0 } },
             @{ Name = 'nested boolean as number'; Mutate = { param($c) $c.safety.cpu.enabled = 1 } },
             @{ Name = 'winget boolean as string'; Mutate = { param($c) $c.winget.onlyUserScope = 'true' } },
+            @{ Name = 'output-only verification as string'; Mutate = { param($c) $c.winget.allowOutputOnlyVerification = 'true' } },
+            @{ Name = 'accept stale arp ids as string'; Mutate = { param($c) $c.winget.acceptStaleArpIds = 'EEO.ClassIn' } },
+            @{ Name = 'accept stale arp id blank'; Mutate = { param($c) $c.winget.acceptStaleArpIds = @('') } },
+            @{ Name = 'stale arp threshold zero'; Mutate = { param($c) $c.winget.staleArpReviewThreshold = 0 } },
+            @{ Name = 'stale arp threshold string'; Mutate = { param($c) $c.winget.staleArpReviewThreshold = '2' } },
             @{ Name = 'window boolean as string'; Mutate = { param($c) $c.schedule.window.enabled = 'false' } },
             @{ Name = 'safety not object'; Mutate = { param($c) $c.safety = 'off' } },
             @{ Name = 'nested safety not object'; Mutate = { param($c) $c.safety.cpu = 'off' } },
@@ -1231,6 +1243,336 @@ $fs.Dispose()
         Assert-True ($readBytes.Length -eq $oldBytes.Length -and [Convert]::ToBase64String($readBytes) -eq [Convert]::ToBase64String($oldBytes)) 'A reader that opened before the replace must still see the complete old JSON, never a mixed or truncated file.'
         $current = Read-SUJsonFile -Path $path
         Assert-True ([string]$current.marker -eq 'new' -and $current.payload.Length -eq $new.payload.Length) 'Subsequent readers must see the complete new JSON.'
+    }
+
+    Invoke-PolicyTest 'Scope policy treats missing scope as Unknown, unifies msstore provider and blocks downgrades' {
+        $config = Get-SUDefaultConfig
+        $config.winget.sources = @('winget', 'msstore')
+        $config.winget.excludedSources = @()
+
+        $missingScope = [pscustomobject]@{ Id = 'Missing.App'; Name = 'Missing App'; Source = 'winget'; Version = '1.0'; Available = '2.0'; SilentSafe = $true }
+        Assert-True ((Get-SUSelectionCandidateRejection -Candidate $missingScope -Config $config) -eq 'scope_unknown') 'Missing Scope must be treated as Unknown and rejected by default.'
+        $emptyScope = [pscustomobject]@{ Id = 'Empty.App'; Name = 'Empty App'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = ''; SilentSafe = $true }
+        Assert-True ((Get-SUSelectionCandidateRejection -Candidate $emptyScope -Config $config) -eq 'scope_unknown') 'Empty Scope must be treated as Unknown and rejected by default.'
+        $unknownScope = [pscustomobject]@{ Id = 'Unknown.App'; Name = 'Unknown App'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'Unknown'; SilentSafe = $true }
+        Assert-True ((Get-SUSelectionCandidateRejection -Candidate $unknownScope -Config $config) -eq 'scope_unknown') 'Unknown Scope must stay rejected by default.'
+        $userScope = [pscustomobject]@{ Id = 'User.App'; Name = 'User App'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; SilentSafe = $true }
+        Assert-True ($null -eq (Get-SUSelectionCandidateRejection -Candidate $userScope -Config $config)) 'Confirmed User scope should pass selection policy.'
+
+        $msstoreUnknown = [pscustomobject]@{ Id = '9NBLGGH4R32N'; Name = 'Store App'; Source = 'msstore'; Version = 'Unknown'; Available = 'Unknown'; Scope = 'Unknown'; SilentSafe = $true }
+        Assert-True ($null -eq (Get-SUSelectionCandidateRejection -Candidate $msstoreUnknown -Config $config)) 'msstore provider must declare User scope so manual selection is not rejected as scope_unknown.'
+        $msstoreMissing = [pscustomobject]@{ Id = '9NBLGGH4R32N'; Name = 'Store App'; Source = 'msstore'; Version = 'Unknown'; Available = 'Unknown'; SilentSafe = $true }
+        Assert-True ($null -eq (Get-SUSelectionCandidateRejection -Candidate $msstoreMissing -Config $config)) 'msstore candidate without a Scope field must still resolve as provider User scope.'
+
+        $downgradeCandidate = [pscustomobject]@{ Id = 'Down.App'; Name = 'Down App'; Source = 'winget'; Version = '2.0'; Available = '1.5'; Scope = 'User'; SilentSafe = $true }
+        Assert-True ((Get-SUSelectionCandidateRejection -Candidate $downgradeCandidate -Config $config) -eq 'downgrade_blocked') 'Manual selection must hard-reject downgrade candidates.'
+        $adminConfig = Get-SUDefaultConfig
+        $adminConfig.elevation.enabled = $true
+        Assert-True ((Get-SUSelectionCandidateRejection -Candidate $downgradeCandidate -Config $adminConfig) -eq 'downgrade_blocked') 'Admin mode must not bypass downgrade rejection.'
+
+        $nowUtc = Get-SUNowUtcString
+        $newItem = New-SUSelectionQueueItem -Package $missingScope -NowUtc $nowUtc
+        Assert-True ([string]$newItem.Scope -eq 'Unknown') "New selection queue item must default missing scope to Unknown, got '$($newItem.Scope)'."
+        $newMsItem = New-SUSelectionQueueItem -Package $msstoreUnknown -NowUtc $nowUtc
+        Assert-True ([string]$newMsItem.Scope -eq 'User') "msstore queue item should carry provider User scope, got '$($newMsItem.Scope)'."
+        $fromPackage = New-SUQueueItemFromPackage -Package $missingScope -NowUtc $nowUtc
+        Assert-True ([string]$fromPackage.Scope -eq 'Unknown') "Queue item from package must default missing scope to Unknown, got '$($fromPackage.Scope)'."
+
+        $repairedMissing = Repair-SUQueueItemShape -Item ([pscustomobject]@{ Id = 'Old.Missing'; Source = 'winget' })
+        Assert-True ([string]$repairedMissing.Scope -eq 'Unknown') "Repair must fill missing Scope with Unknown, got '$($repairedMissing.Scope)'."
+        $repairedEmpty = Repair-SUQueueItemShape -Item ([pscustomobject]@{ Id = 'Old.Empty'; Source = 'winget'; Scope = '' })
+        Assert-True ([string]$repairedEmpty.Scope -eq 'Unknown') "Repair must normalize empty Scope to Unknown, got '$($repairedEmpty.Scope)'."
+        $repairedUser = Repair-SUQueueItemShape -Item ([pscustomobject]@{ Id = 'Old.User'; Source = 'winget'; Scope = 'User' })
+        Assert-True ([string]$repairedUser.Scope -eq 'User') 'Repair must preserve explicit legacy User scope.'
+        $repairedMachine = Repair-SUQueueItemShape -Item ([pscustomobject]@{ Id = 'Old.Machine'; Source = 'winget'; Scope = 'Machine' })
+        Assert-True ([string]$repairedMachine.Scope -eq 'Machine') 'Repair must preserve explicit legacy Machine scope.'
+
+        $planItem = [pscustomobject]@{
+            Name = 'Store App'; Id = '9NBLGGH4R32N'; Source = 'msstore'; Version = 'Unknown'; Available = 'Unknown'
+            Scope = 'Unknown'; InstallerTypes = @('msstore'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null
+        }
+        $plan = [pscustomobject]@{
+            DiscoverySucceeded = $true; DiscoveryErrorCode = $null; DiscoveryErrorText = $null
+            All = @($planItem); Eligible = @($planItem); Skipped = @()
+        }
+        $selection = Resolve-SUSelectionCandidates -Plan $plan -RequestedIds @('9NBLGGH4R32N') -ExistingQueue @() -Config $config -NowUtc $nowUtc
+        Assert-True (@($selection.Skipped).Count -eq 0 -and @($selection.Items).Count -eq 1) 'msstore candidate must be manually selectable with default policy.'
+        Assert-True ([string]@($selection.Items)[0].Scope -eq 'User') 'Manual msstore selection should record provider User scope.'
+
+        $missingPlanItem = [pscustomobject]@{
+            Name = 'Missing App'; Id = 'Missing.App'; Source = 'winget'; Version = '1.0'; Available = '2.0'
+            InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null
+        }
+        $missingPlan = [pscustomobject]@{
+            DiscoverySucceeded = $true; DiscoveryErrorCode = $null; DiscoveryErrorText = $null
+            All = @($missingPlanItem); Eligible = @($missingPlanItem); Skipped = @()
+        }
+        $missingSelection = Resolve-SUSelectionCandidates -Plan $missingPlan -RequestedIds @('Missing.App') -ExistingQueue @() -Config $config -NowUtc $nowUtc
+        Assert-True (@($missingSelection.Items).Count -eq 0 -and @($missingSelection.Skipped).Count -eq 1) 'Manual selection without Scope must be rejected.'
+        Assert-True ([string]@($missingSelection.Skipped)[0].ReasonCode -eq 'scope_unknown') 'Manual selection without Scope must report scope_unknown.'
+
+        $keepExisting = [pscustomobject]@{
+            Id = 'Keep.Scope'; Name = 'Keep Scope'; Source = 'winget'; FromVersion = '1.0'; ToVersion = '2.0'
+            Scope = 'Machine'; InstallerTypes = @('msi'); Status = 'pending'; AttemptsToday = 0; TotalAttempts = 0
+        }
+        $keepCandidate = [pscustomobject]@{
+            Name = 'Keep Scope'; Id = 'Keep.Scope'; Source = 'winget'; Version = '1.0'; Available = '2.0'
+            Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null
+        }
+        $keepPlan = [pscustomobject]@{
+            DiscoverySucceeded = $true; DiscoveryErrorCode = $null; DiscoveryErrorText = $null
+            All = @($keepCandidate); Eligible = @($keepCandidate); Skipped = @()
+        }
+        $keepSelection = Resolve-SUSelectionCandidates -Plan $keepPlan -RequestedIds @('Keep.Scope') -ExistingQueue @($keepExisting) -Config $config -NowUtc $nowUtc
+        Assert-True (@($keepSelection.Items).Count -eq 1) 'Existing queue item should be refreshed.'
+        Assert-True ([string]@($keepSelection.Items)[0].Scope -eq 'Machine') 'Existing explicit Machine scope must not be overwritten during selection.'
+    }
+
+    Invoke-PolicyTest 'Partial failures survive later safety blocks, interruptions and timeouts' {
+        $root = New-PolicyRoot 'partial-failure-outcome'
+        $config = Get-SUDefaultConfig
+        $context = New-PolicyContext
+        $context.FailIds = @('Fail.First')
+        $hooks = New-PolicyHooks -Context $context
+        $safetyState = @{ Calls = 0 }
+        $hooks.TestSafety = {
+            param($hookConfig, $hookRequireIdle)
+            $safetyState.Calls++
+            if ($safetyState.Calls -ge 2) { return [pscustomobject]@{ Ok = $false; Reasons = @('installer_conflict') } }
+            return [pscustomobject]@{ Ok = $true; Reasons = @() }
+        }.GetNewClosure()
+        $queue = @((New-PolicyQueueItem 'Fail.First'), (New-PolicyQueueItem 'Blocked.Second'))
+        $blockedAfterFailure = Invoke-SUQueue -Config $config -Queue $queue -RunId 'h1-block' -Trigger 'test' -Manual -Hooks $hooks
+        Assert-True ($blockedAfterFailure.Outcome -eq 'partial_success') "Failure followed by safety block must remain partial_success, got $($blockedAfterFailure.Outcome)"
+        Assert-True ($blockedAfterFailure.Processed -eq 1 -and $blockedAfterFailure.Failed -eq 1 -and $blockedAfterFailure.Succeeded -eq 0) 'Partial failure counts must be preserved after safety block.'
+        Assert-True (@($blockedAfterFailure.Reasons) -contains 'installer_conflict' -and (@($blockedAfterFailure.Reasons) -contains 'winget_failed')) "Block reason and failure code must both be reported, got $(@($blockedAfterFailure.Reasons) -join ',')"
+        Assert-True ([string]$blockedAfterFailure.Reason -eq 'winget_failed') "Primary reason should identify the failure, got '$($blockedAfterFailure.Reason)'."
+        Assert-True ((($context.Launched) -join ',') -eq 'Fail.First' -and @($blockedAfterFailure.Queue).Count -eq 2) 'Safety block must still prevent the second package from launching and preserve both failed and pending items.'
+
+        $interruptContext = New-PolicyContext
+        $interruptContext.FailIds = @('Fail.First')
+        $interruptHooks = New-PolicyHooks -Context $interruptContext
+        $afterFirst = @{ Done = $false }
+        $interruptHooks.InvokePackage = {
+            param($pkg, $cfg, $rootPath, $manual)
+            $interruptContext.Launched.Add([string]$pkg.Id)
+            $now = Get-SUNowUtcString
+            $afterFirst.Done = $true
+            return [pscustomobject]@{
+                Status = 'failed'; ExitCode = 42; ExitCodeHex = '0x0000002A'
+                ErrorCode = 'version_not_changed'; ErrorText = ''
+                ReasonText = 'mock localized reason'
+                FromVersion = $pkg.FromVersion; AfterVersion = $pkg.FromVersion
+                StartedAtUtc = $now; EndedAtUtc = $now; DurationSeconds = 0.1
+                TimedOut = $false; LeavingProcess = $false; ProcessId = 1001
+                UserInterrupted = $false; InterruptReason = $null; SafeCancelRequested = $false
+            }
+        }.GetNewClosure()
+        $interruptHooks.GetControl = {
+            param($hookRoot)
+            if ($afterFirst.Done) { return [pscustomobject]@{ manualPaused = $false; stopRequested = $true; updatedAtUtc = $null } }
+            return [pscustomobject]@{ manualPaused = $false; stopRequested = $false; updatedAtUtc = $null }
+        }.GetNewClosure()
+        $interruptedAfterFailure = Invoke-SUQueue -Config $config -Queue @((New-PolicyQueueItem 'Fail.First'), (New-PolicyQueueItem 'Stopped.Second')) -RunId 'h1-stop' -Trigger 'automatic' -Hooks $interruptHooks
+        Assert-True ($interruptedAfterFailure.Outcome -eq 'partial_success') "Failure followed by interruption must remain partial_success, got $($interruptedAfterFailure.Outcome)"
+        Assert-True ($interruptedAfterFailure.Failed -eq 1 -and (@($interruptedAfterFailure.Reasons) -contains 'stop_requested')) 'Interruption must keep failure counts and include stop reason.'
+        Assert-True (@($interruptedAfterFailure.Queue).Count -eq 2) 'Interrupted remainder must preserve both failed and pending items.'
+
+        $successContext = New-PolicyContext
+        $successHooks = New-PolicyHooks -Context $successContext
+        $successHooks.TestSafety = {
+            param($hookConfig, $hookRequireIdle)
+            if (@($successContext.Launched).Count -ge 1) { return [pscustomobject]@{ Ok = $false; Reasons = @('installer_conflict') } }
+            return [pscustomobject]@{ Ok = $true; Reasons = @() }
+        }.GetNewClosure()
+        $blockedAfterSuccess = Invoke-SUQueue -Config $config -Queue @((New-PolicyQueueItem 'Ok.First'), (New-PolicyQueueItem 'Blocked.Second')) -RunId 'h1-ok' -Trigger 'test' -Manual -Hooks $successHooks
+        Assert-True ($blockedAfterSuccess.Outcome -eq 'interrupted') "Block after a success with zero failures must not remain blocked, got $($blockedAfterSuccess.Outcome)"
+        Assert-True ($blockedAfterSuccess.Processed -eq 1 -and $blockedAfterSuccess.Succeeded -eq 1 -and $blockedAfterSuccess.Failed -eq 0) 'Successful counts must be preserved after later safety block.'
+        Assert-True (@($blockedAfterSuccess.Reasons) -contains 'installer_conflict') 'Block reason must be preserved in reasons.'
+
+        $preBlockContext = New-PolicyContext
+        $preBlockContext.SafetyReasons = @('cpu_high')
+        $preBlock = Invoke-SUQueue -Config $config -Queue @((New-PolicyQueueItem 'Never.Run')) -RunId 'h1-pre' -Trigger 'test' -Manual -Hooks (New-PolicyHooks -Context $preBlockContext)
+        Assert-True ($preBlock.Outcome -eq 'blocked' -and $preBlock.Processed -eq 0) 'Pure pre-flight safety block must stay blocked with zero processed.'
+    }
+
+    Invoke-PolicyTest 'Repeated unchanged versions become needs_manual_review without consuming daily retries' {
+        $config = Get-SUDefaultConfig
+        $config.winget.staleArpReviewThreshold = 2
+        $item = New-PolicyQueueItem -Id 'Stale.App' -Status 'failed' -AttemptsToday 1 -AttemptDate (Get-SULocalDateText)
+        $now = [DateTime]::UtcNow
+        $result1 = [pscustomobject]@{
+            ExitCode = 0; ExitCodeHex = '0x00000000'
+            ErrorCode = 'version_unverified_stale_arp'; ErrorText = ''; ReasonText = 'stale arp reason'; DurationSeconds = 1.0
+        }
+        $afterFirst = Update-SUQueueItemAfterFailure -Item $item -Result $result1 -Config $config -NowUtc $now
+        Assert-True ($afterFirst.Status -eq 'failed' -and [int]$afterFirst.ConsecutiveUnchangedCount -eq 1 -and -not [bool]$afterFirst.NeedsManualReview) 'First stale failure should remain retryable with consecutive count 1.'
+        Assert-True ([string]$afterFirst.LastErrorText -eq 'stale arp reason') 'Empty ErrorText must fall back to localized ReasonText in queue item.'
+        $result2 = [pscustomobject]@{
+            ExitCode = 0; ExitCodeHex = '0x00000000'
+            ErrorCode = 'version_unverified_stale_arp'; ErrorText = ''; ReasonText = ''; DurationSeconds = 1.0
+        }
+        $afterSecond = Update-SUQueueItemAfterFailure -Item $afterFirst -Result $result2 -Config $config -NowUtc $now
+        Assert-True ($afterSecond.Status -eq 'needs_manual_review' -and [bool]$afterSecond.NeedsManualReview -and [int]$afterSecond.ConsecutiveUnchangedCount -eq 2) 'Repeated unchanged results must switch to needs_manual_review.'
+        Assert-True ([int]$afterSecond.AttemptsToday -eq 0 -and [string]::IsNullOrWhiteSpace([string]$afterSecond.AttemptDate) -and [string]::IsNullOrWhiteSpace([string]$afterSecond.NextEligibleAtUtc)) 'Manual review item must release daily retry quota and stop auto scheduling.'
+        Assert-True (-not [string]::IsNullOrWhiteSpace([string]$afterSecond.LastErrorText)) 'Queue item must always expose a localized failure reason.'
+        $today = Get-SULocalDateText
+        $state = [pscustomobject]@{ queue = @($afterSecond); lastFullRunDate = $today; nextDiscoveryAtUtc = [DateTime]::UtcNow.AddDays(1).ToString('o') }
+        $decision = Get-SUQueueDecision -State $state -Config $config
+        Assert-True ($decision.Type -eq 'none' -and @($decision.Queue).Count -eq 0 -and @($decision.NotDue).Count -eq 1) 'needs_manual_review items must not be selected for retry.'
+        $manualDecision = Get-SUQueueDecision -State $state -Config $config -Manual
+        Assert-True ($manualDecision.Type -eq 'none') 'Manual maintenance must not loop on needs_manual_review items.'
+
+        $resetItem = New-PolicyQueueItem -Id 'Reset.App' -Status 'failed'
+        $resetItem | Add-Member -NotePropertyName ConsecutiveUnchangedCount -NotePropertyValue 1 -Force
+        $resetResult = [pscustomobject]@{ ExitCode = 0; ExitCodeHex = '0x00000000'; ErrorCode = 'winget_failed'; ErrorText = 'real error'; DurationSeconds = 1.0 }
+        $afterReset = Update-SUQueueItemAfterFailure -Item $resetItem -Result $resetResult -Config $config -NowUtc $now
+        Assert-True ([int]$afterReset.ConsecutiveUnchangedCount -eq 0) 'Non-unchanged failures must reset the consecutive unchanged counter.'
+
+        $reviewRoot = New-PolicyRoot 'manual-review-full'
+        $stateReview = Read-SUState
+        $stateReview.lastFullRunDate = $null
+        $stateReview.nextDiscoveryAtUtc = $null
+        $stateReview.queue = @($afterSecond)
+        Write-SUState -State $stateReview
+        Set-ModuleFunction 'Test-SUSafety' {
+            param([object]$Config, [string]$RootPath, [switch]$RequireIdle)
+            return [pscustomobject]@{ Ok = $true; Reasons = @(); Snapshot = $null }
+        }
+        Set-ModuleFunction 'Get-SUUpgradePlan' {
+            param([object]$Config, [string]$RootPath)
+            $candidate = [pscustomobject]@{
+                Name = 'Stale App'; Id = 'Stale.App'; Source = 'winget'; Version = '1.0'; Available = '2.0'
+                Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null
+            }
+            return [pscustomobject]@{ DiscoverySucceeded = $true; DiscoveryErrorCode = $null; DiscoveryErrorText = $null; All = @($candidate); Eligible = @($candidate); Skipped = @() }
+        }
+        try {
+            $reviewRun = Invoke-SUMaintenance -Trigger manual -Config $config -RootPath $reviewRoot
+        }
+        finally {
+            Restore-PolicyModuleMocks
+        }
+        Assert-True ($reviewRun.Outcome -eq 'no_updates' -and [int]$reviewRun.Processed -eq 0) "Full discovery must not retry needs_manual_review packages, got $($reviewRun.Outcome)/$($reviewRun.Processed)"
+        Assert-True ((@($reviewRun.Reasons) -contains 'needs_manual_review') -and (@($reviewRun.Skipped | ForEach-Object { $_.ReasonCode }) -contains 'needs_manual_review')) 'Full discovery must explain why the manual-review package was skipped.'
+        $stateAfterReview = Read-SUState
+        Assert-True (@($stateAfterReview.queue).Count -eq 1 -and [string]$stateAfterReview.queue[0].Status -eq 'needs_manual_review') 'Full discovery must preserve needs_manual_review queue item instead of re-adding it.'
+    }
+
+    Invoke-PolicyTest 'Queue with all items filtered returns visible no_updates skips instead of completed' {
+        $root = New-PolicyRoot 'all-filtered'
+        $config = Get-SUDefaultConfig
+        $config.winget.includeIds = @('Allowed.*')
+        $config.schedule.maxPackagesPerRun = 0
+        $context = New-PolicyContext
+        $hooks = New-PolicyHooks -Context $context
+        $queue = @(
+            (New-PolicyQueueItem -Id 'Other.Two' -Name 'Allowed.Two'),
+            (New-PolicyQueueItem -Id 'Microsoft.VCRedist.2015' -Name 'VCRedist')
+        )
+        $result = Invoke-SUQueue -Config $config -Queue $queue -RunId 'h6-all-filter' -Trigger 'test' -Manual -Hooks $hooks
+        Assert-True ($result.Outcome -eq 'no_updates') "All-filtered queue must not report completed, got $($result.Outcome)"
+        Assert-True ($result.Processed -eq 0 -and @($context.Launched).Count -eq 0) 'Filtered items must not launch installers.'
+        Assert-True (@($result.Skipped).Count -eq 2) "All filtered items must be visible in Skipped, got $(@($result.Skipped).Count)."
+        Assert-True (@($result.Skipped | ForEach-Object { $_.ReasonCode }) -contains 'not_included') 'Skipped reasons must include not_included.'
+        Assert-True (@($result.Skipped | ForEach-Object { $_.ReasonCode }) -contains 'excluded_id') 'Skipped reasons must include excluded_id.'
+        Assert-True (@($result.Reasons).Count -gt 0 -and @($result.Queue).Count -eq 0) 'Filtered queue must expose reasons and remove filtered items.'
+
+        $today = Get-SULocalDateText
+        $state = Read-SUState
+        $state.lastFullRunDate = $today
+        $state.nextDiscoveryAtUtc = [DateTime]::UtcNow.AddDays(1).ToString('o')
+        $state.queue = @((New-PolicyQueueItem -Id 'Microsoft.VCRedist.2015+.x64' -Name 'VCRedist'))
+        Write-SUState -State $state
+        Set-ModuleFunction 'Test-SUSafety' {
+            param([object]$Config, [string]$RootPath, [switch]$RequireIdle)
+            return [pscustomobject]@{ Ok = $true; Reasons = @(); Snapshot = $null }
+        }
+        try {
+            $maintenance = Invoke-SUMaintenance -Trigger manual -Config $config -RootPath $root
+        }
+        finally {
+            Set-ModuleFunction 'Test-SUSafety' $originalTestSafety
+        }
+        Assert-True ($maintenance.Outcome -eq 'no_updates' -and [int]$maintenance.Processed -eq 0) "Full maintenance with all-filtered queue must be visible no_updates, got $($maintenance.Outcome)/$($maintenance.Processed)"
+        Assert-True (@($maintenance.Skipped).Count -eq 1 -and [string]@($maintenance.Skipped)[0].ReasonCode -eq 'excluded_id') 'Full maintenance must return skipped queue items with reasons.'
+        Assert-True (@($maintenance.Reasons) -contains 'excluded_id') 'Full maintenance reasons must include queue skip reason.'
+    }
+
+    Invoke-PolicyTest 'Queue execution rejects legacy Unknown scope and downgrade items before install' {
+        $root = New-PolicyRoot 'queue-policy-gate'
+        $config = Get-SUDefaultConfig
+        $context = New-PolicyContext
+        $hooks = New-PolicyHooks -Context $context
+        $unknownItem = [pscustomobject]@{
+            Id = 'Legacy.Unknown'; Name = 'Legacy Unknown'; Source = 'winget'; FromVersion = '1.0'; ToVersion = '2.0'
+            Scope = 'Unknown'; InstallerTypes = @('msi'); Status = 'pending'; AttemptsToday = 0; TotalAttempts = 0
+        }
+        $downgradeItem = [pscustomobject]@{
+            Id = 'Legacy.Downgrade'; Name = 'Legacy Downgrade'; Source = 'winget'; FromVersion = '2.0'; ToVersion = '1.5'
+            Scope = 'User'; InstallerTypes = @('msi'); Status = 'pending'; AttemptsToday = 0; TotalAttempts = 0
+        }
+        $result = Invoke-SUQueue -Config $config -Queue @($unknownItem, $downgradeItem) -RunId 'scope-gate' -Trigger 'test' -Manual -Hooks $hooks
+        Assert-True ($result.Processed -eq 0 -and @($context.Launched).Count -eq 0) 'Legacy Unknown scope and downgrade queue items must not launch installers.'
+    }
+
+    Invoke-PolicyTest 'Default config exposes new deferral and safety fields' {
+        $config = Get-SUDefaultConfig
+        Assert-True ([double]$config.monitor.maxDeferralHours -eq 72) 'Default monitor.maxDeferralHours must be 72.'
+        Assert-True ($config.safety.transfer.blockResidentSyncClients -is [bool] -and -not [bool]$config.safety.transfer.blockResidentSyncClients) 'Default safety.transfer.blockResidentSyncClients must be false.'
+        Assert-True ($config.safety.conflicts.wuauservRequiresActiveInstall -is [bool] -and [bool]$config.safety.conflicts.wuauservRequiresActiveInstall) 'Default safety.conflicts.wuauservRequiresActiveInstall must be true.'
+    }
+
+    Invoke-PolicyTest 'Legacy config without new fields validates and runtime uses defaults' {
+        $root = New-PolicyRoot 'legacy-new-fields'
+        $legacyJson = '{"schemaVersion":1,"monitor":{"intervalSeconds":60},"safety":{"requireAcPower":true,"requireIdle":true,"transfer":{"enabled":true,"processNames":["robocopy"]},"conflicts":{"enabled":true,"processNames":["msiexec"],"serviceNames":["msiexec","wuauserv"],"detectWingetCommandLine":true}}}'
+        Set-PolicyConfigJson -Root $root -Json $legacyJson
+        $configPath = Join-Path $root 'config.json'
+        $beforeText = [IO.File]::ReadAllText($configPath, [Text.Encoding]::UTF8)
+        $loaded = Read-SUConfig
+        Assert-True ([double]$loaded.monitor.maxDeferralHours -eq 72) 'Merged legacy config must default monitor.maxDeferralHours to 72.'
+        Assert-True ([bool]$loaded.safety.transfer.blockResidentSyncClients -eq $false) 'Merged legacy config must default safety.transfer.blockResidentSyncClients to false.'
+        Assert-True ([bool]$loaded.safety.conflicts.wuauservRequiresActiveInstall -eq $true) 'Merged legacy config must default safety.conflicts.wuauservRequiresActiveInstall to true.'
+        Assert-True ([string][IO.File]::ReadAllText($configPath, [Text.Encoding]::UTF8) -eq $beforeText) 'Read-SUConfig must not rewrite the legacy config file.'
+        $bareMonitor = [pscustomobject]@{ intervalSeconds = 60 }
+        $bareTransfer = [pscustomobject]@{ enabled = $true }
+        $bareConflicts = [pscustomobject]@{ enabled = $true }
+        $bare = [pscustomobject]@{ monitor = $bareMonitor; safety = [pscustomobject]@{ transfer = $bareTransfer; conflicts = $bareConflicts } }
+        Assert-True ([double](Get-SUMaxDeferralHours -Config $bare) -eq 72) 'Runtime deferral getter must default to 72 when property is absent.'
+        Assert-True ((Get-SUConfigOptionalBool -Object $bareTransfer -Name 'blockResidentSyncClients' -Default $false) -eq $false) 'Runtime transfer getter must default to false when property is absent.'
+        Assert-True ((Get-SUConfigOptionalBool -Object $bareConflicts -Name 'wuauservRequiresActiveInstall' -Default $true) -eq $true) 'Runtime conflict getter must default to true when property is absent.'
+    }
+
+    Invoke-PolicyTest 'New optional safety fields enforce type and range while accepting zero and false' {
+        $root = New-PolicyRoot 'new-fields-validation'
+        $invalid = @(
+            @{ Name = 'negative maxDeferralHours'; Mutate = { param($c) $c.monitor.maxDeferralHours = -1 }; Expect = 'monitor\.maxDeferralHours must be >= 0' },
+            @{ Name = 'string maxDeferralHours'; Mutate = { param($c) $c.monitor.maxDeferralHours = '72' }; Expect = 'monitor\.maxDeferralHours has an invalid value' },
+            @{ Name = 'string blockResidentSyncClients'; Mutate = { param($c) $c.safety.transfer.blockResidentSyncClients = 'false' }; Expect = 'safety\.transfer\.blockResidentSyncClients has an invalid value' },
+            @{ Name = 'number blockResidentSyncClients'; Mutate = { param($c) $c.safety.transfer.blockResidentSyncClients = 1 }; Expect = 'safety\.transfer\.blockResidentSyncClients has an invalid value' },
+            @{ Name = 'string wuauservRequiresActiveInstall'; Mutate = { param($c) $c.safety.conflicts.wuauservRequiresActiveInstall = 'true' }; Expect = 'safety\.conflicts\.wuauservRequiresActiveInstall has an invalid value' },
+            @{ Name = 'number wuauservRequiresActiveInstall'; Mutate = { param($c) $c.safety.conflicts.wuauservRequiresActiveInstall = 1 }; Expect = 'safety\.conflicts\.wuauservRequiresActiveInstall has an invalid value' }
+        )
+        foreach ($case in $invalid) {
+            $bad = Get-SUDefaultConfig
+            & $case.Mutate $bad
+            Write-PolicyConfigObject -Root $root -Config $bad
+            $threw = $false
+            $detail = ''
+            try { $null = Read-SUConfig }
+            catch { $threw = $true; $detail = $_.Exception.Message }
+            Assert-True $threw ("Invalid new field config was accepted ({0})." -f $case.Name)
+            Assert-True ($detail -match $case.Expect) ("Unexpected validation detail for {0}: {1}" -f $case.Name, $detail)
+        }
+        $good = Get-SUDefaultConfig
+        $good.monitor.maxDeferralHours = 0
+        $good.safety.transfer.blockResidentSyncClients = $true
+        $good.safety.conflicts.wuauservRequiresActiveInstall = $false
+        Write-PolicyConfigObject -Root $root -Config $good
+        $loaded = Read-SUConfig
+        Assert-True ([double]$loaded.monitor.maxDeferralHours -eq 0) 'Zero maxDeferralHours must disable deferral and still validate.'
+        Assert-True ([bool]$loaded.safety.transfer.blockResidentSyncClients -eq $true) 'True blockResidentSyncClients must be preserved.'
+        Assert-True ([bool]$loaded.safety.conflicts.wuauservRequiresActiveInstall -eq $false) 'False wuauservRequiresActiveInstall must be preserved.'
     }
 }
 finally {

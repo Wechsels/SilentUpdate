@@ -6,7 +6,8 @@
     "idleThresholdMinutes": 30,
     "startupDelaySeconds": 5,
     "taskRepeatMinutes": 15,
-    "maintenanceLockWaitSeconds": 5
+    "maintenanceLockWaitSeconds": 5,
+    "maxDeferralHours": 72
   },
   "safety": {
     "requireAcPower": true,
@@ -53,6 +54,7 @@
     },
     "transfer": {
       "enabled": true,
+      "blockResidentSyncClients": false,
       "processNames": [
         "robocopy",
         "xcopy",
@@ -72,6 +74,7 @@
     },
     "conflicts": {
       "enabled": true,
+      "wuauservRequiresActiveInstall": true,
       "processNames": [
         "msiexec",
         "trustedinstaller",
@@ -101,6 +104,9 @@
     "onlyUserScope": true,
     "skipUnknownScope": true,
     "skipUnsafeInstaller": true,
+    "allowOutputOnlyVerification": false,
+    "acceptStaleArpIds": [],
+    "staleArpReviewThreshold": 2,
     "allowedSilentInstallerTypes": [
       "msi",
       "wix",
@@ -126,7 +132,9 @@
     ],
     "excludeNamePatterns": [
       "(?i)\\b(driver|firmware|redistributable|system component|webview2 runtime)\\b"
-    ]
+    ],
+    "allowUntrustedPath": false,
+    "trustedPaths": []
   },
   "schedule": {
     "maxFullRunsPerDay": 1,
@@ -201,6 +209,10 @@ function Test-SUConfigIntegerValue {
 function Test-SUConfigNumberValue {
     param([object]$Value)
     if ($null -eq $Value -or $Value -is [bool]) { return $false }
+    if ($Value -is [double] -or $Value -is [single]) {
+        $number = [double]$Value
+        if ([double]::IsNaN($number) -or [double]::IsInfinity($number)) { return $false }
+    }
     return ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal] -or $Value -is [single] -or $Value -is [int16] -or $Value -is [byte] -or $Value -is [sbyte] -or $Value -is [uint16] -or $Value -is [uint32] -or $Value -is [uint64])
 }
 
@@ -272,7 +284,12 @@ function Test-SUConfigNumberField {
     )
     $prop = Get-SUConfigFieldProperty -Object $Object -Name $Name
     if ($null -eq $prop -or -not (Test-SUConfigNumberValue -Value $prop.Value)) {
-        [void]$Errors.Add("$Path has an invalid value or data type (expected a number)")
+        if ($null -ne $prop -and (Test-SUNonFiniteNumber -Value $prop.Value)) {
+            [void]$Errors.Add("$Path must be a finite number")
+        }
+        else {
+            [void]$Errors.Add("$Path has an invalid value or data type (expected a number)")
+        }
         return
     }
     $number = [double]$prop.Value
@@ -300,7 +317,9 @@ function Test-SUConfigStringArrayField {
         [switch]$NonBlank,
         [switch]$Patterns,
         [switch]$Wildcards,
-        [switch]$Urls
+        [switch]$Urls,
+        [switch]$SafeSourceNames,
+        [switch]$AbsolutePaths
     )
     $prop = Get-SUConfigFieldProperty -Object $Object -Name $Name
     if ($null -eq $prop -or -not ($prop.Value -is [System.Collections.IList]) -or $prop.Value -is [string]) {
@@ -322,6 +341,27 @@ function Test-SUConfigStringArrayField {
         if (($NonBlank -or $Patterns) -and [string]::IsNullOrWhiteSpace($text)) {
             [void]$Errors.Add("${Path}[$index] must not be empty")
             continue
+        }
+        if ($SafeSourceNames) {
+            $trimmedSource = $text.Trim()
+            if ([string]::IsNullOrWhiteSpace($trimmedSource)) {
+                [void]$Errors.Add("${Path}[$index] must not be empty")
+                continue
+            }
+            if ($trimmedSource.StartsWith('-') -or ($trimmedSource -match '[\s\x00-\x1F\x7F"]')) {
+                [void]$Errors.Add("${Path}[$index] contains unsafe source name characters or starts with '-'")
+                continue
+            }
+        }
+        if ($AbsolutePaths) {
+            $isRooted = $false
+            if (-not [string]::IsNullOrWhiteSpace($text) -and ($text -notmatch '[\x00-\x1F\x7F"]')) {
+                $isRooted = [IO.Path]::IsPathRooted($text)
+            }
+            if (-not $isRooted) {
+                [void]$Errors.Add("${Path}[$index] must be an absolute file path")
+                continue
+            }
         }
         if ($Wildcards) {
             try {
@@ -387,6 +427,7 @@ function Test-SUConfig {
         Test-SUConfigIntegerField -Object $monitor -Name 'startupDelaySeconds' -Path 'monitor.startupDelaySeconds' -Minimum 0 -Errors $errors
         Test-SUConfigIntegerField -Object $monitor -Name 'taskRepeatMinutes' -Path 'monitor.taskRepeatMinutes' -Minimum 1 -Errors $errors
         Test-SUConfigIntegerField -Object $monitor -Name 'maintenanceLockWaitSeconds' -Path 'monitor.maintenanceLockWaitSeconds' -Minimum 0 -Errors $errors
+        Test-SUConfigNumberField -Object $monitor -Name 'maxDeferralHours' -Path 'monitor.maxDeferralHours' -Minimum 0 -Errors $errors
     }
 
     $safetyProp = Get-SUConfigFieldProperty -Object $Config -Name 'safety'
@@ -476,6 +517,7 @@ function Test-SUConfig {
             $transferEnabledProp = Get-SUConfigFieldProperty -Object $transfer -Name 'enabled'
             $transferEnabled = ($null -ne $transferEnabledProp -and $transferEnabledProp.Value -is [bool] -and [bool]$transferEnabledProp.Value)
             Test-SUConfigBooleanField -Object $transfer -Name 'enabled' -Path 'safety.transfer.enabled' -Errors $errors
+            Test-SUConfigBooleanField -Object $transfer -Name 'blockResidentSyncClients' -Path 'safety.transfer.blockResidentSyncClients' -Errors $errors
             if ($transferEnabled) {
                 Test-SUConfigStringArrayField -Object $transfer -Name 'processNames' -Path 'safety.transfer.processNames' -Errors $errors -NonEmpty -NonBlank
             }
@@ -500,6 +542,7 @@ function Test-SUConfig {
                 Test-SUConfigStringArrayField -Object $conflicts -Name 'processNames' -Path 'safety.conflicts.processNames' -Errors $errors -NonBlank
             }
             Test-SUConfigStringArrayField -Object $conflicts -Name 'serviceNames' -Path 'safety.conflicts.serviceNames' -Errors $errors -NonBlank
+            Test-SUConfigBooleanField -Object $conflicts -Name 'wuauservRequiresActiveInstall' -Path 'safety.conflicts.wuauservRequiresActiveInstall' -Errors $errors
             Test-SUConfigBooleanField -Object $conflicts -Name 'detectWingetCommandLine' -Path 'safety.conflicts.detectWingetCommandLine' -Errors $errors
         }
     }
@@ -510,13 +553,18 @@ function Test-SUConfig {
     }
     else {
         $winget = $wingetProp.Value
-        Test-SUConfigStringArrayField -Object $winget -Name 'sources' -Path 'winget.sources' -Errors $errors -NonEmpty -NonBlank
-        Test-SUConfigStringArrayField -Object $winget -Name 'excludedSources' -Path 'winget.excludedSources' -Errors $errors -NonBlank
+        Test-SUConfigStringArrayField -Object $winget -Name 'sources' -Path 'winget.sources' -Errors $errors -NonEmpty -NonBlank -SafeSourceNames
+        Test-SUConfigStringArrayField -Object $winget -Name 'excludedSources' -Path 'winget.excludedSources' -Errors $errors -NonBlank -SafeSourceNames
         Test-SUConfigIntegerField -Object $winget -Name 'discoveryTimeoutSeconds' -Path 'winget.discoveryTimeoutSeconds' -Minimum 5 -Errors $errors
         Test-SUConfigNumberField -Object $winget -Name 'packageTimeoutMinutes' -Path 'winget.packageTimeoutMinutes' -Minimum 1 -Errors $errors
         Test-SUConfigBooleanField -Object $winget -Name 'onlyUserScope' -Path 'winget.onlyUserScope' -Errors $errors
         Test-SUConfigBooleanField -Object $winget -Name 'skipUnknownScope' -Path 'winget.skipUnknownScope' -Errors $errors
         Test-SUConfigBooleanField -Object $winget -Name 'skipUnsafeInstaller' -Path 'winget.skipUnsafeInstaller' -Errors $errors
+        Test-SUConfigBooleanField -Object $winget -Name 'allowOutputOnlyVerification' -Path 'winget.allowOutputOnlyVerification' -Errors $errors
+        Test-SUConfigStringArrayField -Object $winget -Name 'acceptStaleArpIds' -Path 'winget.acceptStaleArpIds' -Errors $errors -NonBlank
+        Test-SUConfigIntegerField -Object $winget -Name 'staleArpReviewThreshold' -Path 'winget.staleArpReviewThreshold' -Minimum 1 -Maximum 100 -Errors $errors
+        Test-SUConfigBooleanField -Object $winget -Name 'allowUntrustedPath' -Path 'winget.allowUntrustedPath' -Errors $errors
+        Test-SUConfigStringArrayField -Object $winget -Name 'trustedPaths' -Path 'winget.trustedPaths' -Errors $errors -NonBlank -AbsolutePaths
         Test-SUConfigStringArrayField -Object $winget -Name 'allowedSilentInstallerTypes' -Path 'winget.allowedSilentInstallerTypes' -Errors $errors -NonEmpty -NonBlank
         Test-SUConfigStringArrayField -Object $winget -Name 'includeIds' -Path 'winget.includeIds' -Errors $errors -NonBlank -Wildcards
         Test-SUConfigStringArrayField -Object $winget -Name 'excludeIds' -Path 'winget.excludeIds' -Errors $errors -NonBlank -Wildcards
@@ -618,8 +666,8 @@ function Test-SUConfig {
     }
     else {
         $logging = $loggingProp.Value
-        Test-SUConfigIntegerField -Object $logging -Name 'maxFileBytes' -Path 'logging.maxFileBytes' -Minimum 1024 -Errors $errors
-        Test-SUConfigIntegerField -Object $logging -Name 'maxFiles' -Path 'logging.maxFiles' -Minimum 1 -Errors $errors
+        Test-SUConfigIntegerField -Object $logging -Name 'maxFileBytes' -Path 'logging.maxFileBytes' -Minimum 1024 -Maximum 67108864 -Errors $errors
+        Test-SUConfigIntegerField -Object $logging -Name 'maxFiles' -Path 'logging.maxFiles' -Minimum 1 -Maximum 100 -Errors $errors
     }
 
     $historyProp = Get-SUConfigFieldProperty -Object $Config -Name 'history'
@@ -628,7 +676,7 @@ function Test-SUConfig {
     }
     else {
         $history = $historyProp.Value
-        Test-SUConfigIntegerField -Object $history -Name 'maxEntries' -Path 'history.maxEntries' -Minimum 1 -Errors $errors
+        Test-SUConfigIntegerField -Object $history -Name 'maxEntries' -Path 'history.maxEntries' -Minimum 1 -Maximum 100000 -Errors $errors
     }
 
     $elevationProp = Get-SUConfigFieldProperty -Object $Config -Name 'elevation'

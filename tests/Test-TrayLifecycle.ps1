@@ -147,6 +147,47 @@ namespace SilentUpdateTray
                     "tray menu uses Theme.StyleMenu");
                 Check(openItem != null && exitItem != null && exitItem.Enabled, "open and exit entries are present");
 
+                string runtimePath = Path.Combine(root, "LocalAppData", "SilentUpdate");
+                string markerPath = Path.Combine(runtimePath, "monitor.suspended");
+                System.Text.UTF8Encoding utf8NoBom = new System.Text.UTF8Encoding(false);
+                File.WriteAllText(markerPath, "2026-01-01T00:00:00.0000000Z", utf8NoBom);
+                File.SetLastWriteTimeUtc(markerPath, DateTime.UtcNow.AddHours(-200));
+                TrayApplicationContext.SuspendMarkerInfo legacyExpired = TrayApplicationContext.ReadSuspendMarker(runtimePath);
+                Check(legacyExpired.Exists && legacyExpired.Expired && !legacyExpired.Suspended,
+                    "legacy suspend marker expires after the default window");
+                File.WriteAllText(markerPath, "", utf8NoBom);
+                TrayApplicationContext.SuspendMarkerInfo legacyActive = TrayApplicationContext.ReadSuspendMarker(runtimePath);
+                Check(legacyActive.Exists && legacyActive.Suspended && !legacyActive.Expired,
+                    "legacy zero-byte suspend marker is recognized as active");
+                string activeMarker = "format=1\r\nsuspendedAtUtc=" + DateTime.UtcNow.ToString("o") + "\r\nexpiresAtUtc=" +
+                    DateTime.UtcNow.AddHours(2).ToString("o") + "\r\nmaxHours=2\r\n";
+                File.WriteAllText(markerPath, activeMarker, utf8NoBom);
+                TrayApplicationContext.SuspendMarkerInfo formatted = TrayApplicationContext.ReadSuspendMarker(runtimePath);
+                Check(formatted.Exists && formatted.Suspended && !formatted.Expired && formatted.MaxHours == 2,
+                    "formatted suspend marker is parsed with expiry");
+                File.WriteAllText(markerPath, "format=1\r\nsuspendedAtUtc=" + DateTime.UtcNow.AddDays(-3).ToString("o") +
+                    "\r\nexpiresAtUtc=" + DateTime.UtcNow.AddDays(-1).ToString("o") + "\r\nmaxHours=48\r\n", utf8NoBom);
+                TrayApplicationContext.SuspendMarkerInfo formattedExpired = TrayApplicationContext.ReadSuspendMarker(runtimePath);
+                Check(formattedExpired.Exists && formattedExpired.Expired && !formattedExpired.Suspended,
+                    "expired formatted suspend marker is treated as resumed");
+                File.WriteAllText(markerPath, activeMarker, utf8NoBom);
+                BindingFlags privateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+                typeof(TrayApplicationContext).GetField("nextSuspendHealthCheckUtc", privateInstance).SetValue(context, DateTime.MinValue);
+                typeof(TrayApplicationContext).GetField("nextTaskHealthCheckUtc", privateInstance).SetValue(context, DateTime.MinValue);
+                Call(context, "MaybeScheduleSuspendHealthCheck");
+                bool healthShown = Until(delegate { return ((string)Field(context, "suspendHealthDetail")).Length > 0; }, 15000);
+                string healthDetail = (string)Field(context, "suspendHealthDetail");
+                Check(healthShown && healthDetail.Contains("暂停") && healthDetail.Contains("计划任务"),
+                    "suspend health patrol surfaces paused backend and task state");
+                NotifyIcon trayIcon = (NotifyIcon)Field(context, "notifyIcon");
+                Check(trayIcon.Text.Contains("暂停"), "tray text reflects suspended backend");
+                File.Delete(markerPath);
+                typeof(TrayApplicationContext).GetField("nextSuspendHealthCheckUtc", privateInstance).SetValue(context, DateTime.MinValue);
+                Call(context, "MaybeScheduleSuspendHealthCheck");
+                bool healthCleared = Until(delegate { return ((string)Field(context, "suspendHealthDetail")).Length == 0; }, 15000);
+                Check(healthCleared && !trayIcon.Text.Contains("暂停"),
+                    "suspend health patrol clears after marker removal");
+
                 context.ShowSettings();
                 Pump(200);
                 SettingsForm first = (SettingsForm)Field(context, "form");

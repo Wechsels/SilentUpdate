@@ -747,6 +747,7 @@ try {
         $plan = Get-SUUpgradePlan -Config $msPlanConfig
         Assert-True (@($plan.Eligible).Count -eq 1 -and @($plan.Eligible)[0].Id -eq '9NBLGGH4R32N') 'Enabled msstore package without ARP scope should stay eligible.'
         Assert-True (-not (@($plan.Eligible)[0].RequiresElevation)) 'msstore package must not require machine elevation.'
+        Assert-True ([string](@($plan.Eligible)[0].Scope) -eq 'User') 'msstore provider scope must be declared as User so manual and automatic policy agree.'
 
         Initialize-MockState
         $global:SUWingetTestMock.Discovery = [pscustomobject]@{
@@ -1014,12 +1015,22 @@ try {
         $global:SUWingetTestMock.UpdateExitCode = 0
         $global:SUWingetTestMock.Arp = @()
         Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut 'No installed package found matching input criteria.')
-        $msResult = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+        $msPackage = [pscustomobject]@{
             Id = '9NBLGGH4R32N'; Name = 'Feedback Hub'; Source = 'msstore'; Scope = 'Unknown'
             FromVersion = 'Unknown'; ToVersion = 'Unknown'
-        }) -Config $msConfig
-        Assert-True ($msResult.Status -eq 'success' -and $msResult.Verification -eq 'winget_output') "msstore update with no ARP version should verify from winget output, got status=$($msResult.Status) error=$($msResult.ErrorCode)"
+        }
+        $msResult = Invoke-SUPackageUpdate -Package $msPackage -Config $msConfig
+        Assert-True ($msResult.Status -eq 'failed' -and $msResult.ErrorCode -eq 'version_unverified') "msstore update with no ARP version must not trust output text by default, got status=$($msResult.Status) error=$($msResult.ErrorCode)"
         Assert-True ($global:SUWingetTestMock.UpdateCalls[0].ArgumentList -match '--source msstore' -and $global:SUWingetTestMock.UpdateCalls[0].ArgumentList -notmatch '--scope') 'msstore update must target source msstore without guessing scope.'
+
+        $msConfig.winget.allowOutputOnlyVerification = $true
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @()
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut 'No installed package found matching input criteria.')
+        $msCompatResult = Invoke-SUPackageUpdate -Package $msPackage -Config $msConfig
+        Assert-True ($msCompatResult.Status -eq 'success' -and $msCompatResult.Verification -eq 'winget_output') "Explicit low-confidence opt-in should allow winget output verification, got status=$($msCompatResult.Status) error=$($msCompatResult.ErrorCode)"
 
         Initialize-MockState
         $global:SUWingetTestMock.UpdateStdOut = 'Done'
@@ -1232,6 +1243,17 @@ Successfully installed
             (Convert-EscapedText '\u5B89\u88C5\u7A0B\u5E8F\u5931\u8D25\uFF0C\u9519\u8BEF\u4EE3\u7801 0x80070643')
         $summary = Get-SUErrorSummary -Text $localized
         Assert-True ($summary -match '0x80070643' -and $summary -notmatch '\u6388\u6743\u7ED9\u4F60') "Localized notice must be filtered and the real failure kept: [$summary]."
+        $realErrors = @(
+            @{ Text = 'No installed package found matching input criteria.'; Pattern = 'No installed package found' },
+            @{ Text = 'The installer requires interaction and cannot run silently.'; Pattern = 'requires interaction' },
+            @{ Text = 'The source agreement was not accepted.'; Pattern = 'agreement was not accepted' },
+            @{ Text = 'A network reset occurred while downloading the package.'; Pattern = 'network reset' },
+            @{ Text = 'This operation requires administrator privileges.'; Pattern = 'administrator privileges' }
+        )
+        foreach ($realError in $realErrors) {
+            $realSummary = Get-SUErrorSummary -Text ([string]$realError.Text)
+            Assert-True (-not [string]::IsNullOrWhiteSpace($realSummary) -and $realSummary -match [regex]::Escape([string]$realError.Pattern)) "Real error pattern must be reported: $($realError.Text) => [$realSummary]"
+        }
         Assert-True ([int](Get-SUDefaultConfig).safety.cpu.thresholdPercent -eq 50) 'Default CPU safety threshold should be 50 percent.'
     }
 
@@ -1311,6 +1333,233 @@ exit 0
             Set-ModuleFunction 'Get-SUInstalledVersionForPackage' $originalInstalledVersion
             Set-ModuleFunction 'Start-SUWingetProcess' $originalStartProcess
             Remove-Variable -Name SUProgressTestEvents, SUWingetStreamFixture -Scope Global -ErrorAction SilentlyContinue
+        }
+    }
+
+    Invoke-TestCase 'Version parsing rejects ambiguous input and orders pre-releases conservatively' {
+        Assert-True ((Compare-SUVersionText -Left '1.2.3' -Right '1.2.3') -eq 0) 'Equal versions must compare as 0.'
+        Assert-True ((Compare-SUVersionText -Left '1.2.3-beta' -Right '1.2.3') -eq -1) 'Pre-release must sort below the release version.'
+        Assert-True ((Compare-SUVersionText -Left '1.2.3' -Right '1.2.3-beta') -eq 1) 'Release version must sort above the pre-release.'
+        Assert-True ((Compare-SUVersionText -Left '1.2.3-beta.2' -Right '1.2.3-beta.10') -eq -1) 'Numeric pre-release identifiers must compare numerically.'
+        Assert-True ((Compare-SUVersionText -Left '1.2.3-alpha' -Right '1.2.3-beta') -eq -1) 'Alpha pre-release must sort below beta.'
+        Assert-True ((Compare-SUVersionText -Left '1.0' -Right '1.0.0') -eq 0) 'Trailing zero segments must compare equal.'
+        Assert-True ($null -eq (ConvertTo-SUVersionParts -Text 'Version 1.2.3')) 'Leading text must be rejected instead of guessed.'
+        Assert-True ($null -eq (ConvertTo-SUVersionParts -Text '1.2.3+build5')) 'Build metadata must be rejected conservatively.'
+        Assert-True ($null -eq (ConvertTo-SUVersionParts -Text '1.2.3 (x64)')) 'Trailing text must be rejected instead of guessed.'
+        Assert-True ($null -eq (Compare-SUVersionText -Left 'Version 1.2.3' -Right '1.2.3')) 'Unparseable versions must not compare equal.'
+        $longA = '1.2.3.4.5.6.7.8.9'
+        $longB = '1.2.3.4.5.6.7.8.10'
+        Assert-True ((Compare-SUVersionText -Left $longA -Right $longB) -eq -1) 'Versions longer than 8 segments must not be truncated.'
+        Assert-True (Test-SUVersionDowngradeBlocked -FromVersion '2.0' -ToVersion '1.5') 'Target below installed must be treated as downgrade.'
+        Assert-True (-not (Test-SUVersionDowngradeBlocked -FromVersion '1.5' -ToVersion '2.0')) 'Upgrade must not be treated as downgrade.'
+        Assert-True (-not (Test-SUVersionDowngradeBlocked -FromVersion 'Unknown' -ToVersion '1.5')) 'Unknown baseline cannot prove downgrade.'
+        Assert-True (-not (Test-SUVersionDowngradeBlocked -FromVersion 'Version 1.0' -ToVersion '0.9')) 'Unparseable baseline must not be guessed.'
+    }
+
+    Invoke-TestCase 'Post-update verification rejects downgrade, unparseable and output-only success' {
+        Set-ModuleFunction 'Invoke-SUProcessCapture' $mockCapture
+        Set-ModuleFunction 'Get-SUWingetExecutable' $mockExecutable
+        Set-ModuleFunction 'Get-SUArpEntries' $mockArp
+        Set-ModuleFunction 'Start-SUWingetProcess' $mockStartWingetProcess
+        $verifyConfig = Get-SUDefaultConfig
+
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Downgrade App'; DisplayVersion = '1.5'; Scope = 'User'; RegistryKey = 'u1' }
+        )
+        $blockedDowngrade = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+            Id = 'Downgrade.App'; Name = 'Downgrade App'; Source = 'winget'; Scope = 'User'
+            FromVersion = '2.0'; ToVersion = '1.5'
+        }) -Config $verifyConfig
+        Assert-True ($blockedDowngrade.Status -eq 'failed' -and $blockedDowngrade.ErrorCode -eq 'downgrade_blocked') "Planned downgrade must be blocked, got status=$($blockedDowngrade.Status) error=$($blockedDowngrade.ErrorCode)"
+        Assert-True ($global:SUWingetTestMock.UpdateCalls.Count -eq 0) 'Blocked downgrade must not start winget.'
+
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Downgrade App'; DisplayVersion = '1.5'; Scope = 'User'; RegistryKey = 'u1' }
+        )
+        $postDowngrade = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+            Id = 'Downgrade.App'; Name = 'Downgrade App'; Source = 'winget'; Scope = 'User'
+            FromVersion = '2.0'; ToVersion = '2.5'
+        }) -Config $verifyConfig
+        Assert-True ($postDowngrade.Status -eq 'failed' -and $postDowngrade.ErrorCode -eq 'version_downgrade') "Post-state below installed version must report version_downgrade, got status=$($postDowngrade.Status) error=$($postDowngrade.ErrorCode)"
+
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Unknown Base App'; DisplayVersion = '2.0'; Scope = 'User'; RegistryKey = 'u1' }
+        )
+        $unknownBaseline = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+            Id = 'Unknown.Base'; Name = 'Unknown Base App'; Source = 'winget'; Scope = 'User'
+            FromVersion = 'Unknown'; ToVersion = 'Unknown'
+        }) -Config $verifyConfig
+        Assert-True ($unknownBaseline.Status -eq 'failed' -and $unknownBaseline.ErrorCode -eq 'version_unverified') "Uncomparable baseline versions must not succeed, got status=$($unknownBaseline.Status) error=$($unknownBaseline.ErrorCode)"
+
+        $originalInstalledForTest = Get-ModuleFunctionBody 'Get-SUInstalledVersionForPackage'
+        try {
+            Set-ModuleFunction 'Get-SUInstalledVersionForPackage' { param([object]$Package, [object]$Config) return '2.0+build5' }
+            Initialize-MockState
+            $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+            $global:SUWingetTestMock.UpdateExitCode = 0
+            $global:SUWingetTestMock.Arp = @()
+            $unparseable = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+                Id = 'Unparseable.App'; Name = 'Unparseable App'; Source = 'winget'; Scope = 'User'
+                FromVersion = '1.0'; ToVersion = '2.0'
+            }) -Config $verifyConfig
+            Assert-True ($unparseable.Status -eq 'failed' -and $unparseable.ErrorCode -eq 'version_unparseable') "Unparseable post-state must fail closed, got status=$($unparseable.Status) error=$($unparseable.ErrorCode)"
+        }
+        finally {
+            Set-ModuleFunction 'Get-SUInstalledVersionForPackage' $originalInstalledForTest
+        }
+
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @()
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut "Name Id Version Available`n-----------------------")
+        $outputOnly = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+            Id = 'Output.App'; Name = 'Output App'; Source = 'winget'; Scope = 'User'
+            FromVersion = '1.0'; ToVersion = '2.0'
+        }) -Config $verifyConfig
+        Assert-True ($outputOnly.Status -eq 'failed' -and $outputOnly.ErrorCode -eq 'version_unverified') "Output text alone must not verify success by default, got status=$($outputOnly.Status) error=$($outputOnly.ErrorCode)"
+
+        $optInConfig = Get-SUDefaultConfig
+        $optInConfig.winget.allowOutputOnlyVerification = $true
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @()
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut "Name Id Version Available`n-----------------------")
+        $optIn = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+            Id = 'Output.App'; Name = 'Output App'; Source = 'winget'; Scope = 'User'
+            FromVersion = '1.0'; ToVersion = '2.0'
+        }) -Config $optInConfig
+        Assert-True ($optIn.Status -eq 'success' -and $optIn.Verification -eq 'winget_output') "Explicit output-only opt-in should report low-confidence success, got status=$($optIn.Status) error=$($optIn.ErrorCode)"
+    }
+
+    Invoke-TestCase 'Upgrade plan blocks downgrade candidates before inspection' {
+        Set-ModuleFunction 'Get-SUWingetUpgrades' $mockUpgrades
+        Set-ModuleFunction 'Get-SUArpEntries' $mockArp
+        Set-ModuleFunction 'Get-SUWingetPackageInfo' $mockPackageInfo
+        Initialize-MockState
+        $global:SUWingetTestMock.Discovery = [pscustomobject]@{
+            Ok = $true; ErrorCode = $null; ErrorText = $null; ExitCode = 0
+            Packages = @(
+                (New-DiscoveryPackage -Name 'Down App' -Id 'Down.App' -Version '2.0' -Available '1.5'),
+                (New-DiscoveryPackage -Name 'Up App' -Id 'Up.App' -Version '1.0' -Available '2.0')
+            )
+        }
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Down App'; DisplayVersion = '2.0'; Scope = 'User'; RegistryKey = 'u1' },
+            [pscustomobject]@{ DisplayName = 'Up App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u2' }
+        )
+        $plan = Get-SUUpgradePlan -Config (Get-SUDefaultConfig)
+        $reasons = @{}
+        foreach ($item in @($plan.All)) { $reasons[([string]$item.Id)] = [string]$item.ReasonCode }
+        Assert-True ($reasons['Down.App'] -eq 'downgrade_blocked') "Plan must reject downgrade candidates, got '$($reasons['Down.App'])'."
+        Assert-True (@($plan.Eligible).Count -eq 1 -and [string]@($plan.Eligible)[0].Id -eq 'Up.App') 'Only non-downgrade candidate should stay eligible.'
+    }
+
+    Invoke-TestCase 'Stale ARP evidence, acceptance and running-process hint are recorded' {
+        Set-ModuleFunction 'Invoke-SUProcessCapture' $mockCapture
+        Set-ModuleFunction 'Get-SUWingetExecutable' $mockExecutable
+        Set-ModuleFunction 'Get-SUArpEntries' $mockArp
+        Set-ModuleFunction 'Start-SUWingetProcess' $mockStartWingetProcess
+        $verifyConfig = Get-SUDefaultConfig
+
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = "Successfully installed`r`n0 changes to ARP were observed"
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Stale App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u1' }
+        )
+        $stalePackage = [pscustomobject]@{
+            Id = 'Stale.App'; Name = 'Stale App'; Source = 'winget'; Scope = 'User'
+            FromVersion = '1.0'; ToVersion = '2.0'
+        }
+        $staleResult = Invoke-SUPackageUpdate -Package $stalePackage -Config $verifyConfig
+        Assert-True ($staleResult.Status -eq 'failed' -and $staleResult.ErrorCode -eq 'version_unverified_stale_arp') "Stale ARP evidence must map to version_unverified_stale_arp, got status=$($staleResult.Status) error=$($staleResult.ErrorCode)"
+        Assert-True ([bool]$staleResult.StaleArpSuspected -and -not [bool]$staleResult.StaleArpAccepted) 'Stale ARP flags mismatch.'
+        Assert-True ($staleResult.Verification -eq 'arp' -and $staleResult.VerificationBasis -eq 'arp') "Verification basis must record ARP, got $($staleResult.Verification)/$($staleResult.VerificationBasis)"
+        Assert-True (@($staleResult.VerificationEvidence) -contains 'winget_arp_unchanged') 'Stale ARP evidence must include winget ARP notice.'
+        Assert-True ($staleResult.VerificationRawArp -match '1\.0') 'Raw ARP verification input must be recorded.'
+        Assert-True (-not [string]::IsNullOrWhiteSpace([string]$staleResult.ReasonText)) 'Failure result must expose localized reason text.'
+        $transcripts = @(Get-ChildItem -LiteralPath (Get-SUTransactionLogDirectory) -Filter '*update-Stale.App.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+        Assert-True ($transcripts.Count -gt 0) 'Stale ARP update should write a transaction log.'
+        if ($transcripts.Count -gt 0) {
+            $transcriptText = Get-Content -LiteralPath $transcripts[0].FullName -Raw -Encoding UTF8
+            Assert-True ($transcriptText -match 'verification_basis=arp' -and $transcriptText -match 'verification_raw_arp=.*1\.0' -and $transcriptText -match 'verification_evidence=.*winget_arp_unchanged' -and $transcriptText -match 'stale_arp_suspected=True') 'Transaction log must record verification basis, raw evidence and suspicion flag.'
+        }
+
+        $acceptConfig = Get-SUDefaultConfig
+        $acceptConfig.winget.acceptStaleArpIds = @('Stale.App')
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = "Successfully installed`r`n0 changes to ARP were observed"
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Stale App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u1' }
+        )
+        $acceptedResult = Invoke-SUPackageUpdate -Package $stalePackage -Config $acceptConfig
+        Assert-True ($acceptedResult.Status -eq 'success' -and [bool]$acceptedResult.StaleArpAccepted) "Explicit acceptStaleArpIds should remove stale package from retries, got status=$($acceptedResult.Status) error=$($acceptedResult.ErrorCode)"
+        Assert-True ($null -eq $acceptedResult.ErrorCode -and $acceptedResult.AcceptedStaleArpErrorCode -eq 'version_unverified_stale_arp') 'Accepted stale result must record the overridden error code.'
+        $acceptedTranscripts = @(Get-ChildItem -LiteralPath (Get-SUTransactionLogDirectory) -Filter '*update-Stale.App.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+        if ($acceptedTranscripts.Count -gt 0) {
+            $acceptedText = Get-Content -LiteralPath $acceptedTranscripts[0].FullName -Raw -Encoding UTF8
+            Assert-True ($acceptedText -match 'stale_arp_accepted=True' -and $acceptedText -match 'accepted_stale_arp_error_code=version_unverified_stale_arp') 'Accepted stale transaction must record explicit acceptance.'
+        }
+
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Stale App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u1' }
+        )
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut "Name Id Version Available`n-----------------------`nStale App Stale.App 2.0 2.0")
+        $combinedResult = Invoke-SUPackageUpdate -Package $stalePackage -Config $verifyConfig
+        Assert-True ($combinedResult.Status -eq 'success' -and $combinedResult.Verification -eq 'arp+list' -and $combinedResult.VerificationBasis -eq 'arp+list') "ARP plus winget list verification must record arp+list basis, got status=$($combinedResult.Status) verification=$($combinedResult.Verification) error=$($combinedResult.ErrorCode)"
+        Assert-True ($combinedResult.VerificationRawList -match 'Stale\.App') 'Raw winget list output must be recorded.'
+
+        $staleDir = Join-Path $tempRoot 'stale-install'
+        [void](New-Item -ItemType Directory -Path $staleDir -Force)
+        $staleExe = Join-Path $staleDir 'stale.exe'
+        [IO.File]::WriteAllText($staleExe, 'stub')
+        [IO.File]::SetLastWriteTimeUtc($staleExe, [DateTime]::UtcNow.AddMinutes(1))
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'File Stale App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u2'; InstallLocation = $staleDir; DisplayIcon = $staleExe }
+        )
+        $fileStale = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+            Id = 'File.Stale'; Name = 'File Stale App'; Source = 'winget'; Scope = 'User'
+            FromVersion = '1.0'; ToVersion = '2.0'
+        }) -Config $verifyConfig
+        Assert-True ($fileStale.ErrorCode -eq 'version_unverified_stale_arp' -and (@($fileStale.VerificationEvidence) -contains 'files_modified_during_update')) "Auxiliary file evidence must flag stale ARP, got error=$($fileStale.ErrorCode) evidence=$(@($fileStale.VerificationEvidence) -join ',')"
+
+        $originalRunning = Get-ModuleFunctionBody 'Get-SUTargetRunningProcesses'
+        try {
+            Set-ModuleFunction 'Get-SUTargetRunningProcesses' { param([object]$Package) return @('classin') }
+            Initialize-MockState
+            $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+            $global:SUWingetTestMock.UpdateExitCode = 0
+            $global:SUWingetTestMock.Arp = @(
+                [pscustomobject]@{ DisplayName = 'ClassIn'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u3' }
+            )
+            $runningResult = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+                Id = 'EEO.ClassIn'; Name = 'ClassIn'; Source = 'winget'; Scope = 'User'
+                FromVersion = '1.0'; ToVersion = '2.0'
+            }) -Config $verifyConfig
+            Assert-True ($runningResult.Status -eq 'failed' -and $runningResult.ErrorCode -eq 'version_not_changed') "Unchanged result must keep version_not_changed, got $($runningResult.ErrorCode)"
+            Assert-True (@($runningResult.RunningProcessesBefore) -contains 'classin') 'Running process evidence must be recorded on result.'
+            Assert-True ([string]$runningResult.ErrorText -match 'classin' -and [string]$runningResult.ErrorText -match 'running before update') "Failure reason must mention pre-running target process, got [$($runningResult.ErrorText)]"
+        }
+        finally {
+            Set-ModuleFunction 'Get-SUTargetRunningProcesses' $originalRunning
         }
     }
 

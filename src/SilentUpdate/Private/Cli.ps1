@@ -15,6 +15,68 @@ function Get-SUModuleVersion {
     return $ExecutionContext.SessionState.Module.Version.ToString()
 }
 
+function Invoke-SUFastCli {
+    param(
+        [Parameter(Mandatory = $true)][string]$RootPath,
+        [Parameter(Mandatory = $true)][string]$Name,
+        [string[]]$Arguments = @()
+    )
+
+    $command = ([string]$Name).Trim().ToLowerInvariant()
+    $isHelp = @('help', '--help', '-help', '-h', '/?') -contains $command
+    $isVersion = @('version', '--version') -contains $command
+    if (-not $isHelp -and -not $isVersion) { return $null }
+
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    $messagesPath = Join-Path $RootPath 'resources\messages.json'
+    $messages = $null
+    if (Test-Path -LiteralPath $messagesPath -PathType Leaf) {
+        try {
+            $messages = [IO.File]::ReadAllText($messagesPath, $utf8) | ConvertFrom-Json
+        }
+        catch { $messages = $null }
+    }
+
+    if ($isHelp) {
+        $text = $null
+        if ($null -ne $messages) {
+            $prop = $messages.PSObject.Properties['help.text']
+            if ($null -ne $prop) { $text = [string]$prop.Value }
+        }
+        if ([string]::IsNullOrEmpty($text)) { $text = 'SilentUpdate' }
+        [Console]::Out.Write($text + "`n")
+        return 0
+    }
+
+    $version = $null
+    $manifestCandidates = @(
+        (Join-Path $RootPath 'modules\SilentUpdate\SilentUpdate.psd1'),
+        (Join-Path $RootPath 'src\SilentUpdate\SilentUpdate.psd1')
+    )
+    foreach ($candidate in $manifestCandidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            try {
+                $manifestText = [IO.File]::ReadAllText($candidate, $utf8)
+                $match = [regex]::Match($manifestText, "(?m)^\s*ModuleVersion\s*=\s*'([^']+)'")
+                if ($match.Success) { $version = $match.Groups[1].Value }
+            }
+            catch { }
+            if ($version) { break }
+        }
+    }
+    if ([string]::IsNullOrEmpty($version)) { $version = '0.0.0' }
+    $template = 'SilentUpdate {0}'
+    if ($null -ne $messages) {
+        $prop = $messages.PSObject.Properties['version.text']
+        if ($null -ne $prop -and -not [string]::IsNullOrEmpty([string]$prop.Value)) {
+            $template = [string]$prop.Value
+        }
+    }
+    try { $line = $template -f $version } catch { $line = "SilentUpdate $version" }
+    [Console]::Out.Write($line + "`n")
+    return 0
+}
+
 function Get-SUCliValue {
     param(
         [object]$Object,
@@ -846,10 +908,13 @@ function Invoke-SUUpdateCommand {
         $endPending = [int](Get-SUCliValue -Object $result -Name 'Pending' -Default 0)
         $endErrorText = [string](Get-SUCliValue -Object $result -Name 'ErrorText' -Default '')
         $endPartialDiscovery = [bool](Get-SUCliValue -Object $result -Name 'PartialDiscovery' -Default $false)
+        $endSkippedValue = Get-SUCliValue -Object $result -Name 'Skipped' -Default @()
+        $endSkippedCount = @($endSkippedValue | Where-Object { $null -ne $_ }).Count
+        $endSuccess = ($endOutcome -in @('completed', 'no_updates', 'no_work')) -and ($endFailed -eq 0) -and (-not $endPartialDiscovery) -and (-not ($endProcessed -eq 0 -and $endSkippedCount -gt 0))
         Write-SUProgressEvent -Event 'update_end' -Data @{
-            outcome = $endOutcome; reason = $endReason; reasons = @($endReasons)
+            outcome = $endOutcome; reason = $endReason; reasons = @($endReasons); success = [bool]$endSuccess
             processed = $endProcessed; succeeded = $endSucceeded; failed = $endFailed; pending = $endPending
-            errorText = $endErrorText; partialDiscovery = $endPartialDiscovery
+            skippedCount = $endSkippedCount; errorText = $endErrorText; partialDiscovery = $endPartialDiscovery
         }
         if ($Json) {
             Write-SUJsonOutput -Object (ConvertTo-SUUpdateResponse -Result $result -RequestedIds $requested -Duplicates $Duplicates) -Depth 16
@@ -868,11 +933,20 @@ function Invoke-SUUpdateCommand {
                 if ([string](Get-SUCliValue -Object $item -Name 'Status' -Default '') -ne 'failed') { continue }
                 $itemId = [string](Get-SUCliValue -Object $item -Name 'PackageId' -Default '')
                 if ([string]::IsNullOrWhiteSpace($itemId)) { $itemId = [string](Get-SUCliValue -Object $item -Name 'Id' -Default '') }
-                $itemLine = '[{0}] {1} {2}' -f ([string](Get-SUCliValue -Object $item -Name 'ReasonCode' -Default '')), $itemId, ([string](Get-SUCliValue -Object $item -Name 'ErrorText' -Default ''))
+                $itemText = [string](Get-SUCliValue -Object $item -Name 'ErrorText' -Default '')
+                if ([string]::IsNullOrWhiteSpace($itemText)) { $itemText = [string](Get-SUCliValue -Object $item -Name 'ReasonText' -Default '') }
+                $itemCode = [string](Get-SUCliValue -Object $item -Name 'ReasonCode' -Default '')
+                if ([string]::IsNullOrWhiteSpace($itemText)) { $itemText = $itemCode }
+                $itemLine = '[{0}] {1} {2}' -f $itemCode, $itemId, $itemText
                 Write-Host $itemLine.TrimEnd()
             }
         }
-        switch ([string]$result.Outcome) {
+        $resultFailed = [int](Get-SUCliValue -Object $result -Name 'Failed' -Default 0)
+        $resultOutcome = [string]$result.Outcome
+        if ($resultFailed -gt 0 -and $resultOutcome -in @('blocked', 'paused', 'busy', 'interrupted', 'no_work', 'no_updates', 'completed')) {
+            return 1
+        }
+        switch ($resultOutcome) {
             'completed' { return 0 }
             'no_updates' {
                 $skippedResultValue = Get-SUCliValue -Object $result -Name 'Skipped' -Default @()

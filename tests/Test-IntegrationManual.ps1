@@ -435,7 +435,7 @@ function New-IntegrationWorkspace {
     Initialize-SUEnvironment -RootPath $projectRoot
     $install = Install-SUDeployment -SourceRoot $projectRoot -RuntimeRoot $root -CommandDirectory $bin -TaskName '' -NoTask
     $stubDir = New-StubDirectory -WorkspaceRoot $root
-    return [pscustomobject]@{
+    $workspace = [pscustomobject]@{
         Root       = $root
         Bin        = $bin
         ScriptPath = (Join-Path $root 'scripts\silentupdate.ps1')
@@ -446,6 +446,18 @@ function New-IntegrationWorkspace {
         StubDir    = $stubDir
         CommandPath = $install.CommandPath
     }
+    $trustedStub = [IO.Path]::GetFullPath((Join-Path $stubDir 'winget.exe'))
+    Assert-True (Test-Path -LiteralPath $trustedStub -PathType Leaf) 'Isolated winget stub executable is missing.'
+    Edit-RuntimeConfig -Workspace $workspace -Mutate {
+        param($c)
+        $c.winget.allowUntrustedPath = $true
+        $c.winget.trustedPaths = @($trustedStub)
+    }
+    & $script:Module {
+        param($cfg)
+        Test-SUConfig -Config $cfg
+    } (Read-JsonFileStrict -Path $workspace.ConfigPath)
+    return $workspace
 }
 
 function New-SafeChildEnvironment {
@@ -841,11 +853,11 @@ try {
         $items = @($json.Results)
         $alpha = @($items | Where-Object { [string]$_.PackageId -eq 'Vendor.Alpha' })
         $beta = @($items | Where-Object { [string]$_.PackageId -eq 'Vendor.Beta' })
-        Assert-True ($alpha.Count -eq 1 -and [string]$alpha[0].Status -eq 'failed' -and [string]$alpha[0].ReasonCode -eq 'version_not_changed') "Vendor.Alpha downgrade should fail with version_not_changed, got status=[$($alpha[0].Status)] reason=[$($alpha[0].ReasonCode)]."
+        Assert-True ($alpha.Count -eq 1 -and [string]$alpha[0].Status -eq 'failed' -and [string]$alpha[0].ReasonCode -eq 'version_downgrade') "Vendor.Alpha downgrade should fail with version_downgrade, got status=[$($alpha[0].Status)] reason=[$($alpha[0].ReasonCode)]."
         Assert-True ($beta.Count -eq 1 -and [string]$beta[0].Status -eq 'failed' -and [string]$beta[0].ReasonCode -eq 'version_mismatch') "Vendor.Beta lower-than-target version should fail with version_mismatch, got status=[$($beta[0].Status)] reason=[$($beta[0].ReasonCode)]."
         $alphaQueue = @(Get-QueueById -Workspace $ws -Id 'Vendor.Alpha')
         $betaQueue = @(Get-QueueById -Workspace $ws -Id 'Vendor.Beta')
-        Assert-True ($alphaQueue.Count -eq 1 -and [string]$alphaQueue[0].Status -eq 'failed' -and [string]$alphaQueue[0].LastErrorCode -eq 'version_not_changed') 'Downgraded Vendor.Alpha was not retained as failed in queue.'
+        Assert-True ($alphaQueue.Count -eq 1 -and [string]$alphaQueue[0].Status -eq 'failed' -and [string]$alphaQueue[0].LastErrorCode -eq 'version_downgrade') 'Downgraded Vendor.Alpha was not retained as failed in queue.'
         Assert-True ($betaQueue.Count -eq 1 -and [string]$betaQueue[0].Status -eq 'failed' -and [string]$betaQueue[0].LastErrorCode -eq 'version_mismatch') 'Lower-than-target Vendor.Beta was not retained as failed in queue.'
         Assert-True ((Get-Content -LiteralPath (Join-Path $ws.StubDir 'installed.Vendor.Alpha.txt') -Raw).Trim() -eq '1.5.0') 'Stub did not record the downgraded installed version.'
         Assert-True ((Get-Content -LiteralPath (Join-Path $ws.StubDir 'installed.Vendor.Beta.txt') -Raw).Trim() -eq '2.5.0') 'Stub did not record the lower-than-target installed version.'

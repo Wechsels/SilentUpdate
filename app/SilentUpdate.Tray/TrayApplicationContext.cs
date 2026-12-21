@@ -1,8 +1,10 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -37,6 +39,56 @@ namespace SilentUpdateTray
         private bool exitRequested;
         private bool stoppingBackend;
         private bool backendStopped;
+        private string lastBlockBalloonDate = "";
+        private string lastBlockBalloonReason = "";
+        private const double DefaultSuspendMaxHours = 168.0;
+        private readonly object healthLock = new object();
+        private readonly Dictionary<string, CachedJsonFile> jsonCache = new Dictionary<string, CachedJsonFile>(StringComparer.OrdinalIgnoreCase);
+
+        private sealed class CachedJsonFile
+        {
+            public DateTime WriteUtc;
+            public long Length;
+            public Dictionary<string, object> Value;
+        }
+
+        private Dictionary<string, object> ReadJsonCached(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return new Dictionary<string, object>();
+            try
+            {
+                FileInfo file = new FileInfo(path);
+                if (!file.Exists) return new Dictionary<string, object>();
+                DateTime write = file.LastWriteTimeUtc;
+                long length = file.Length;
+                lock (jsonCache)
+                {
+                    CachedJsonFile cached;
+                    if (jsonCache.TryGetValue(path, out cached) && cached.WriteUtc == write && cached.Length == length)
+                        return cached.Value;
+                }
+                Dictionary<string, object> value = JsonUtil.ReadObject(path);
+                lock (jsonCache)
+                {
+                    jsonCache[path] = new CachedJsonFile { WriteUtc = write, Length = length, Value = value };
+                }
+                return value;
+            }
+            catch
+            {
+                lock (jsonCache) { jsonCache.Remove(path); }
+                return new Dictionary<string, object>();
+            }
+        }
+
+        private DateTime nextSuspendHealthCheckUtc = DateTime.MinValue;
+        private DateTime nextTaskHealthCheckUtc = DateTime.MinValue;
+        private int suspendHealthBusy = 0;
+        private int lastTaskHealth = 0; // 0 unknown/ok, 1 absent, 2 disabled
+        private string lastSuspendHealthSignature = "";
+        private string lastSuspendHealthDate = "";
+        private string suspendHealthText = "";
+        private string suspendHealthDetail = "";
         private volatile bool exiting = false;
         private volatile bool bootstrapDone = false;
         private volatile bool bootstrapOk = false;
@@ -180,7 +232,7 @@ namespace SilentUpdateTray
             };
             menu.Items.Add(autoStartItem);
             menu.Items.Add(new ToolStripSeparator());
-            exitItem = new ToolStripMenuItem("退出托盘程序和后台维护");
+            exitItem = new ToolStripMenuItem("退出托盘程序（暂停后台维护）");
             exitItem.Click += delegate { RequestFullExit(); };
             menu.Items.Add(exitItem);
             Theme.StyleMenu(menu);
@@ -211,6 +263,7 @@ namespace SilentUpdateTray
                 bool busy = IsCommandBusy();
                 if (busy != lastCommandBusy) UpdateMenuState();
                 UpdateTrayStatus();
+                MaybeScheduleSuspendHealthCheck();
             };
             statusTimer.Start();
 
@@ -417,8 +470,8 @@ namespace SilentUpdateTray
                 RuntimeInfo info = backend.Runtime;
                 Dictionary<string, object> state = new Dictionary<string, object>();
                 Dictionary<string, object> control = new Dictionary<string, object>();
-                try { state = JsonUtil.ReadObject(info.StatePath); } catch { }
-                try { control = JsonUtil.ReadObject(info.ControlPath); } catch { }
+                try { state = ReadJsonCached(info.StatePath); } catch { }
+                try { control = ReadJsonCached(info.ControlPath); } catch { }
                 bool paused = SettingsForm.IsPaused(control);
                 bool commandBusy = IsCommandBusy();
                 lastCommandBusy = commandBusy;
@@ -428,8 +481,14 @@ namespace SilentUpdateTray
                 else if (!bootstrapDone) phaseText = bootstrapText;
                 else if (!bootstrapOk) phaseText = string.IsNullOrEmpty(bootstrapText) ? "后台组件初始化失败" : bootstrapText;
                 else if (commandBusy) phaseText = "正在执行命令，请稍候…";
-                else phaseText = paused ? "已手动暂停" : TranslatePhase(phase, state);
+                else if (paused) phaseText = "已手动暂停";
+                else
+                {
+                    string longBlockStatus = BuildLongBlockStatus(state, info);
+                    phaseText = string.IsNullOrEmpty(longBlockStatus) ? TranslatePhase(phase, state) : longBlockStatus;
+                }
                 statusItem.Text = "状态：" + (string.IsNullOrEmpty(phaseText) ? "准备中" : phaseText);
+                if (!string.IsNullOrEmpty(suspendHealthDetail)) statusItem.Text = "状态：" + suspendHealthDetail;
                 pauseItem.Text = paused ? "恢复自动维护" : "暂停自动维护";
                 autoStartItem.Checked = settings.AutoStart;
                 autoStartItem.Text = autoStartApplyFailed ? "开机自启（系统未生效，点击重试）" : "开机自启";
@@ -471,16 +530,141 @@ namespace SilentUpdateTray
                     SetTrayText("SilentUpdate · 正在准备后台组件");
                     return;
                 }
-                Dictionary<string, object> state = JsonUtil.ReadObject(info.StatePath);
-                Dictionary<string, object> control = JsonUtil.ReadObject(info.ControlPath);
+                if (!string.IsNullOrEmpty(suspendHealthText))
+                {
+                    SetTrayText("SilentUpdate · " + suspendHealthText);
+                    return;
+                }
+                Dictionary<string, object> state = ReadJsonCached(info.StatePath);
+                Dictionary<string, object> control = ReadJsonCached(info.ControlPath);
                 bool paused = SettingsForm.IsPaused(control);
                 string phase = paused ? "已暂停" : TranslatePhase(JsonUtil.GetString(state, "phase", ""), state);
+                if (!paused)
+                {
+                    LongBlockInfo block = GetLongBlockInfo(state, info);
+                    if (block != null) phase = "自动更新已暂停 " + block.DurationText;
+                }
                 SetTrayText("SilentUpdate · " + phase);
+                MaybeNotifyLongBlock(state, info, paused);
             }
             catch
             {
                 SetTrayText("SilentUpdate");
             }
+        }
+
+        private sealed class LongBlockInfo
+        {
+            public string ReasonText;
+            public string DurationText;
+        }
+
+        private static string TranslateReason(string code)
+        {
+            switch ((code ?? "").Trim().ToLowerInvariant())
+            {
+                case "user_active": return "检测到用户活动";
+                case "idle_probe_failed": return "无法读取空闲时间";
+                case "power_probe_failed": return "无法确认电源状态";
+                case "on_battery": return "当前使用电池供电";
+                case "cpu_probe_failed": return "无法读取 CPU 占用";
+                case "cpu_high": return "CPU 占用过高";
+                case "memory_probe_failed": return "无法读取可用内存";
+                case "low_memory": return "可用内存不足";
+                case "disk_probe_failed": return "无法读取磁盘占用";
+                case "disk_high": return "磁盘占用过高";
+                case "network_unavailable": return "无法连接 winget 更新源";
+                case "compute_process": return "检测到计算任务进程";
+                case "file_transfer": return "检测到文件复制或传输";
+                case "installer_conflict": return "检测到安装或更新冲突";
+                case "elevation_required": return "管理员模式未生效";
+                case "manual_paused": return "用户手动暂停";
+                case "outside_window": return "不在维护时段";
+                default: return string.IsNullOrEmpty(code) ? "安全条件未满足" : code;
+            }
+        }
+
+        private static LongBlockInfo GetLongBlockInfo(Dictionary<string, object> state, RuntimeInfo info)
+        {
+            if (state == null || state.Count == 0 || info == null) return null;
+            string phase = JsonUtil.GetString(state, "phase", "").Trim().ToLowerInvariant();
+            if (phase != "blocked" && phase != "waiting_for_idle") return null;
+            string sinceText = JsonUtil.GetString(state, "safetyBlockedSinceUtc", "");
+            if (string.IsNullOrEmpty(sinceText)) return null;
+            DateTimeOffset since;
+            if (!DateTimeOffset.TryParse(sinceText, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out since)) return null;
+            double totalHours = (DateTimeOffset.UtcNow - since.ToUniversalTime()).TotalHours;
+            if (totalHours < 0) return null;
+            double threshold = 0;
+            object thresholdRaw = JsonUtil.GetAny(state, "deferralThresholdHours", null);
+            if (thresholdRaw != null)
+            {
+                try { threshold = Convert.ToDouble(thresholdRaw, CultureInfo.InvariantCulture); }
+                catch { threshold = 0; }
+            }
+            if (threshold <= 0)
+            {
+                try
+                {
+                    Dictionary<string, object> config = JsonUtil.ReadObject(info.ConfigPath);
+                    Dictionary<string, object> monitor = JsonUtil.GetDict(config, "monitor");
+                    double configured = JsonUtil.GetDouble(monitor, "maxDeferralHours", 72);
+                    if (configured > 0) threshold = configured;
+                }
+                catch { }
+            }
+            if (threshold <= 0) threshold = 72;
+            if (totalHours < threshold) return null;
+
+            List<string> reasons = JsonUtil.GetStringList(state, "lastPauseReasons");
+            if (reasons.Count == 0) reasons = JsonUtil.GetStringList(state, "softBlockedReasons");
+            List<string> translated = new List<string>();
+            foreach (string reason in reasons)
+            {
+                string text = TranslateReason(reason);
+                if (!string.IsNullOrEmpty(text) && !translated.Contains(text)) translated.Add(text);
+            }
+            string reasonText = translated.Count == 0 ? "安全条件未满足" : string.Join("、", translated.ToArray());
+            string durationText;
+            if (totalHours >= 24)
+            {
+                int days = Math.Max(1, (int)Math.Floor(totalHours / 24.0));
+                durationText = days + " 天";
+            }
+            else
+            {
+                int hours = Math.Max(1, (int)Math.Ceiling(totalHours));
+                durationText = hours + " 小时";
+            }
+            LongBlockInfo result = new LongBlockInfo();
+            result.ReasonText = reasonText;
+            result.DurationText = durationText;
+            return result;
+        }
+
+        private static string BuildLongBlockStatus(Dictionary<string, object> state, RuntimeInfo info)
+        {
+            LongBlockInfo block = GetLongBlockInfo(state, info);
+            if (block == null) return null;
+            return "自动更新已因 " + block.ReasonText + " 暂停 " + block.DurationText;
+        }
+
+        private void MaybeNotifyLongBlock(Dictionary<string, object> state, RuntimeInfo info, bool paused)
+        {
+            if (!bootstrapDone || !bootstrapOk || paused || exitRequested || notifyIcon == null || !notifyIcon.Visible) return;
+            LongBlockInfo block = GetLongBlockInfo(state, info);
+            if (block == null) return;
+            string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            if (lastBlockBalloonDate == today && lastBlockBalloonReason == block.ReasonText) return;
+            lastBlockBalloonDate = today;
+            lastBlockBalloonReason = block.ReasonText;
+            try
+            {
+                notifyIcon.ShowBalloonTip(8000, "自动更新已暂停",
+                    "自动更新已因 " + block.ReasonText + " 暂停 " + block.DurationText + "。\r\n达到兜底阈值后，只要没有安装冲突、电源等硬性条件限制且电脑空闲，会自动执行一次维护；也可以在菜单中打开设置查看详情。",
+                    ToolTipIcon.Warning);
+            }
+            catch { }
         }
 
         private static string TranslatePhase(string phase, Dictionary<string, object> state)
@@ -492,7 +676,12 @@ namespace SilentUpdateTray
                 case "idle": return "空闲待命";
                 case "maintaining": return "正在维护";
                 case "paused": return JsonUtil.GetStringList(state, "lastPauseReasons").Contains("outside_window") ? "等待维护时段" : "等待重新评估";
-                case "blocked": return "安全条件暂停";
+                case "blocked":
+                    {
+                        List<string> reasons = JsonUtil.GetStringList(state, "lastPauseReasons");
+                        if (reasons.Count > 0) return "安全条件暂停（" + TranslateReason(reasons[0]) + "）";
+                        return "安全条件暂停";
+                    }
                 case "cooldown": return "重试冷却";
                 case "interrupted": return "已中断并保存进度";
                 case "stopping": return "正在停止";
@@ -508,9 +697,9 @@ namespace SilentUpdateTray
             exitRequested = true;
             if (form != null && !form.IsDisposed) form.Enabled = false;
             UpdateMenuState();
-            SetTrayText("SilentUpdate · 正在退出");
+            SetTrayText("SilentUpdate · 正在暂停后台维护");
             if (notifyIcon.Visible)
-                notifyIcon.ShowBalloonTip(3000, "SilentUpdate 正在退出", "正在停止后台维护；已经开始的安装会安全结束。", ToolTipIcon.Info);
+                notifyIcon.ShowBalloonTip(4000, "SilentUpdate 正在暂停后台维护", "后台维护将暂停并退出托盘；重新打开托盘程序会立即恢复，暂停到期后也会自动恢复。已经开始的安装会安全结束。", ToolTipIcon.Info);
             ContinueFullExit();
         }
 
@@ -575,6 +764,251 @@ namespace SilentUpdateTray
                     }
                 });
             });
+        }
+
+        internal sealed class SuspendMarkerInfo
+        {
+            public bool Exists;
+            public bool Suspended;
+            public bool Expired;
+            public bool NeverExpires;
+            public double MaxHours = DefaultSuspendMaxHours;
+            public DateTime? SuspendedAtUtc;
+            public DateTime? ExpiresAtUtc;
+        }
+
+        private sealed class SuspendHealthResult
+        {
+            public bool Suspended;
+            public bool TaskProblem;
+            public string TaskProblemText = "";
+            public string Signature = "";
+            public string ShortText = "";
+            public string DetailText = "";
+            public string NotifyTitle = "";
+            public string NotifyText = "";
+        }
+
+        private static DateTime? ParseSuspendUtc(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return null;
+            DateTime parsed;
+            if (DateTime.TryParse(text.Trim(), CultureInfo.InvariantCulture,
+                DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out parsed))
+            {
+                return DateTime.SpecifyKind(parsed, DateTimeKind.Utc);
+            }
+            return null;
+        }
+
+        private static double ReadSuspendMaxHours(string rootPath)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(rootPath)) return DefaultSuspendMaxHours;
+                string configPath = Path.Combine(rootPath, "config.json");
+                if (!File.Exists(configPath)) return DefaultSuspendMaxHours;
+                Dictionary<string, object> config = JsonUtil.ReadObject(configPath);
+                Dictionary<string, object> monitor = JsonUtil.GetDict(config, "monitor");
+                if (monitor == null) return DefaultSuspendMaxHours;
+                double value = JsonUtil.GetDouble(monitor, "suspendMaxHours", DefaultSuspendMaxHours);
+                if (double.IsNaN(value) || double.IsInfinity(value) || value < 0) return DefaultSuspendMaxHours;
+                return value;
+            }
+            catch { return DefaultSuspendMaxHours; }
+        }
+
+        internal static SuspendMarkerInfo ReadSuspendMarker(string rootPath)
+        {
+            SuspendMarkerInfo info = new SuspendMarkerInfo();
+            if (string.IsNullOrEmpty(rootPath)) return info;
+            string path = Path.Combine(rootPath, "monitor.suspended");
+            if (!File.Exists(path)) return info;
+            info.Exists = true;
+            DateTime lastWriteUtc = DateTime.UtcNow;
+            try { lastWriteUtc = File.GetLastWriteTimeUtc(path); } catch { }
+            string text = "";
+            try { text = File.ReadAllText(path, Encoding.UTF8); } catch { }
+            Dictionary<string, string> values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string rawLine in text.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string line = rawLine.Trim();
+                int idx = line.IndexOf('=');
+                if (idx <= 0) continue;
+                string key = line.Substring(0, idx).Trim();
+                string val = line.Substring(idx + 1).Trim();
+                if (key.Length > 0) values[key] = val;
+            }
+            bool isNew = values.ContainsKey("format") || values.ContainsKey("maxHours") ||
+                values.ContainsKey("expiresAtUtc") || values.ContainsKey("suspendedAtUtc");
+            double maxHours = ReadSuspendMaxHours(rootPath);
+            if (isNew && values.ContainsKey("maxHours"))
+            {
+                double parsedMax;
+                if (double.TryParse(values["maxHours"], NumberStyles.Float, CultureInfo.InvariantCulture, out parsedMax)
+                    && !double.IsNaN(parsedMax) && !double.IsInfinity(parsedMax) && parsedMax >= 0)
+                {
+                    maxHours = parsedMax;
+                }
+            }
+            info.MaxHours = maxHours;
+            DateTime at = lastWriteUtc;
+            bool never = maxHours <= 0;
+            DateTime? expires = null;
+            if (isNew)
+            {
+                DateTime? suspendedAt = null;
+                if (values.ContainsKey("suspendedAtUtc")) suspendedAt = ParseSuspendUtc(values["suspendedAtUtc"]);
+                if (suspendedAt.HasValue) at = suspendedAt.Value;
+                if (values.ContainsKey("expiresAtUtc"))
+                {
+                    string expText = values["expiresAtUtc"];
+                    if (string.Equals(expText, "never", StringComparison.OrdinalIgnoreCase)) never = true;
+                    else expires = ParseSuspendUtc(expText);
+                }
+            }
+            info.SuspendedAtUtc = at;
+            if (never)
+            {
+                info.NeverExpires = true;
+                info.Suspended = true;
+                info.Expired = false;
+                return info;
+            }
+            if (!expires.HasValue) expires = at.AddHours(maxHours);
+            info.ExpiresAtUtc = expires;
+            info.Suspended = DateTime.UtcNow < expires.Value;
+            info.Expired = !info.Suspended;
+            return info;
+        }
+
+        private static int QueryMonitorTaskHealth(string taskName)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(taskName)) return 0;
+                if (taskName.IndexOfAny(new char[] { '*', '?', '[', ']', '\\', '/' }) >= 0) return 0;
+                string escaped = taskName.Replace("'", "''");
+                string script = "$ErrorActionPreference='Stop'; "
+                    + "$name='" + escaped + "'; "
+                    + "$t=@(Get-ScheduledTask -TaskName $name -TaskPath '\\' -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -eq $name -and $_.TaskPath -eq '\\' }); "
+                    + "if ($t.Count -eq 1) { if ([bool]$t[0].Settings.Enabled) { 'ok' } else { 'disabled' } } else { 'absent' }";
+                string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+                string powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+                CliResult query = ProcessRunner.Run(powershell,
+                    "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded, 15000);
+                if (query == null || !query.Success) return 0;
+                string output = (query.Output ?? "").Trim().ToLowerInvariant();
+                if (output == "absent") return 1;
+                if (output == "disabled") return 2;
+                return 0;
+            }
+            catch { return 0; }
+        }
+
+        private void MaybeScheduleSuspendHealthCheck()
+        {
+            if (exiting || exitRequested) return;
+            DateTime now = DateTime.UtcNow;
+            if (now < nextSuspendHealthCheckUtc) return;
+            nextSuspendHealthCheckUtc = now.AddSeconds(30);
+            if (Interlocked.CompareExchange(ref suspendHealthBusy, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                SuspendHealthResult result = null;
+                try { result = EvaluateSuspendHealth(); }
+                catch { result = null; }
+                finally { Interlocked.Exchange(ref suspendHealthBusy, 0); }
+                if (result != null) PostToUi(delegate { ApplySuspendHealth(result); });
+            });
+        }
+
+        private SuspendHealthResult EvaluateSuspendHealth()
+        {
+            SuspendHealthResult result = new SuspendHealthResult();
+            RuntimeInfo info = backend.Runtime;
+            if (info == null || !info.Exists || string.IsNullOrEmpty(info.RootPath)) return result;
+            SuspendMarkerInfo marker = ReadSuspendMarker(info.RootPath);
+            if (!marker.Exists || !marker.Suspended) return result;
+            result.Suspended = true;
+            int taskHealth = 0;
+            bool checkTask = false;
+            DateTime now = DateTime.UtcNow;
+            lock (healthLock)
+            {
+                if (now >= nextTaskHealthCheckUtc)
+                {
+                    nextTaskHealthCheckUtc = now.AddMinutes(5);
+                    checkTask = true;
+                }
+                if (!checkTask) taskHealth = lastTaskHealth;
+            }
+            if (checkTask)
+            {
+                taskHealth = QueryMonitorTaskHealth(info.TaskName);
+                lock (healthLock) { lastTaskHealth = taskHealth; }
+            }
+            result.TaskProblem = taskHealth == 1 || taskHealth == 2;
+            result.TaskProblemText = taskHealth == 1 ? "计划任务已被删除" : (taskHealth == 2 ? "计划任务已被禁用" : "");
+            string expiryText;
+            if (marker.NeverExpires) expiryText = "不会自动过期，重新打开托盘可立即恢复";
+            else if (marker.ExpiresAtUtc.HasValue)
+                expiryText = "将于 " + marker.ExpiresAtUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) + " 自动恢复，重新打开托盘可立即恢复";
+            else expiryText = "重新打开托盘可立即恢复";
+            if (result.TaskProblem)
+            {
+                result.ShortText = "后台维护已暂停（计划任务异常）";
+                result.DetailText = "后台维护已暂停；" + result.TaskProblemText + "，到期后可能无法自动恢复，请重新打开托盘或重新启用计划任务";
+            }
+            else
+            {
+                result.ShortText = "后台维护已暂停";
+                result.DetailText = "后台维护处于暂停状态（" + expiryText + "）";
+            }
+            string expiryKey = marker.NeverExpires ? "never" : (marker.ExpiresAtUtc.HasValue ? marker.ExpiresAtUtc.Value.Ticks.ToString(CultureInfo.InvariantCulture) : "0");
+            result.Signature = (result.TaskProblem ? "task" + taskHealth.ToString(CultureInfo.InvariantCulture) : "suspended") + "|" + expiryKey;
+            result.NotifyTitle = result.TaskProblem ? "自动维护已暂停，计划任务异常" : "自动维护已暂停";
+            result.NotifyText = result.DetailText + "。";
+            return result;
+        }
+
+        private void ApplySuspendHealth(SuspendHealthResult result)
+        {
+            if (exiting) return;
+            if (result == null || !result.Suspended)
+            {
+                if (suspendHealthText.Length > 0 || suspendHealthDetail.Length > 0)
+                {
+                    suspendHealthText = "";
+                    suspendHealthDetail = "";
+                    lastSuspendHealthSignature = "";
+                    lastSuspendHealthDate = "";
+                    AppEnvironment.WriteTrayLog("suspend health: resumed or no longer suspended");
+                    UpdateMenuState();
+                    UpdateTrayStatus();
+                }
+                return;
+            }
+            bool changed = !string.Equals(suspendHealthDetail, result.DetailText, StringComparison.Ordinal);
+            suspendHealthText = result.ShortText;
+            suspendHealthDetail = result.DetailText;
+            if (changed)
+            {
+                AppEnvironment.WriteTrayLog("suspend health: " + result.DetailText);
+                UpdateMenuState();
+                UpdateTrayStatus();
+            }
+            string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            if (notifyIcon != null && notifyIcon.Visible)
+            {
+                if (lastSuspendHealthSignature != result.Signature || lastSuspendHealthDate != today)
+                {
+                    lastSuspendHealthSignature = result.Signature;
+                    lastSuspendHealthDate = today;
+                    try { notifyIcon.ShowBalloonTip(8000, result.NotifyTitle, result.NotifyText, ToolTipIcon.Warning); }
+                    catch { }
+                }
+            }
         }
 
         public void ExitApplication()

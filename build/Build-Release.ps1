@@ -57,6 +57,16 @@ foreach ($file in @('install.ps1', 'uninstall.ps1', 'VERSION')) {
 foreach ($dir in @('src', 'scripts', 'resources')) {
     Copy-Item -LiteralPath (Join-Path $projectRoot $dir) -Destination (Join-Path $payloadRoot $dir) -Recurse -Force
 }
+# Release-only tooling stays in the repository and is never shipped in the user payload.
+foreach ($excluded in @('scripts\Publish-GitHub.ps1')) {
+    $excludedPath = Join-Path $payloadRoot $excluded
+    if (Test-Path -LiteralPath $excludedPath) {
+        Remove-Item -LiteralPath $excludedPath -Force
+    }
+    if (Test-Path -LiteralPath $excludedPath) {
+        throw "Failed to exclude release-only file from payload: $excluded"
+    }
+}
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($payloadRoot, $payloadZip, [IO.Compression.CompressionLevel]::Optimal, $false)
 

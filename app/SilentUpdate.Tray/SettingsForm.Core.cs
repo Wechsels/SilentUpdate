@@ -797,7 +797,7 @@ namespace SilentUpdateTray
         private bool IsAdminRepairNeeded()
         {
             if (ready || backend == null) return false;
-            try { return backend.NeedsAdminRepair; }
+            try { return backend.NeedsAdminRepairNonBlocking; }
             catch { return false; }
         }
 
@@ -865,6 +865,49 @@ namespace SilentUpdateTray
                 : "后台修复未完成：" + failure + " 可再次点击“授权修复后台”重试。";
             SetBusy(false, "");
             RefreshCurrent();
+        }
+
+        private static bool IsOrphanProcessActive(Data orphan)
+        {
+            if (orphan == null) return false;
+            int pid = JsonUtil.GetInt(orphan, "processId", 0);
+            if (pid <= 0) return false;
+            try
+            {
+                using (Process process = Process.GetProcessById(pid))
+                {
+                    if (process.HasExited) return false;
+                    DateTime startedUtc = DateTime.MinValue;
+                    bool hasStarted = false;
+                    try
+                    {
+                        startedUtc = process.StartTime.ToUniversalTime();
+                        hasStarted = true;
+                    }
+                    catch { }
+                    string expectedText = JsonUtil.GetString(orphan, "processStartTimeUtc", "");
+                    DateTime expectedUtc;
+                    if (!string.IsNullOrEmpty(expectedText) &&
+                        DateTime.TryParse(expectedText, CultureInfo.InvariantCulture,
+                            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out expectedUtc))
+                    {
+                        if (!hasStarted) return true;
+                        return Math.Abs((startedUtc - expectedUtc.ToUniversalTime()).TotalSeconds) <= 2.0;
+                    }
+                    string detectedText = JsonUtil.GetString(orphan, "detectedAtUtc", "");
+                    DateTime detectedUtc;
+                    if (hasStarted && !string.IsNullOrEmpty(detectedText) &&
+                        DateTime.TryParse(detectedText, CultureInfo.InvariantCulture,
+                            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out detectedUtc))
+                    {
+                        if (startedUtc > detectedUtc.ToUniversalTime().AddSeconds(30)) return false;
+                    }
+                    return true;
+                }
+            }
+            catch (ArgumentException) { return false; }
+            catch (InvalidOperationException) { return false; }
+            catch { return false; }
         }
 
         private static bool HasFreshHeartbeat(Data monitor, Data config)
@@ -1032,6 +1075,7 @@ namespace SilentUpdateTray
             var window = JsonUtil.GetDict(JsonUtil.GetDict(config, "schedule"), "window");
             var active = JsonUtil.GetDict(state, "activePackage");
             var orphan = JsonUtil.GetDict(state, "orphanProcess");
+            bool orphanActive = IsOrphanProcessActive(orphan);
             var reasons = JsonUtil.GetStringList(state, "lastPauseReasons");
             bool paused = IsPaused(control);
             bool reportedRunning = JsonUtil.GetBool(monitor, "running", false);
@@ -1067,7 +1111,8 @@ namespace SilentUpdateTray
                 text = until == "—" ? "手动恢复前，后台不会启动新的更新。" : "将在 " + until + " 自动恢复。";
             }
             if (active != null) { heading = "正在安装更新"; text = JsonUtil.GetString(active, "name", "") + "   " + JsonUtil.GetString(active, "toVersion", ""); }
-            if (orphan != null) { heading = "等待安装程序退出"; text = JsonUtil.GetString(orphan, "packageId", "") + " 已超时，后续更新暂缓。"; }
+            if (orphanActive) { heading = "等待安装程序退出"; text = JsonUtil.GetString(orphan, "packageId", "") + " 已超时，后续更新暂缓。"; }
+            else if (orphan != null) { heading = "安装程序已结束"; text = JsonUtil.GetString(orphan, "packageId", "") + " 的超时安装程序已结束，不再阻塞后续更新。"; }
             if (!ready)
             {
                 if (repairNeeded)
@@ -1423,6 +1468,7 @@ namespace SilentUpdateTray
         {
             if (string.IsNullOrWhiteSpace(raw)) return "";
             string text = raw.Trim();
+            if (text.StartsWith("reason.", StringComparison.OrdinalIgnoreCase)) text = text.Substring(7);
             string key = "reason." + text;
             string mapped = messages != null ? JsonUtil.GetString(messages, key, "") : "";
             if (!string.IsNullOrEmpty(mapped) && mapped != key) return mapped;
@@ -1459,6 +1505,42 @@ namespace SilentUpdateTray
                 case "winget_discovery_timeout": return "WinGet 检查超时";
                 case "winget_discovery_failed": return "WinGet 检查失败";
                 case "no_enabled_sources": return "没有启用的 WinGet 来源";
+                case "version_mismatch": return "安装后版本低于目标版本";
+                case "version_unverified": return "无法确认安装后版本，未判定更新成功";
+                case "version_not_changed": return "WinGet 报告成功，但安装后版本没有变化；安装程序可能需要手动完成或重启电脑";
+                case "version_unverified_stale_arp": return "WinGet 报告成功但 ARP 版本未变化；疑似 ARP 记录陈旧，需人工确认";
+                case "needs_manual_review": return "连续多次更新后版本仍未变化，已暂停自动重试，请人工确认软件状态";
+                case "unknown_id": return "未找到该软件 ID 对应的可更新候选";
+                case "source_mismatch": return "队列中的软件来源与本次检查结果不一致";
+                case "source_unverified": return "软件来源未通过验证或发现不完整，已跳过";
+                case "ambiguous_source": return "多个来源存在同名软件，无法确定唯一来源";
+                case "ambiguous_candidate": return "存在多个匹配的候选项，无法确定唯一目标";
+                case "downgrade_blocked": return "目标版本低于已安装版本，已拒绝降级";
+                case "version_downgrade": return "更新后版本低于更新前版本，疑似发生了降级";
+                case "version_unparseable": return "无法可靠解析版本号，未判定更新成功";
+                case "user_active": return "检测到用户键鼠活动";
+                case "idle_probe_failed": return "无法读取空闲时间";
+                case "retry_cooldown": return "失败项目处于重试冷却期";
+                case "daily_limit": return "今日完整更新已完成";
+                case "discovery_cooldown": return "更新源检查处于失败冷却期";
+                case "queue_due": return "存在到期的待处理项目";
+                case "discovery_partial_failure": return "部分软件源检查失败，结果可能不完整";
+                case "no_applicable_update": return "没有适用于此电脑的更新";
+                case "no_applicable_installer": return "清单中没有适用于此电脑的安装程序";
+                case "inspection_failed": return "无法读取安装包静默安装能力";
+                case "outside_window": return "当前时间不在允许的自动更新时段内";
+                case "batch_limit": return "已达到本轮批量更新数量上限";
+                case "not_included": return "该软件未包含在本次自动更新范围内";
+                case "not_eligible": return "该候选当前不满足更新条件";
+                case "invalid_candidate": return "候选信息无效，已跳过";
+                case "architecture_mismatch": return "安装包架构与当前电脑不匹配";
+                case "id_mismatch": return "安装包清单返回的 ID 与目标不一致";
+                case "publisher_mismatch": return "已安装软件的发布者与清单不一致";
+                case "publisher_missing": return "清单缺少发布者信息，无法确认软件身份";
+                case "signature_unverified": return "无法验证安装包签名，已跳过";
+                case "source_not_allowed": return "软件来源未被允许";
+                case "store_product_id_mismatch": return "Microsoft Store 产品 ID 与目标不一致";
+                case "store_signature_unverified": return "无法验证 Microsoft Store 应用身份";
                 default: return "其他安全或维护条件";
             }
         }
@@ -1561,6 +1643,10 @@ namespace SilentUpdateTray
                 else if (reasonCodes.Contains("installer_conflict"))
                     lines.Add("等 Windows 更新或其他安装程序结束后重试。");
             }
+            else if (lowerOutcome == "blocked" && failed > 0)
+            {
+                lines[0] = (selectedUpdate ? "升级结果：" : "维护结果：") + "部分项目失败，后续操作被安全检查拦截。";
+            }
 
             var skipped = new List<string>();
             int skippedTotal = 0;
@@ -1604,6 +1690,16 @@ namespace SilentUpdateTray
                     }
                     string entry = DisplayName(item, "软件") + " " + statusLabel;
                     string errorText = JsonUtil.GetString(item, "ErrorText", "").Trim();
+                    if (errorText.Length == 0) errorText = JsonUtil.GetString(item, "ReasonText", "").Trim();
+                    if (errorText.Length == 0)
+                    {
+                        string code = JsonUtil.GetString(item, "ReasonCode", "").Trim();
+                        if (code.Length == 0) code = JsonUtil.GetString(item, "ErrorCode", "").Trim();
+                        if (code.Length == 0) code = JsonUtil.GetString(item, "Reason", "").Trim();
+                        errorText = ReasonLabel(code);
+                    }
+                    if (errorText.Length == 0 && statusRaw.Trim().ToLowerInvariant() == "failed")
+                        errorText = "未返回明确原因";
                     if (errorText.Length > 0) entry += "：" + errorText;
                     itemParts.Add(entry);
                     shown++;
@@ -1649,13 +1745,16 @@ namespace SilentUpdateTray
             if (partialDiscovery && sourceParts.Count == 0) sourceParts.Add("部分来源未完成，结果可能不完整");
             if (sourceParts.Count > 0) lines.Add("来源检查：" + string.Join("；", sourceParts));
             string topError = JsonUtil.GetString(data, "ErrorText", "").Trim();
+            if (topError.Length == 0) topError = JsonUtil.GetString(data, "ReasonText", "").Trim();
             if (topError.Length > 0) lines.Add("错误：" + topError);
 
             feedback.Text = string.Join("\r\n", lines);
+            bool hasFailures = failed > 0;
             if ((lowerOutcome == "completed" || lowerOutcome == "no_updates" || lowerOutcome == "no_work") &&
-                !allSkipped && (result == null || result.Success))
+                !allSkipped && !hasFailures && (result == null || result.Success))
                 feedback.Color = Theme.Green;
-            else if (lowerOutcome == "partial_success" || lowerOutcome == "failed" || lowerOutcome == "discovery_failed")
+            else if (lowerOutcome == "partial_success" || lowerOutcome == "failed" ||
+                lowerOutcome == "discovery_failed" || hasFailures)
                 feedback.Color = Theme.Red;
             else
                 feedback.Color = Theme.Amber;

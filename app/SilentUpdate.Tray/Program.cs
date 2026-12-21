@@ -12,11 +12,23 @@ namespace SilentUpdateTray
         [STAThread]
         private static int Main(string[] args)
         {
-            AppEnvironment.Configure(args);
-            if (AppEnvironment.ElevatedApply)
+            ElevationHelper.CaptureStartupExeHash();
+            bool elevatedInvocation = false;
+            if (args != null)
             {
+                for (int i = 0; i < args.Length; i++)
+                {
+                    if (args[i] == ElevationHelper.ElevatedApplyArgument) { elevatedInvocation = true; break; }
+                }
+            }
+            if (elevatedInvocation)
+            {
+                if (ElevationHelper.HasForbiddenTestSurface(args)) return 1;
+                AppEnvironment.Configure(args);
+                if (!AppEnvironment.ElevatedApply) return 1;
                 return ElevationHelper.Run(args);
             }
+            AppEnvironment.Configure(args);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);

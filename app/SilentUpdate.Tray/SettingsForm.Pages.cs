@@ -259,6 +259,22 @@ namespace SilentUpdateTray
             return reason.Length == 0 ? "未满足更新条件" : reason;
         }
 
+        private string QueueItemErrorText(Data item)
+        {
+            if (item == null) return "";
+            string text = (JsonUtil.GetString(item, "LastErrorText", "") ?? "").Trim();
+            if (text.Length == 0) text = (JsonUtil.GetString(item, "ReasonText", "") ?? "").Trim();
+            if (text.Length == 0)
+            {
+                string code = (JsonUtil.GetString(item, "LastErrorCode", "") ?? "").Trim();
+                if (code.Length == 0) code = (JsonUtil.GetString(item, "ErrorCode", "") ?? "").Trim();
+                if (code.Length == 0) code = (JsonUtil.GetString(item, "ReasonCode", "") ?? "").Trim();
+                if (code.Length == 0) code = (JsonUtil.GetString(item, "Reason", "") ?? "").Trim();
+                text = ReasonLabel(code);
+            }
+            return text;
+        }
+
         private HashSet<string> ActiveCheckedKeys()
         {
             return showPreview ? previewChecked : queueChecked;
@@ -493,6 +509,7 @@ namespace SilentUpdateTray
                         else skipped++;
                     }
                     bool failed = string.Equals(JsonUtil.GetString(item, "Status", ""), "failed", StringComparison.OrdinalIgnoreCase);
+                    bool manualReview = string.Equals(JsonUtil.GetString(item, "Status", ""), "needs_manual_review", StringComparison.OrdinalIgnoreCase);
                     string status, reason;
                     if (showPreview)
                     {
@@ -533,11 +550,21 @@ namespace SilentUpdateTray
                             status = "无法升级";
                             reason = "队列中同一 ID 存在多项，无法按 ID 选择升级";
                         }
+                        else if (manualReview)
+                        {
+                            string manualLabel = (JsonUtil.GetString(messages, "queue.status.needs_manual_review", "") ?? "").Trim();
+                            status = "需人工确认";
+                            string lastError = QueueItemErrorText(item);
+                            reason = (manualLabel.Length > 0 ? manualLabel : "需人工确认，已暂停自动重试") +
+                                (lastError.Length > 0 ? " · " + lastError : "");
+                        }
                         else if (failed)
                         {
                             status = "待重试";
                             string next = LocalTime(item, "NextEligibleAtUtc");
                             reason = next == "—" ? "可立即重试" : "可立即重试 · 自动重试 " + next;
+                            string lastError = QueueItemErrorText(item);
+                            if (lastError.Length > 0) reason += " · 失败原因：" + lastError;
                         }
                         else
                         {
@@ -558,8 +585,8 @@ namespace SilentUpdateTray
                     row.Cells[0].ReadOnly = !selectable;
                     if (selectable)
                     {
-                        row.Cells[0].ToolTipText = !showPreview && failed
-                            ? "勾选后可按最新检查结果立即重试；仍会重新校验策略与来源。"
+                        row.Cells[0].ToolTipText = !showPreview && (failed || manualReview)
+                            ? (manualReview ? "勾选后可人工确认并立即重试；仍会重新校验策略与来源。" : "勾选后可按最新检查结果立即重试；仍会重新校验策略与来源。")
                             : "勾选后点击“升级选中项”立即升级此软件。";
                     }
                     else
@@ -569,7 +596,7 @@ namespace SilentUpdateTray
                     row.Cells[1].ToolTipText = rawId;
                     Color statusColor = showPreview
                         ? (eligibleFlag && validId && !duplicateId ? Theme.Green : Theme.Muted)
-                        : (!validId || duplicateId ? Theme.Muted : (failed ? Theme.Amber : Theme.Blue));
+                        : (!validId || duplicateId ? Theme.Muted : (failed || manualReview ? Theme.Amber : Theme.Blue));
                     row.Cells[4].Style.ForeColor = statusColor;
                     row.Cells[4].ToolTipText = status;
                     row.Cells[5].Style.ForeColor = selectable ? Theme.Ink : Theme.Muted;
@@ -810,7 +837,7 @@ namespace SilentUpdateTray
             return value.Substring(0, Math.Max(0, maxLength - 1)) + "…";
         }
 
-        private static string FormatUpdateProgressText(CliProgress progress)
+        private string FormatUpdateProgressText(CliProgress progress)
         {
             if (progress == null) return "";
             string position = progress.Index > 0 && progress.Total > 0
@@ -838,16 +865,25 @@ namespace SilentUpdateTray
                 case "package_end":
                     if (string.Equals(progress.Status, "success", StringComparison.OrdinalIgnoreCase))
                         return position + label + " 升级完成";
-                    string detail = (progress.ErrorText ?? "").Trim();
-                    if (detail.Length == 0) detail = (progress.ErrorCode ?? "").Trim();
+                    string detail = (progress.ReasonText ?? "").Trim();
+                    if (detail.Length == 0) detail = (progress.ErrorText ?? "").Trim();
+                    if (detail.Length == 0 && !string.IsNullOrWhiteSpace(progress.ErrorCode))
+                        detail = ReasonLabel(progress.ErrorCode);
                     if (detail.Length == 0) detail = "WinGet 未返回明确原因";
-                    return position + label + " 升级失败：" + TrimProgressDetail(detail, 90);
+                    string verificationNote = string.Equals(progress.Verification, "none", StringComparison.OrdinalIgnoreCase)
+                        ? "（未能核实安装后版本）" : "";
+                    int detailLimit = Math.Max(20, 90 - verificationNote.Length);
+                    return position + label + " 升级失败：" + TrimProgressDetail(detail, detailLimit) + verificationNote;
                 case "update_end":
-                    if (progress.Outcome == "completed") return "升级完成，正在整理结果…";
-                    if (progress.Outcome == "partial_success" || progress.Outcome == "failed" || progress.Outcome == "discovery_failed")
-                        return "升级未全部成功，正在整理结果…";
-                    if (progress.Outcome == "blocked") return "安全检查未通过，正在整理结果…";
+                    if (progress.Outcome == "completed")
+                        return progress.Success || progress.Failed == 0 ? "升级完成，正在整理结果…" : "升级未全部成功，正在整理结果…";
+                    if (progress.Outcome == "partial_success") return "升级部分失败，失败项目将保存待重试…";
+                    if (progress.Outcome == "failed" || progress.Outcome == "discovery_failed") return "升级失败，正在整理结果…";
+                    if (progress.Outcome == "blocked")
+                        return progress.Processed > 0 ? "安全检查拦截了后续升级，正在整理结果…" : "安全检查未通过，升级未开始…";
                     if (progress.Outcome == "paused" || progress.Outcome == "interrupted") return "升级已中断，正在整理结果…";
+                    if ((progress.Outcome == "no_updates" || progress.Outcome == "no_work") && progress.SkippedCount > 0)
+                        return "候选软件全部被跳过，正在整理结果…";
                     return "升级已结束，正在整理结果…";
                 default:
                     return "";

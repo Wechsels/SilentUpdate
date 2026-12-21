@@ -65,26 +65,34 @@ namespace SilentUpdateTray
             Toggle("safety.requireAcPower", "仅在接通电源时维护", "使用电池或无法确认电源状态时等待。");
             Toggle("safety.requireIdle", "仅在空闲时自动维护", "关闭后可能在使用电脑时启动更新。");
             Group("资源占用");
-            Resource("cpu", "CPU", 30);
+            Resource("cpu", "CPU", 50);
             Resource("disk", "磁盘", 80);
             Toggle("safety.memory.enabled", "检查可用内存", "可用内存低于下限时推迟更新。");
             Number("safety.memory.minimumAvailableMB", "可用内存下限（MB）", "", 2048, 0, 1048576);
             Group("网络检查");
             Toggle("safety.network.enabled", "检查网络", "在开始维护前确认软件源可以访问。");
-            ListField("safety.network.probeUrls", "探测地址", "每行一个 HTTPS 地址。");
+            ListField("safety.network.probeUrls", "探测地址", "每行一个 HTTPS 地址。", null,
+                new object[] { "https://cdn.winget.microsoft.com/cache/source.msix" });
             Number("safety.network.timeoutSeconds", "连接超时（秒）", "", 8, 1, 300);
             Group("计算与传输任务");
             string[] labels = { "计算任务", "文件传输" };
             string[] paths = { "compute", "transfer" };
+            object[][] processDefaults =
+            {
+                new object[] { "vasp", "vasp_std", "vasp_gam", "vasp_ncl", "lammps", "lmp", "g16", "g09", "orca", "cp2k", "pw.x", "cp.x" },
+                new object[] { "robocopy", "xcopy", "teracopy", "fastcopy", "rclone", "7z", "7zfm", "winscp", "filezilla", "syncthing", "dropbox", "onedrive", "rsync", "freefilesync" }
+            };
             for (int i = 0; i < paths.Length; i++)
             {
                 Toggle("safety." + paths[i] + ".enabled", "检测" + labels[i], "检测到对应进程时推迟维护。");
-                ListField("safety." + paths[i] + ".processNames", labels[i] + "进程", "每行一个进程名，省略 .exe。");
+                ListField("safety." + paths[i] + ".processNames", labels[i] + "进程", "每行一个进程名，省略 .exe。", null, processDefaults[i]);
             }
             Group("安装冲突");
             Toggle("safety.conflicts.enabled", "检测安装冲突", "检测到其他安装或更新进程时推迟维护。");
-            ListField("safety.conflicts.processNames", "冲突进程", "每行一个进程名，省略 .exe。");
-            ListField("safety.conflicts.serviceNames", "冲突服务", "每行一个 Windows 服务名称。");
+            ListField("safety.conflicts.processNames", "冲突进程", "每行一个进程名，省略 .exe。", null,
+                new object[] { "msiexec", "trustedinstaller", "tiworker", "wuauclt", "mousocoreworker", "usoshared", "officec2rclient", "setup", "installshield", "isbew64" });
+            ListField("safety.conflicts.serviceNames", "冲突服务", "每行一个 Windows 服务名称。", null,
+                new object[] { "msiserver", "wuauserv" });
             Toggle("safety.conflicts.detectWingetCommandLine", "检测其他 WinGet 安装", "检查是否已有安装或卸载命令在执行。");
 
             StartSheet(5);
@@ -94,18 +102,22 @@ namespace SilentUpdateTray
             Toggle("winget.skipUnknownScope", "跳过范围未知的软件", "无法判断用户或计算机范围时跳过。");
             Group("软件筛选");
             ListField("winget.includeIds", "仅更新这些 ID", "留空表示不限。每行一项，可使用 * 通配符。");
-            ListField("winget.excludeIds", "排除这些 ID", "排除优先。每行一项，例如 Vendor.*。");
-            ListField("winget.excludeNamePatterns", "排除名称或 ID", "每行一个正则表达式。");
+            ListField("winget.excludeIds", "排除这些 ID", "排除优先。每行一项，例如 Vendor.*。", null,
+                new object[] { "Microsoft.VCRedist.*", "Microsoft.DotNet.*", "Microsoft.WindowsAppRuntime.*", "Microsoft.EdgeWebView2Runtime", "Microsoft.EdgeUpdate", "Microsoft.WindowsUpdate.*", "*Driver*", "*Firmware*" });
+            ListField("winget.excludeNamePatterns", "排除名称或 ID", "每行一个正则表达式。", null,
+                new object[] { "(?i)\\b(driver|firmware|redistributable|system component|webview2 runtime)\\b" });
             Group("来源与安装器");
             ListField("winget.sources", "启用来源", "每行一个来源，如 winget、msstore。\n非 winget 来源需接受来源协议。",
-                "每行一个来源，例如 winget、msstore。非 winget 来源首次使用前请在 WinGet 中交互接受来源协议。");
+                "每行一个来源，例如 winget、msstore。非 winget 来源首次使用前请在 WinGet 中交互接受来源协议。",
+                new object[] { "winget" });
             ListField("winget.excludedSources", "排除来源", "启用 Microsoft Store 时删除 msstore，\n并在“启用来源”加入 msstore。",
                 "启用 Microsoft Store (msstore)：从本列表删除 msstore，并在“启用来源”加入 msstore。旧配置通常仍需从排除项移除 msstore。");
             LinkRow("Microsoft Store (msstore)", "旧配置请移除排除项并加入来源。",
                 "启用方式：旧配置请从“排除来源”移除 msstore，再在“启用来源”加入 msstore；首次使用非 winget 源需先在 WinGet 中交互接受来源协议。点击按钮会自动准备这两项（保存后生效）。",
                 "一键准备 msstore", EnableMsStore);
             Toggle("winget.skipUnsafeInstaller", "检查静默安装能力", "跳过无法确认能静默运行的安装器。");
-            ListField("winget.allowedSilentInstallerTypes", "静默安装器类型", "每行一个类型。");
+            ListField("winget.allowedSilentInstallerTypes", "静默安装器类型", "每行一个类型。", null,
+                new object[] { "msi", "wix", "burn", "inno", "nullsoft", "nsis", "msix", "msixbundle", "appx", "portable" });
             Group("中断处理");
             ListField("interruption.safeCancelPackageIds", "允许请求关闭的 ID", "默认留空。中断时仅请求正常关闭。");
             Group("超时与重试");
@@ -471,7 +483,18 @@ namespace SilentUpdateTray
                 decimal n = Convert.ToDecimal(value);
                 box.Minimum = Math.Min(min, n);
                 box.Maximum = Math.Max(max, n);
-                box.DecimalPlaces = n % 1 == 0 ? 0 : 2;
+                int places = 0;
+                try
+                {
+                    decimal scaled = n;
+                    while (places < 28 && scaled != decimal.Truncate(scaled))
+                    {
+                        scaled *= 10m;
+                        places++;
+                    }
+                }
+                catch (OverflowException) { places = 2; }
+                box.DecimalPlaces = places;
                 box.Value = n;
             }, Value = () => box.Value }, 121, 30);
         }
@@ -481,12 +504,12 @@ namespace SilentUpdateTray
             return text.Split('\n').Select(s => s.Trim()).Where(s => s.Length > 0).ToArray();
         }
 
-        private void ListField(string key, string label, string hint, string tooltip = null)
+        private void ListField(string key, string label, string hint, string tooltip = null, object[] fallback = null)
         {
             var box = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, AcceptsReturn = true,
                 BorderStyle = BorderStyle.FixedSingle, BackColor = Theme.InputAlt, ForeColor = Theme.Ink, Font = Theme.Face(14) };
             box.TextChanged += Changed;
-            Row(key, label, hint, new Field { Input = box, Default = new object[0],
+            Row(key, label, hint, new Field { Input = box, Default = fallback ?? new object[0],
                 Load = value => box.Lines = ((object[])value).Select(x => Convert.ToString(x)).ToArray(),
                 Value = () => Lines(box.Text) }, 454, 86, true, tooltip);
         }
@@ -578,6 +601,22 @@ namespace SilentUpdateTray
             LoadEditors();
         }
 
+        private Data ReadEffectiveConfig()
+        {
+            try
+            {
+                CliResult result = backend.RunCli("config --json", 10);
+                if (result == null || !result.Success) return null;
+                string text = (result.Output ?? "").Trim();
+                int start = text.IndexOf('{');
+                int end = text.LastIndexOf('}');
+                if (start < 0 || end <= start) return null;
+                Data data = JsonUtil.ParseObject(text.Substring(start, end - start + 1));
+                return data != null && data.Count > 0 ? data : null;
+            }
+            catch { return null; }
+        }
+
         private void LoadEditors()
         {
             loading = true;
@@ -587,11 +626,25 @@ namespace SilentUpdateTray
                 var source = File.ReadAllText(backend.Runtime.ConfigPath);
                 var config = JsonUtil.ParseObject(source);
                 if (config.Count == 0) throw new InvalidDataException("配置文件为空。");
+                bool hasMissing = false;
+                foreach (var pair in fields)
+                {
+                    if (pair.Key == "tray.autoStart" || pair.Key == "tray.hideTray") continue;
+                    object probe = config;
+                    foreach (var key in pair.Key.Split('.')) probe = JsonUtil.GetAny(probe as Data, key, null);
+                    if (probe == null) { hasMissing = true; break; }
+                }
+                Data effective = hasMissing ? ReadEffectiveConfig() : null;
                 foreach (var pair in fields)
                 {
                     var field = pair.Value;
                     object value = config;
                     foreach (var key in pair.Key.Split('.')) value = JsonUtil.GetAny(value as Data, key, null);
+                    if (value == null && effective != null)
+                    {
+                        value = effective;
+                        foreach (var key in pair.Key.Split('.')) value = JsonUtil.GetAny(value as Data, key, null);
+                    }
                     if (pair.Key == "tray.autoStart") value = traySettings.AutoStart;
                     if (pair.Key == "tray.hideTray") value = traySettings.HideTray;
                     field.Load(value ?? field.Default);

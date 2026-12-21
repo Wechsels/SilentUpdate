@@ -67,23 +67,52 @@ function Wait-TestMonitorState {
     return $false
 }
 
+function ConvertTo-QuotedArgument {
+    param([string]$Value)
+    if ($null -eq $Value) { $Value = '' }
+    $escaped = ($Value -replace '(\\*)"', '$1$1\"')
+    $escaped = $escaped -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
+function Stop-ProcessForTest {
+    param([Diagnostics.Process]$Process)
+    if ($null -eq $Process) { return }
+    $pidValue = 0
+    try { $pidValue = [int]$Process.Id } catch { return }
+    if ($pidValue -le 0) { return }
+    try {
+        if (-not $Process.HasExited) {
+            $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+            if (Test-Path -LiteralPath $taskkill -PathType Leaf) {
+                & $taskkill /PID $pidValue /T /F 2>&1 | Out-Null
+            }
+            try { $Process.Kill() } catch { }
+        }
+    }
+    catch { }
+    try { [void]$Process.WaitForExit(5000) } catch { }
+}
+
 function Invoke-ProcessWithTimeout {
     param(
         [string]$FilePath,
         [string[]]$Arguments,
         [int]$TimeoutMilliseconds
     )
-    $quoted = @($Arguments | ForEach-Object { '"' + $_ + '"' })
+    $quoted = @($Arguments | ForEach-Object { ConvertTo-QuotedArgument ([string]$_) })
     $started = Start-Process -FilePath $FilePath -ArgumentList $quoted -PassThru
     $exited = Wait-ProcessExit -Process $started -TimeoutMilliseconds $TimeoutMilliseconds
     $exitCode = $null
     if ($exited) {
         try { $started.Refresh(); $exitCode = $started.ExitCode } catch { }
+        return [pscustomobject]@{ Exited = $true; ExitCode = $exitCode; Process = $started; Detail = "pid $($started.Id)" }
     }
-    if (-not $exited) {
-        return [pscustomobject]@{ Exited = $false; ExitCode = $null; Process = $started }
-    }
-    return [pscustomobject]@{ Exited = $true; ExitCode = $exitCode; Process = $started }
+    $pidValue = 0
+    try { $pidValue = [int]$started.Id } catch { }
+    Stop-ProcessForTest -Process $started
+    Write-Host "[timeout] pid $pidValue did not exit within $TimeoutMilliseconds ms and was terminated: $FilePath"
+    return [pscustomobject]@{ Exited = $false; ExitCode = $null; Process = $started; Detail = "timed out after $TimeoutMilliseconds ms (pid $pidValue; killed)" }
 }
 
 try {
@@ -144,8 +173,41 @@ try {
     Add-Result 'targeted MOTW cleanup only touches explicit target' ($targetWasMarked -and $cleanup.WasMarked -and $targetIsClean -and $otherStillMarked -and $outsideRejected) "targetClean=$targetIsClean otherStillMarked=$otherStillMarked outsideRejected=$outsideRejected"
 
     $exeItem = Get-Item -LiteralPath $exe
-    Add-Result 'small executable' ($exeItem.Length -lt 500KB -and $exeItem.Length -gt 50KB) "size=$($exeItem.Length)"
+    # 500KB was the initial packaging guard. Reviewed security hardening added real code
+    # across the private scripts, while release-only scripts\Publish-GitHub.ps1 is now
+    # excluded from the payload. Baseline on 2026-12-22 is 519680 bytes (507.5KB), so
+    # allow 600KB (~16% headroom) and keep the lower bound to catch packaging anomalies.
+    Add-Result 'small executable' ($exeItem.Length -lt 600KB -and $exeItem.Length -gt 50KB) "size=$($exeItem.Length)"
     Add-Result 'release archive and checksums' ((Test-Path -LiteralPath $zip) -and (Test-Path -LiteralPath $checksums)) "zip=$([math]::Round((Get-Item -LiteralPath $zip).Length / 1KB))KB"
+
+    # Embedded payload content: release tooling must stay out while runtime files remain.
+    $payloadInspect = Join-Path $artifactBase 'payload-inspect.exe'
+    Copy-Item -LiteralPath $exe -Destination $payloadInspect -Force
+    $payloadEntries = @()
+    $payloadStream = $null
+    $payloadArchive = $null
+    $payloadBuffer = $null
+    try {
+        Add-Type -AssemblyName System.IO.Compression
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $payloadAssembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($payloadInspect))
+        $payloadStream = $payloadAssembly.GetManifestResourceStream('SilentUpdate.Payload.zip')
+        $payloadBuffer = New-Object IO.MemoryStream
+        $payloadStream.CopyTo($payloadBuffer)
+        $payloadBuffer.Position = 0
+        $payloadArchive = New-Object IO.Compression.ZipArchive($payloadBuffer, [IO.Compression.ZipArchiveMode]::Read)
+        $payloadEntries = @($payloadArchive.Entries | ForEach-Object { $_.FullName.Replace('\', '/').TrimStart('/') })
+    }
+    finally {
+        if ($null -ne $payloadArchive) { $payloadArchive.Dispose() }
+        if ($null -ne $payloadStream) { $payloadStream.Dispose() }
+        if ($null -ne $payloadBuffer) { $payloadBuffer.Dispose() }
+    }
+    $payloadRequired = @('install.ps1', 'uninstall.ps1', 'VERSION', 'scripts/silentupdate.ps1', 'scripts/monitor.ps1', 'scripts/set-monitor.ps1', 'scripts/validate-config.ps1', 'scripts/start-hidden.vbs', 'src/SilentUpdate/SilentUpdate.psd1', 'resources/messages.json')
+    $payloadForbidden = @('scripts/Publish-GitHub.ps1')
+    $missingPayload = @($payloadRequired | Where-Object { $_ -notin $payloadEntries })
+    $leakedPayload = @($payloadForbidden | Where-Object { $_ -in $payloadEntries })
+    Add-Result 'payload contents exclude release tooling' ($missingPayload.Count -eq 0 -and $leakedPayload.Count -eq 0) "entries=$($payloadEntries.Count) missing=$($missingPayload -join ',') leaked=$($leakedPayload -join ',')"
 
     $hashOk = $true
     $expectedNames = @('SilentUpdate.exe', (Split-Path $zip -Leaf))
@@ -606,6 +668,15 @@ finally {
         if (Test-Path -LiteralPath $noInstanceRoot) {
             Remove-Item -LiteralPath $noInstanceRoot -Recurse -Force -ErrorAction SilentlyContinue
         }
+    }
+
+    Write-Host "Running suspend marker expiry regression..."
+    try {
+        & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Test-SuspendExpiry.ps1')
+        Add-Result 'suspend marker expiry regression' ($LASTEXITCODE -eq 0) "exit code $LASTEXITCODE"
+    }
+    catch {
+        Add-Result 'suspend marker expiry regression' $false $_.Exception.Message
     }
 
     if (-not $SkipBackendTests) {

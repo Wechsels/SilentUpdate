@@ -1,3 +1,12 @@
+function Test-SUUsingRealSchedulerCmdlets {
+    try {
+        $command = Get-Command -Name 'Register-ScheduledTask' -ErrorAction SilentlyContinue
+        if ($null -eq $command) { return $false }
+        return ([string]$command.ModuleName -eq 'ScheduledTasks')
+    }
+    catch { return $false }
+}
+
 function Register-SUMonitorTask {
     param(
         [Parameter(Mandatory = $true)][string]$RuntimeRoot,
@@ -10,6 +19,11 @@ function Register-SUMonitorTask {
     $vbs = Join-Path (Join-Path $root 'scripts') 'start-hidden.vbs'
     if (-not (Test-Path -LiteralPath $vbs)) {
         throw "Hidden launcher not found: $vbs"
+    }
+    if (Test-SUAdminModeEnabled -Config $Config) {
+        if (Test-SUUsingRealSchedulerCmdlets) {
+            Assert-SUAdminProtectedRuntimeForHighestTask -RuntimeRoot $root
+        }
     }
     $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
     $action = New-ScheduledTaskAction -Execute $wscript -Argument "//B //Nologo `"$vbs`""

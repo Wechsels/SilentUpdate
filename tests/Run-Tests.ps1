@@ -79,7 +79,8 @@ function Get-ChildPSModulePath {
 function Invoke-IsolatedPowerShell {
     param(
         [Parameter(Mandatory = $true)][string]$ScriptPath,
-        [string[]]$Arguments = @()
+        [string[]]$Arguments = @(),
+        [int]$TimeoutMilliseconds = 120000
     )
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $items = New-Object 'System.Collections.Generic.List[string]'
@@ -93,7 +94,22 @@ function Invoke-IsolatedPowerShell {
     $originalModulePath = $env:PSModulePath
     try {
         $env:PSModulePath = Get-ChildPSModulePath -Current $originalModulePath
-        $process = Start-Process -FilePath $ps -WindowStyle Hidden -PassThru -Wait -ArgumentList $items.ToArray()
+        $process = Start-Process -FilePath $ps -WindowStyle Hidden -PassThru -ArgumentList $items.ToArray()
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $process.HasExited -and $watch.ElapsedMilliseconds -lt $TimeoutMilliseconds) {
+            Start-Sleep -Milliseconds 100
+        }
+        if (-not $process.HasExited) {
+            try {
+                $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+                if (Test-Path -LiteralPath $taskkill -PathType Leaf) {
+                    & $taskkill /PID ([int]$process.Id) /T /F 2>&1 | Out-Null
+                }
+                if (-not $process.HasExited) { $process.Kill() }
+            }
+            catch { }
+            throw ("Isolated PowerShell timed out after $TimeoutMilliseconds ms: " + $ScriptPath)
+        }
         return $process.ExitCode
     }
     finally {
@@ -291,9 +307,9 @@ Invoke-Test 'Failure isolation, continuation and bounded retries' {
     Write-SUJsonAtomic -Path (Get-SUPath 'config') -Object $config
     $now = Get-SUNowUtcString
     $queue = @(
-        [pscustomobject]@{ Id='A'; Name='App A'; Source='winget'; FromVersion='1'; ToVersion='2'; Status='pending'; AttemptsToday=0; AttemptDate=$null; TotalAttempts=0; NextEligibleAtUtc=$now },
-        [pscustomobject]@{ Id='B'; Name='App B'; Source='winget'; FromVersion='1'; ToVersion='2'; Status='pending'; AttemptsToday=0; AttemptDate=$null; TotalAttempts=0; NextEligibleAtUtc=$now },
-        [pscustomobject]@{ Id='C'; Name='App C'; Source='winget'; FromVersion='1'; ToVersion='2'; Status='pending'; AttemptsToday=0; AttemptDate=$null; TotalAttempts=0; NextEligibleAtUtc=$now }
+        [pscustomobject]@{ Id='A'; Name='App A'; Source='winget'; FromVersion='1'; ToVersion='2'; Scope='User'; Status='pending'; AttemptsToday=0; AttemptDate=$null; TotalAttempts=0; NextEligibleAtUtc=$now },
+        [pscustomobject]@{ Id='B'; Name='App B'; Source='winget'; FromVersion='1'; ToVersion='2'; Scope='User'; Status='pending'; AttemptsToday=0; AttemptDate=$null; TotalAttempts=0; NextEligibleAtUtc=$now },
+        [pscustomobject]@{ Id='C'; Name='App C'; Source='winget'; FromVersion='1'; ToVersion='2'; Scope='User'; Status='pending'; AttemptsToday=0; AttemptDate=$null; TotalAttempts=0; NextEligibleAtUtc=$now }
     )
     $context = @{ Launched = (New-Object 'System.Collections.Generic.List[string]'); Mode = 'first' }
     $hooks = @{
@@ -314,6 +330,7 @@ Invoke-Test 'Failure isolation, continuation and bounded retries' {
     }
     $first = Invoke-SUQueue -Config $config -Queue $queue -RunId 'run-one' -Trigger 'test' -Manual -Hooks $hooks
     Assert-True ($first.Processed -eq 3 -and $first.Succeeded -eq 1 -and $first.Failed -eq 2) 'Failure isolation counts are wrong.'
+    Assert-True ($first.Outcome -eq 'partial_success' -and $first.Reason -eq 'winget_failed') 'Failure isolation should report partial_success with the first failure reason.'
     Assert-True (($context.Launched -join ',') -eq 'A,B,C') 'All three packages should be attempted.'
     Assert-True (@($first.Queue).Count -eq 2) 'Failed packages should remain queued.'
     Assert-True (@(Read-SUHistory).entries.Count -eq 3) 'Each attempted package should be recorded in history.'
@@ -345,9 +362,9 @@ Invoke-Test 'User activity stops new packages and next idle window resumes remai
     $config = Read-SUConfig
     $now = Get-SUNowUtcString
     $queue = @(
-        [pscustomobject]@{ Id='A'; Name='App A'; Source='winget'; FromVersion='1'; ToVersion='2'; Status='pending'; AttemptsToday=0; AttemptDate=$null; TotalAttempts=0; NextEligibleAtUtc=$now },
-        [pscustomobject]@{ Id='B'; Name='App B'; Source='winget'; FromVersion='1'; ToVersion='2'; Status='pending'; AttemptsToday=0; AttemptDate=$null; TotalAttempts=0; NextEligibleAtUtc=$now },
-        [pscustomobject]@{ Id='C'; Name='App C'; Source='winget'; FromVersion='1'; ToVersion='2'; Status='pending'; AttemptsToday=0; AttemptDate=$null; TotalAttempts=0; NextEligibleAtUtc=$now }
+        [pscustomobject]@{ Id='A'; Name='App A'; Source='winget'; FromVersion='1'; ToVersion='2'; Scope='User'; Status='pending'; AttemptsToday=0; AttemptDate=$null; TotalAttempts=0; NextEligibleAtUtc=$now },
+        [pscustomobject]@{ Id='B'; Name='App B'; Source='winget'; FromVersion='1'; ToVersion='2'; Scope='User'; Status='pending'; AttemptsToday=0; AttemptDate=$null; TotalAttempts=0; NextEligibleAtUtc=$now },
+        [pscustomobject]@{ Id='C'; Name='App C'; Source='winget'; FromVersion='1'; ToVersion='2'; Scope='User'; Status='pending'; AttemptsToday=0; AttemptDate=$null; TotalAttempts=0; NextEligibleAtUtc=$now }
     )
     $context = @{ Active = $false; Launched = (New-Object 'System.Collections.Generic.List[string]'); Finished = (New-Object 'System.Collections.Generic.List[string]') }
     $hooks = @{
@@ -644,7 +661,7 @@ else {
     Write-Host '[SKIP] Scheduled task integration tests (isolated environment skips task creation, autostart registry and task-run checks)'
 }
 
-foreach ($suite in 'Policy','Cli','Winget','WingetSources','ElevationPassThrough','Upgrade','Validator','IntegrationManual') {
+foreach ($suite in 'Policy','Cli','Winget','WingetSources','ElevationPassThrough','ElevationSecurity','Upgrade','Validator','IntegrationManual','MonitorFallback','Hardening','ProcessRunner','SuspendExpiry') {
     Invoke-Test "$suite regression tests" {
         $hadModulePath = Test-Path Env:\PSModulePath
         $originalModulePath = $env:PSModulePath

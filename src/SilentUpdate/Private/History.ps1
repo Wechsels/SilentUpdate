@@ -62,8 +62,29 @@ function Read-SUHistory {
     }
     try {
         $history = Read-SUJsonFile -Path $path
-        if ($null -eq $history.PSObject.Properties['entries'] -or $null -eq $history.entries) {
+        if ($null -eq $history -or $history -isnot [System.Management.Automation.PSCustomObject]) {
+            try { Write-SULog -Event 'history_root_invalid_type' -Level 'WARN' -Message 'History root was not a JSON object; using defaults.' } catch { }
+            return (Get-SUDefaultHistory)
+        }
+        $entriesProp = $history.PSObject.Properties['entries']
+        if ($null -eq $entriesProp -or $null -eq $entriesProp.Value) {
             $history | Add-Member -NotePropertyName entries -NotePropertyValue @() -Force
+        }
+        elseif (($entriesProp.Value -is [System.Collections.IList]) -and -not ($entriesProp.Value -is [string])) {
+            $validEntries = New-Object 'System.Collections.Generic.List[object]'
+            foreach ($entry in @($entriesProp.Value)) {
+                if ($null -ne $entry -and $entry -is [System.Management.Automation.PSCustomObject]) {
+                    $validEntries.Add($entry)
+                }
+            }
+            if ($validEntries.Count -ne @($entriesProp.Value).Count) {
+                try { Write-SULog -Event 'history_entries_invalid_type' -Level 'WARN' -Message 'History contained non-object entries; they were discarded.' } catch { }
+            }
+            $history.entries = @($validEntries.ToArray())
+        }
+        else {
+            try { Write-SULog -Event 'history_entries_invalid_type' -Level 'WARN' -Message 'History entries was not an array; using an empty list.' } catch { }
+            $history.entries = @()
         }
         $history.entries = @(Compress-SUHistoryEntries -Entries @($history.entries))
         return $history
@@ -96,8 +117,18 @@ function Add-SUHistoryEntry {
             try { $Config = Read-SUConfig } catch { $Config = $null }
         }
         $maxEntries = 1000
-        if ($null -ne $Config -and $null -ne $Config.history) {
-            $maxEntries = [int]$Config.history.maxEntries
+        if ($null -ne $Config -and $Config -is [System.Management.Automation.PSCustomObject]) {
+            $historyProp = $Config.PSObject.Properties['history']
+            if ($null -ne $historyProp -and $historyProp.Value -is [System.Management.Automation.PSCustomObject]) {
+                $maxProp = $historyProp.Value.PSObject.Properties['maxEntries']
+                if ($null -ne $maxProp -and (Test-SUConfigIntegerValue -Value $maxProp.Value)) {
+                    $configuredMax = [int]$maxProp.Value
+                    if ($configuredMax -ge 1 -and $configuredMax -le 100000) { $maxEntries = $configuredMax }
+                    else {
+                        try { Write-SULog -Event 'history_max_entries_invalid' -Level 'WARN' -Config $Config -Data @{ maxEntries = $maxProp.Value } } catch { }
+                    }
+                }
+            }
         }
         $list = New-Object 'System.Collections.Generic.List[object]'
         foreach ($existing in @($history.entries)) {

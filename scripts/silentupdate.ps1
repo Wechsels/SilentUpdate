@@ -28,6 +28,25 @@ if ([string]::IsNullOrWhiteSpace($Command) -or $Command -ieq 'help') {
 }
 
 $root = Split-Path -Parent $PSScriptRoot
+# Fast path for read-only help/version output: avoids importing the full module (about 1.5-2 s saved).
+$fastCommand = ([string]$Command).Trim().ToLowerInvariant()
+if (@('help', '--help', '-help', '-h', '/?', 'version', '--version') -contains $fastCommand) {
+    $fastCandidates = @(
+        (Join-Path $root 'modules\SilentUpdate\Private\Cli.ps1'),
+        (Join-Path $root 'src\SilentUpdate\Private\Cli.ps1')
+    )
+    foreach ($fastCandidate in $fastCandidates) {
+        if (Test-Path -LiteralPath $fastCandidate -PathType Leaf) {
+            try {
+                . $fastCandidate
+                $fastExitCode = Invoke-SUFastCli -RootPath $root -Name $Command -Arguments @($CommandArguments)
+                if ($null -ne $fastExitCode) { exit ([int]$fastExitCode) }
+            }
+            catch { }
+            break
+        }
+    }
+}
 $modulePath = Join-Path $root 'modules\SilentUpdate\SilentUpdate.psd1'
 if (-not (Test-Path -LiteralPath $modulePath)) {
     $sourceModulePath = Join-Path $root 'src\SilentUpdate\SilentUpdate.psd1'

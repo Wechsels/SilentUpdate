@@ -145,6 +145,9 @@ try {
     $wrongTypePath = Join-Path $candidateDir 'wrong type.json'
     $msstorePath = Join-Path $candidateDir 'msstore enabled.json'
     $legacySourcesPath = Join-Path $candidateDir 'legacy sources only.json'
+    $legacyNewFieldsPath = Join-Path $candidateDir 'legacy new fields.json'
+    $newFieldsValidPath = Join-Path $candidateDir 'new fields valid.json'
+    $newFieldsInvalidPath = Join-Path $candidateDir 'new fields invalid.json'
     $badSourcesPath = Join-Path $candidateDir 'blank source.json'
     $badExcludedPath = Join-Path $candidateDir 'bad excluded sources.json'
     Write-Utf8File -Path $validPath -Text $defaultJson
@@ -160,6 +163,10 @@ try {
     Write-Utf8File -Path $wrongTypePath -Text '{"schemaVersion":1,"monitor":{"intervalSeconds":"not-a-number"}}'
     Write-Utf8File -Path $msstorePath -Text '{"winget":{"sources":["winget","msstore"],"excludedSources":[]}}'
     Write-Utf8File -Path $legacySourcesPath -Text '{"winget":{"sources":["winget","msstore"]}}'
+    Write-Utf8File -Path $legacyNewFieldsPath -Text '{"schemaVersion":1,"monitor":{"intervalSeconds":60},"safety":{"transfer":{"enabled":true,"processNames":["robocopy"]},"conflicts":{"enabled":true,"processNames":["msiexec"],"serviceNames":["msiexec","wuauserv"],"detectWingetCommandLine":true}}}'
+    Write-Utf8File -Path $newFieldsValidPath -Text '{"schemaVersion":1,"monitor":{"maxDeferralHours":0},"safety":{"transfer":{"blockResidentSyncClients":true},"conflicts":{"wuauservRequiresActiveInstall":false}}}'
+    Write-Utf8File -Path $newFieldsInvalidPath -Text '{"schemaVersion":1,"monitor":{"maxDeferralHours":-1},"safety":{"transfer":{"blockResidentSyncClients":"yes"},"conflicts":{"wuauservRequiresActiveInstall":1}}}'
+    $badSourcesPath = Join-Path $candidateDir 'blank source.json'
     Write-Utf8File -Path $badSourcesPath -Text '{"winget":{"sources":["winget"," "]}}'
     Write-Utf8File -Path $badExcludedPath -Text '{"winget":{"excludedSources":"msstore"}}'
     $validHash = Get-FileHashHex -Path $validPath
@@ -193,6 +200,27 @@ try {
     Assert-True ($result.ExitCode -eq 0) "Legacy sources-only configuration should validate. Exit=$($result.ExitCode) Err=$($result.StdErr)"
     Assert-AsciiOnly -Text ($result.StdOut + $result.StdErr) -Label 'legacy sources output'
     Write-Host '[PASS] legacy sources-only configuration validates after default merge'
+
+    $legacyNewFieldsHash = Get-FileHashHex -Path $legacyNewFieldsPath
+    $result = Invoke-ValidationScript -ScriptPath $deployedScript -CandidatePath $legacyNewFieldsPath
+    Assert-True ($result.ExitCode -eq 0) "Legacy config without new safety fields should validate. Exit=$($result.ExitCode) Err=$($result.StdErr)"
+    Assert-AsciiOnly -Text ($result.StdOut + $result.StdErr) -Label 'legacy new fields output'
+    Assert-True ((Get-FileHashHex -Path $legacyNewFieldsPath) -eq $legacyNewFieldsHash) 'Legacy new-fields candidate was modified by validation.'
+    Write-Host '[PASS] legacy config without maxDeferralHours and safety fields validates after default merge'
+
+    $result = Invoke-ValidationScript -ScriptPath $deployedScript -CandidatePath $newFieldsValidPath
+    Assert-True ($result.ExitCode -eq 0) "Explicit new field values should validate. Exit=$($result.ExitCode) Err=$($result.StdErr)"
+    Assert-AsciiOnly -Text ($result.StdOut + $result.StdErr) -Label 'new fields valid output'
+    Write-Host '[PASS] explicit new monitor/safety field values validate'
+
+    $result = Invoke-ValidationScript -ScriptPath $deployedScript -CandidatePath $newFieldsInvalidPath
+    Assert-True ($result.ExitCode -ne 0) 'Invalid new field values must fail validation.'
+    Assert-True ($result.StdErr -match 'monitor\.maxDeferralHours must be >= 0') 'Negative maxDeferralHours should fail with range error.'
+    Assert-True ($result.StdErr -match 'safety\.transfer\.blockResidentSyncClients has an invalid value or data type') 'Non-boolean blockResidentSyncClients should fail.'
+    Assert-True ($result.StdErr -match 'safety\.conflicts\.wuauservRequiresActiveInstall has an invalid value or data type') 'Non-boolean wuauservRequiresActiveInstall should fail.'
+    Assert-AsciiOnly -Text ($result.StdOut + $result.StdErr) -Label 'new fields invalid output'
+    Assert-PathIndependent -Text ($result.StdOut + $result.StdErr) -Label 'new fields invalid output'
+    Write-Host '[PASS] invalid new monitor/safety field values fail with field-specific errors'
 
     $result = Invoke-ValidationScript -ScriptPath $deployedScript -CandidatePath $badSourcesPath
     Assert-True ($result.ExitCode -ne 0) 'Blank source entry must fail validation.'

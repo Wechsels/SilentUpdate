@@ -174,8 +174,8 @@ function Get-SUUpgradePlan {
     }
 }
 '@
-        $mockPath = Join-Path $runtime 'modules\SilentUpdate\Private\ZzCliTestMock.ps1'
-        [IO.File]::WriteAllText($mockPath, $mockScript, $script:Utf8NoBom)
+        $mockTarget = Join-Path $runtime 'modules\SilentUpdate\Private\Winget.ps1'
+        [IO.File]::AppendAllText($mockTarget, "`r`n" + $mockScript + "`r`n", $script:Utf8NoBom)
     }
     return $runtime
 }
@@ -328,8 +328,8 @@ function Invoke-SUPackageUpdate {
     }
 }
 '@
-        $mockPath = Join-Path $runtime 'modules\SilentUpdate\Private\ZzUpdateTestMock.ps1'
-        [IO.File]::WriteAllText($mockPath, $mockScript, $script:Utf8NoBom)
+        $mockTarget = Join-Path $runtime 'modules\SilentUpdate\Private\Winget.ps1'
+        [IO.File]::AppendAllText($mockTarget, "`r`n" + $mockScript + "`r`n", $script:Utf8NoBom)
     return $runtime
 }
 
@@ -476,6 +476,22 @@ try {
         Assert-True ($version.StdOut.Trim() -eq $expectedVersionText) "version mismatch: [$($version.StdOut.Trim())] expected [$expectedVersionText]."
         $versionFlag = Invoke-Cli -Runtime $runtime -Arguments @('--version')
         Assert-True ($versionFlag.ExitCode -eq 0 -and $versionFlag.StdOut.Trim() -eq $expectedVersionText) '--version mismatch.'
+    }
+
+    Invoke-Test 'messages.json covers verification and downgrade reason codes' {
+        $reasonCodes = @(
+            'architecture_mismatch', 'id_mismatch', 'publisher_mismatch', 'publisher_missing',
+            'signature_unverified', 'source_not_allowed', 'store_product_id_mismatch',
+            'store_signature_unverified', 'version_mismatch', 'version_unverified',
+            'downgrade_blocked', 'version_downgrade', 'version_unparseable',
+            'version_unverified_stale_arp', 'needs_manual_review', 'unknown_id',
+            'source_mismatch', 'source_unverified', 'ambiguous_source', 'ambiguous_candidate'
+        )
+        foreach ($code in $reasonCodes) {
+            $text = Get-MessageText -Messages $messages -Key ("reason." + $code)
+            Assert-True (-not [string]::IsNullOrWhiteSpace($text)) ("Missing Chinese reason text for reason." + $code)
+            Assert-True ($text.Trim() -ne $code) ("Reason text for reason." + $code + " should not fall back to raw code.")
+        }
     }
 
     Invoke-Test 'pause without minutes is indefinite and pause --minutes writes ISO UTC deadline' {
@@ -1407,11 +1423,32 @@ try {
         $events = @($progress.StdErr -split "`r?`n" | Where-Object { $_.StartsWith('SU-PROGRESS ') } | ForEach-Object { $_.Substring(12) | ConvertFrom-Json })
         Assert-True (@($events | Where-Object { $_.event -eq 'update_start' -and [int]$_.total -eq 1 }).Count -eq 1) 'update_start progress event missing.'
         $endEvent = @($events | Where-Object { $_.event -eq 'update_end' })[0]
-        Assert-True ($null -ne $endEvent -and [string]$endEvent.outcome -eq 'completed' -and [int]$endEvent.processed -eq 1) 'update_end progress event missing counts.'
+        Assert-True ($null -ne $endEvent -and [string]$endEvent.outcome -eq 'completed' -and [int]$endEvent.processed -eq 1 -and [bool]$endEvent.success) 'update_end progress event missing counts or success flag.'
         $plainRuntime = New-UpdateRuntime -Name 'update-progress-off'
         $plain = Invoke-Cli -Runtime $plainRuntime -Arguments @('update', '--id', 'Mock.One', '--json')
         Assert-True ($plain.ExitCode -eq 0 -and $plain.StdErr.Trim().Length -eq 0) "Without --progress stderr must stay empty: $($plain.StdErr)"
         $null = ConvertFrom-BareJson -Text $plain.StdOut -Label 'update --json without progress'
+    }
+
+    Invoke-Test 'update --json reports all-filtered queue as visible no_updates with exit 1' {
+        $filteredRuntime = New-UpdateRuntime -Name 'update-all-filtered-queue'
+        $today = Get-Date -Format 'yyyy-MM-dd'
+        $future = [DateTime]::UtcNow.AddHours(2).ToString('o')
+        $excluded = New-CliQueueItem -Id 'Microsoft.VCRedist.2015+.x64' -Name 'VCRedist'
+        Write-JsonFile -Path (Join-Path $filteredRuntime 'state.json') -Object ([pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @($excluded); lastFullRunDate = $today; nextDiscoveryAtUtc = $future
+        })
+        $filteredResult = Invoke-Cli -Runtime $filteredRuntime -Arguments @('update', '--json')
+        Assert-True ($filteredResult.ExitCode -eq 1) "All-filtered queue update should exit 1, got $($filteredResult.ExitCode): $($filteredResult.StdErr)"
+        $filteredResponse = ConvertFrom-BareJson -Text $filteredResult.StdOut -Label 'update --json all filtered queue'
+        Assert-True ([string]$filteredResponse.Outcome -eq 'no_updates' -and -not [bool]$filteredResponse.Success) "All-filtered queue must not report completed success, got $($filteredResponse.Outcome)/$($filteredResponse.Success)."
+        Assert-True ([int]$filteredResponse.Processed -eq 0 -and [int]$filteredResponse.SkippedCount -eq 1 -and [bool]$filteredResponse.AllSkipped) 'All-filtered queue skip visibility mismatch.'
+        Assert-True ([string]@($filteredResponse.Skipped)[0].ReasonCode -eq 'excluded_id') 'All-filtered queue skipped reason mismatch.'
+        Assert-True (@($filteredResponse.Reasons) -contains 'excluded_id') 'All-filtered queue reasons missing excluded_id.'
+        $stateAfter = Read-JsonFileForTest -Path (Join-Path $filteredRuntime 'state.json')
+        Assert-True (@($stateAfter.queue).Count -eq 0) 'Filtered queue item should be removed after being reported as skipped.'
     }
 }
 catch {

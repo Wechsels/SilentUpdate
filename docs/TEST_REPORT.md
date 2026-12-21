@@ -53,6 +53,27 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Release-Test
 - 真实窗口截图无红叉：对 25 张 UI QA 截图与 10 张 UI smoke 截图做纯红错误标记像素扫描（`R>=230, G<=60, B<=60`）均为 0；修复前暗色截图中每张 3634 个的错误标记像素在修复后为 0。
 - 上述 UI 验证全部在隔离测试根目录中，使用 fixture 与模拟 CLI，未执行未授权实装，未触发真实 UAC 或安装，未改动本机配置、自启注册表或计划任务，也不构成固定性能承诺。
 
+## 2.2.1 之后的安全加固与稳定性修复覆盖范围
+
+以下套件覆盖 2.2.1 之后的一批硬化与收尾修复，均使用隔离目录、编译替身、模拟结果或 mock 覆盖，不触碰真实计划任务、真实部署目录或真实 WinGet：
+
+- `Test-Hardening.ps1`（12 项）：模块白名单只加载显式清单、忽略并记录未列入的私有脚本、清单条目缺失时 fail-closed；JSON 解析拒绝 `NaN`/`Infinity` 并给出字段路径；配置校验拒绝非有限数、错误类型、非法 UTF-8、危险来源名称；校验 `winget.trustedPaths` 类型与绝对路径要求、`allowUntrustedPath` 默认 `false`；日志转义控制字符与伪造行、日志轮转文件名的溢出与边界钳制；winget 解析器默认拒绝 PATH 劫持、仅在显式信任配置下接受测试替身、正常 WindowsApps 别名仍可用；历史读取拒绝字符串条目与非法 `maxEntries`；事务日志尾部跨轮转保留最新内容。
+- `Test-ProcessRunner.ps1`：编译托盘 `ProcessRunner` 子集，验证 UTF-8 输出与 `SU-PROGRESS` 进度行解析/回调且不混入 `Output`、BOM 处理与旧编码回退、超时终止整棵进程树并返回部分输出、超时返回/释放后不再触发回调、stdout/stderr 并发大量写入不丢失、孤立进程显示检查 PID 存活与启动时间复用识别。
+- `Test-ElevationSecurity.ps1`（7 项）：提权包装器经 `-EncodedCommand` 传递且不落盘脚本文件并清理临时目录；篡改的输出结果被 nonce 与哈希校验拒绝；取消 UAC 缓存跨 CLI 进程持久化且不重复弹窗；提权子进程超时被终止；`Highest` 任务注册拒绝用户可写运行目录；模拟管理员 ACL 保护代码路径同时保持数据文件可写；`BackendService` 兼容 C# 5 并强制提权守卫（拒绝 test root/test task 等测试面参数、校验结果文件路径与 token）。
+- `Test-MonitorFallback.ps1`（14 项）：命令行分类忽略只读 `winget list` 等命令、识别真实变更、识别自身进程；排除只读/自身/list 进程同时保留外部变更进程；默认排除常驻同步客户端并支持显式强制；`monitor.maxDeferralHours` 默认 72、`0` 关闭、非法值拒绝；软条件延迟只给有界一次放行而硬条件/受保护条件绝不降级；阻塞摘要按原因变化与每日一次记录；`wuauserv` 仅在活动 Windows Update 安装期冲突（除非显式强制）；孤立进程与监控记录按 PID 启动时间识别复用、过期记录清理并不再阻塞冲突检测；活跃用户可见性计时累积不授予延迟。
+- `Test-SuspendExpiry.ps1`：`monitor.suspended` 带格式/时间戳/到期时间的暂停标记、默认与自定义 `suspendMaxHours`（`0` 永不过期）、过期自动恢复并记录 `monitor_suspend_expired`、旧版零字节或时间戳标记兼容与过期清理；`set-monitor.ps1` 写入新格式、`start-hidden.vbs` 与 `monitor.ps1` 在活动/过期/永不过期标记下的启动行为。
+- `Test-IntegrationManual.ps1`（8 项）：隔离工作区配置显式设置 `winget.allowUntrustedPath=true` 并仅把编译替身的绝对路径加入 `winget.trustedPaths`，且校验生成的配置通过 `Test-SUConfig`；PATH 仍只把替身目录置于最前，不会调用真实 WinGet。版本降级场景按新语义预期 `version_downgrade`，其余集成场景保持通过。
+- 当前接入状态：`Run-Tests.ps1` 默认子套件已包含 `MonitorFallback`；`Run-Release-Tests.ps1` 调用 `Test-SuspendExpiry.ps1`；`Test-Hardening.ps1`、`Test-ProcessRunner.ps1`、`Test-ElevationSecurity.ps1` 目前是独立脚本，需要单独运行（尚未加入上述两个总入口的默认列表）。
+
+本轮仍未验证（沿用并补充 2.2 边界）：
+
+- 真实 UAC 确认/取消对话框、真实提权 helper 与 `Highest` 计划任务注册/登录运行。
+- Windows 10 环境、ARM64 平台。
+- 真实多显示器与物理 DPI/缩放组合（现有测试依赖隔离环境、单机桌面或 `SILENTUPDATE_TEST_DPI` 模拟）。
+- 真实计划任务注册、触发与清理（默认 `-SkipLiveBackend`/`-SkipLiveEnvironment` 跳过；需具备临时任务权限并去掉跳过开关才执行部分检查）。
+- 睡眠、休眠、快速启动及电源状态切换期间的行为。
+- 真实第三方软件升级（包括 WinRAR 7.30 及真实 `winget upgrade`、真实 `msstore` 来源/商店应用更新）。
+
 ## 人工复核（历史记录，2.2 未重跑）
 
 - 在 Windows PowerShell 5.1 上使用 WinGet `v1.30.320` 进行真实只读预览（2.0 记录，2.1 未重跑实时后端）。该次发现 5 个候选，3 个机器级安装、1 个范围不明、1 个命中排除项。检查前后 `state.json` 的 SHA-256 一致。候选数量取决于本机环境。

@@ -38,6 +38,7 @@
 ## 构建与启动完整性
 
 - `Build-Release.ps1` 将交付的 `dist\SilentUpdate.exe`、发布 ZIP 和验证解压出的 EXE 检查/提升到至少 Medium 完整性（RID ≥ 8192），并把 `exe`、`archive`、`extractedExe` 的级别写入 `build-info.json` 的 `integrity`；仍低于 Medium 时构建失败。
+- 内嵌 payload 打包 `install.ps1`、`uninstall.ps1`、`VERSION` 以及 `src`、`scripts`、`resources` 目录，并排除仅用于本地发布仓库的 `scripts\Publish-GitHub.ps1`；该脚本仍保留在仓库中由发布流程直接调用，不随产品分发。
 - 托盘在部署前读取当前进程完整性。低于 Medium（如从低完整性终端或工具启动）时拒绝部署，并提示“当前启动环境受限（低完整性）…请从资源管理器正常启动”。临时目录不可用或不可写时返回明确诊断，清理半成品而不影响已有部署。helper 也执行同样的完整性检查。
 
 ## 运行目录
@@ -83,6 +84,14 @@
 - `elevation.enabled` 默认为 `false`，与 `tray.json` 的 `autoStart`（默认 `true`）独立。通常通过「运行计划」的「以管理员权限运行更新」开关修改；保存时会在需要时请求 UAC，并校验 helper 结果及任务元数据；管理员模式下修改登录自启也调用同一 helper 请求 UAC。
 - 监控默认每 60 秒读取配置。保存时先调用 `scripts/validate-config.ps1`，把临时文件交给与监控相同的验证器。若配置已被外部修改，界面会拒绝覆盖，需重新载入。未编辑的键会保留。
 - 升级前请检查旧的 `safety.requireIdle`。若显式设为 `false`，2.0 起自动监控和包与包之间都会跳过空闲等待，可能在使用电脑时启动更新。需要空闲保护时请保持默认值 `true`。
+
+## 安全加固与版本核验
+
+- **winget 可执行文件路径信任。** 默认只接受 `%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe` 的应用执行别名（须指向 `Microsoft.DesktopAppInstaller_*`）或受信任的系统路径（带有效 Microsoft 签名的 `System32`/`SysWOW64` 可执行文件），拒绝 PATH 劫持、重解析点/符号链接与非受信任目录中的 `winget.exe`。`winget.allowUntrustedPath` 默认为 `false`；`winget.trustedPaths` 默认为空数组，条目必须是绝对文件路径。仅当 `allowUntrustedPath` 为 `true` 且解析到的规范化完整路径与 `trustedPaths` 中某项匹配（不区分大小写）时才额外信任该路径；`allowUntrustedPath=true` 单独不会放行任意路径，`trustedPaths` 也不能绕过重解析点检查。被拒绝时报 `error.winget_untrusted_path`，提示先安装官方 WinGet 或显式配置上述项。仅应在隔离测试（例如 `tests\Test-IntegrationManual.ps1` 的编译 `winget.exe` 替身，其工作区配置只信任替身的绝对路径）或明确自管的 WinGet 路径下启用。
+- **版本判定与错误码。** `downgrade_blocked`：候选/队列/手动指定的目标版本低于已安装版本（两边均为可解析且非 `Unknown` 的版本号）时硬拒绝，不调用安装器，也不因管理员模式绕过。安装后核验：实际版本低于更新前版本记 `version_downgrade`；任一版本号无法解析记 `version_unparseable` 且不判成功；ARP 版本未变化但检测到版本证据不一致（如 `winget list` 与 ARP 不同或安装文件版本已更新，疑似 ARP 记录陈旧）记 `version_unverified_stale_arp` 并需人工确认；其他版本未变化记 `version_not_changed`，低于目标版本记 `version_mismatch`。
+- **输出文本成功判定。** `winget.allowOutputOnlyVerification` 默认为 `false`：无法读取安装后版本时，即使退出码为 0 也不会仅凭输出文本判成功，而记为 `version_unverified`。设为 `true` 后，仅当输出包含明确的 WinGet 成功文本（如 `Successfully installed` / `successfully upgraded`）才以 `winget_output` 作为低置信度成功依据；这是显式降低核验强度的选项。
+- **陈旧 ARP 例外名单。** `winget.acceptStaleArpIds` 默认为空数组，条目为非空 ID（精确、不区分大小写匹配，不支持通配符）。仅对列表中的包 ID，把 `version_not_changed` 或 `version_unverified_stale_arp` 接受为成功并在结果中记录原始错误码；默认不豁免。`winget.staleArpReviewThreshold` 默认为 `2`（整数，范围 1–100），连续多次版本未变化的项目达到阈值后标记为需要人工复核。
+- **私有脚本白名单。** `src\SilentUpdate\SilentUpdate.psm1` 只按 `SUPrivateScriptAllowList` 显式列表加载私有脚本，不按通配符扫描。新增 `src\SilentUpdate\Private\*.ps1` 时必须同步把文件名（保持字母顺序）加入该清单，否则模块不会执行该脚本，只忽略并记录警告日志事件 `module_unexpected_scripts`；清单中的文件缺失或为目录/重解析点时模块导入直接失败（fail-closed）。
 
 ## 从发现到安装
 
