@@ -1213,6 +1213,26 @@ try {
         Assert-True ($state.Phase -eq 'verifying' -and $state.Indeterminate -eq $true) "Completed install should still report verifying, got phase=$($state.Phase)."
     }
 
+    Invoke-TestCase 'Error summary ignores WinGet license notices and keeps real failures' {
+        $noticeOnly = @'
+Found ClassIn [EEO.ClassIn] version 6.0.11.3101
+This application is licensed to you by its owner.
+Microsoft is not responsible for, nor does it grant any licenses to, third-party packages.
+Downloading https://download.eeo.cn/client/classin_win_install_6.0.11.3101_x64.exe
+Successfully verified installer hash
+Successfully installed
+'@
+        $summary = Get-SUErrorSummary -Text $noticeOnly
+        Assert-True ([string]::IsNullOrEmpty($summary)) "License notices alone must not be reported as an error: [$summary]."
+        $withError = $noticeOnly + "`r`nInstaller failed with exit code 0x80070005"
+        $summary = Get-SUErrorSummary -Text $withError
+        Assert-True ($summary -match '0x80070005' -and $summary -notmatch 'licensed to you') "Real installer failure must survive without the notice: [$summary]."
+        $localized = "此应用程序由其所有者授权给你。`r`nMicrosoft 对第三方程序包概不负责，也不向第三方程序包授予任何许可证。`r`n安装程序失败，错误代码 0x80070643"
+        $summary = Get-SUErrorSummary -Text $localized
+        Assert-True ($summary -match '0x80070643' -and $summary -notmatch '授权给你') "Localized notice must be filtered and the real failure kept: [$summary]."
+        Assert-True ([int](Get-SUDefaultConfig).safety.cpu.thresholdPercent -eq 50) 'Default CPU safety threshold should be 50 percent.'
+    }
+
     Invoke-TestCase 'Streaming package update tails CR byte progress before exit and keeps stderr/success' {
         $originalWriteProgress = Get-ModuleFunctionBody 'Write-SUProgressEvent'
         $originalPackageArgs = Get-ModuleFunctionBody 'Get-SUPackageUpdateArguments'

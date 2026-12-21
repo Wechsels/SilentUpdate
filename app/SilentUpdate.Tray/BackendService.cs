@@ -1543,6 +1543,8 @@ namespace SilentUpdateTray
 
         public static bool IsProcessElevated()
         {
+            // Only isolated tests can lower this, and only to the safer standard-user path.
+            if (AppEnvironment.SimulateStandardUser) return false;
             try
             {
                 using (WindowsIdentity identity = WindowsIdentity.GetCurrent())

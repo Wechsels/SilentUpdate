@@ -359,6 +359,10 @@ try {
     }
 
     Write-Host "Running legacy 2.2.0 Highest tray exit compatibility..."
+    # An elevated CI runner would take the in-place upgrade path instead of the standard-user
+    # "await admin repair" path this fixture exercises; force the safer path under isolation.
+    $legacyStandardUserEnv = $env:SILENTUPDATE_TEST_STANDARD_USER
+    $env:SILENTUPDATE_TEST_STANDARD_USER = '1'
     $legacyRoot = Join-Path ([IO.Path]::GetTempPath()) "SilentUpdate-LegacyTray-$runId"
     $legacyRuntime = Join-Path $legacyRoot 'LocalAppData\SilentUpdate'
     $legacyCommands = Join-Path $legacyRoot 'LocalAppData\Microsoft\WindowsApps'
@@ -543,6 +547,8 @@ finally {
             }
         }
         Remove-ItemProperty -Path 'HKCU:\Software\SilentUpdateTest' -Name 'SilentUpdate' -ErrorAction SilentlyContinue
+        if ($null -eq $legacyStandardUserEnv) { Remove-Item Env:\SILENTUPDATE_TEST_STANDARD_USER -ErrorAction SilentlyContinue }
+        else { $env:SILENTUPDATE_TEST_STANDARD_USER = $legacyStandardUserEnv }
         if (Test-Path -LiteralPath $legacyRoot) {
             Remove-Item -LiteralPath $legacyRoot -Recurse -Force -ErrorAction SilentlyContinue
         }

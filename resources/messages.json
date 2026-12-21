@@ -104,7 +104,7 @@
   "reason.config_invalid": "配置文件无效",
   "reason.safety_probe_failed": "安全检查执行失败",
   "reason.package_timeout": "安装程序超时，进程保留并等待自然结束",
-  "reason.version_not_changed": "winget 返回成功，但安装版本未发生变化",
+  "reason.version_not_changed": "winget 报告成功，但安装后版本没有变化；安装程序可能需要手动完成或重启电脑",
   "reason.winget_failed": "winget 更新失败",
   "reason.internal_exception": "维护任务内部异常",
   "reason.winget_discovery_timeout": "winget 检查超时",

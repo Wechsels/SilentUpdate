@@ -117,6 +117,8 @@ namespace SilentUpdateTray
         public static bool TestMode;
         public static string TestRoot;
         public static string TestTaskName;
+        // Isolated tests only: lets the standard-user path run on an elevated CI runner.
+        public static bool SimulateStandardUser;
         public static bool RequestShow;
         public static bool RequestExit;
         public static bool RequestTray;
@@ -239,6 +241,8 @@ namespace SilentUpdateTray
                 {
                     TestTaskName = DefaultTestTaskName;
                 }
+                SimulateStandardUser = string.Equals(
+                    Environment.GetEnvironmentVariable("SILENTUPDATE_TEST_STANDARD_USER"), "1", StringComparison.Ordinal);
             }
         }
 

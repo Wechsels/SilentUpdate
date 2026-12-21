@@ -13,7 +13,7 @@
     "requireIdle": true,
     "cpu": {
       "enabled": true,
-      "thresholdPercent": 30,
+      "thresholdPercent": 50,
       "sampleCount": 3,
       "sampleIntervalMilliseconds": 1000
     },
