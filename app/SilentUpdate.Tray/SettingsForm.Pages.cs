@@ -289,7 +289,7 @@ namespace SilentUpdateTray
             Place(page, new CommandButton("查看新版", "outline", null, delegate { Open(Home + "/releases/latest"); }), 128, 94, 115, 36);
             Place(page, new CommandButton("反馈问题", "outline", null, delegate { Open(Home + "/issues"); }), 256, 94, 115, 36);
             Place(page, Theme.Label("本机部署", 18, Theme.Ink, true), 0, 160, 300, 36);
-            aboutInfo = Place(page, Theme.Label("", 14, Theme.Muted), 0, 200, 824, 108, Stretch);
+            aboutInfo = Place(page, Theme.Label("", 14, Theme.Muted), 0, 200, 824, 120, Stretch);
             Place(page, new CommandButton("运行目录", "outline", null, delegate { Open(backend.Runtime.RootPath); }), 0, 322, 115, 36);
             Place(page, new CommandButton("编辑配置", "outline", null, delegate { Open(backend.Runtime.ConfigPath); }), 128, 322, 115, 36);
             ActionButton(page, "完整卸载", "danger", null, ConfirmUninstall, 0, 399, 115, 38);
@@ -300,6 +300,8 @@ namespace SilentUpdateTray
         {
             var info = backend.Runtime;
             aboutInfo.Text = "后台版本    " + info.Version + "     ·     计划任务    " + info.TaskName +
+                "\r\n管理员模式    " + (backend.IsElevationEnabled() ? "已开启" : "未开启") +
+                "     ·     当前进程    " + (ElevationHelper.IsProcessElevated() ? "已提权" : "标准权限") +
                 "\r\n运行目录    " + info.RootPath + "\r\n托盘程序    " + AppEnvironment.CurrentExePath +
                 "\r\n自启副本    " + AppEnvironment.StableExePath;
         }

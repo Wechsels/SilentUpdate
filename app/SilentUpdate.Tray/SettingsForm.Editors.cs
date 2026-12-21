@@ -34,6 +34,7 @@ namespace SilentUpdateTray
             Group("启动与托盘");
             Toggle("tray.autoStart", "登录后自动启动", "同时启用后台监控计划任务。");
             Toggle("tray.hideTray", "隐藏托盘图标", "再次运行 SilentUpdate 即可打开此窗口。", false);
+            Toggle("elevation.enabled", "以管理员权限运行更新", "开启后后台任务以管理员权限运行，可更新机器范围软件；保存时会请求 Windows 授权。", false);
             Group("自动维护时段");
             Toggle("schedule.window.enabled", "限制维护时段", "关闭时全天均可检查，手动维护不受时段限制。", false);
             Days();
@@ -76,7 +77,7 @@ namespace SilentUpdateTray
             Group("来源与安装器");
             ListField("winget.sources", "启用来源", "每行一个已配置的 WinGet 来源。");
             ListField("winget.excludedSources", "排除来源", "默认排除 msstore。");
-            Toggle("winget.onlyUserScope", "仅列出当前用户范围的候选", "关闭可放宽筛选。安装命令始终限定为用户范围。");
+            Toggle("winget.onlyUserScope", "仅列出当前用户范围的候选", "关闭可放宽筛选。开启管理员模式后可更新机器范围软件。");
             Toggle("winget.skipUnknownScope", "跳过范围未知的软件", "无法判断用户或计算机范围时跳过。");
             Toggle("winget.skipUnsafeInstaller", "检查静默安装能力", "跳过无法确认能静默运行的安装器。");
             ListField("winget.allowedSilentInstallerTypes", "静默安装器类型", "每行一个类型。");
@@ -285,6 +286,102 @@ namespace SilentUpdateTray
             loading = false;
         }
 
+        private sealed class SaveOutcome
+        {
+            public bool Committed;
+            public bool RolledBack;
+            public string Error = "";
+        }
+
+        private static bool ReadElevationEnabled(Data config)
+        {
+            if (config == null) return false;
+            var elevation = JsonUtil.GetDict(config, "elevation");
+            return elevation != null && JsonUtil.GetBool(elevation, "enabled", false);
+        }
+
+        private TraySettings NextTraySettings()
+        {
+            return new TraySettings
+            {
+                AutoStart = (bool)fields["tray.autoStart"].Value(),
+                HideTray = (bool)fields["tray.hideTray"].Value()
+            };
+        }
+
+        private SaveOutcome SaveCore(Data candidate, TraySettings next)
+        {
+            SaveOutcome outcome = new SaveOutcome();
+            var info = backend.Runtime;
+            Data currentConfig;
+            try { currentConfig = JsonUtil.ParseObject(loadedConfig ?? ""); }
+            catch { currentConfig = new Data(); }
+            bool oldElevation = ReadElevationEnabled(currentConfig);
+            bool newElevation = ReadElevationEnabled(candidate);
+            bool elevationChanged = oldElevation != newElevation;
+            bool autoStartChanged = next.AutoStart != traySettings.AutoStart;
+            bool needsElevation = elevationChanged || (oldElevation && autoStartChanged);
+            bool needsAutoStart = !needsElevation && autoStartChanged;
+
+            byte[] previousConfigBytes = FileSnapshot.ReadBytesOrNull(info.ConfigPath);
+            byte[] previousTrayBytes = FileSnapshot.ReadBytesOrNull(AppEnvironment.SettingsPath);
+            string writtenConfig = null;
+            string writtenTray = null;
+            bool configWritten = false;
+            try
+            {
+                Persist(candidate);
+                configWritten = true;
+                writtenConfig = JsonUtil.SerializePretty(candidate);
+                next.Save();
+                writtenTray = next.ToJson();
+            }
+            catch (Exception ex)
+            {
+                if (configWritten && writtenConfig != null)
+                {
+                    FileSnapshot.RestoreIfUnchanged(info.ConfigPath, writtenConfig, previousConfigBytes);
+                }
+                outcome.Error = ex.Message;
+                return outcome;
+            }
+
+            if (needsElevation)
+            {
+                CliResult result = null;
+                try { result = backend.ApplyElevation(newElevation, delegate { }); }
+                catch (Exception ex)
+                {
+                    result = new CliResult();
+                    result.ExitCode = 1;
+                    result.Error = ex.Message;
+                }
+                if (result == null || !result.Success)
+                {
+                    string message = result == null ? "应用管理员模式设置失败。" : result.Combined;
+                    if (string.IsNullOrEmpty(message)) message = "应用管理员模式设置失败。";
+                    bool configRestored = FileSnapshot.RestoreIfUnchanged(info.ConfigPath, writtenConfig, previousConfigBytes);
+                    FileSnapshot.RestoreIfUnchanged(AppEnvironment.SettingsPath, writtenTray, previousTrayBytes);
+                    try { backend.RefreshRuntime(); } catch { }
+                    outcome.RolledBack = true;
+                    outcome.Error = message + (configRestored ? "" : "（检测到配置已被外部修改，未覆盖外部内容。）");
+                    return outcome;
+                }
+                outcome.Committed = true;
+                try { backend.RefreshRuntime(); } catch { }
+            }
+            else
+            {
+                outcome.Committed = true;
+                if (needsAutoStart)
+                {
+                    CliResult result = backend.ApplyAutoStart(next.AutoStart, delegate { });
+                    if (!result.Success) outcome.Error = "开机自启设置未完全生效：" + result.Combined;
+                }
+            }
+            return outcome;
+        }
+
         private void SaveSettings()
         {
             if (busy || !ready) return;
@@ -292,41 +389,38 @@ namespace SilentUpdateTray
             SetBusy(true, "正在验证设置…");
             foreach (var view in editors) view.Enabled = false;
             var candidate = Candidate();
-            var next = new TraySettings { AutoStart = (bool)fields["tray.autoStart"].Value(), HideTray = (bool)fields["tray.hideTray"].Value() };
+            var next = NextTraySettings();
             ThreadPool.QueueUserWorkItem(delegate
             {
-                string error = null;
-                bool saved = false;
-                try
-                {
-                    Persist(candidate);
-                    next.Save();
-                    saved = true;
-                    if (next.AutoStart != traySettings.AutoStart)
-                    {
-                        var result = backend.ApplyAutoStart(next.AutoStart, delegate { });
-                        if (!result.Success) error = "自启设置未完全生效：" + result.Combined;
-                    }
-                }
-                catch (Exception ex) { error = ex.Message; }
+                SaveOutcome outcome = SaveCore(candidate, next);
+                if (trayContext == null) return;
                 trayContext.PostToUi(delegate
                 {
                     foreach (var view in editors) view.Enabled = true;
                     SetBusy(false, "");
-                    if (saved)
+                    if (outcome.Committed)
                     {
                         traySettings = next;
                         trayContext.ApplyTraySettings(next);
+                        backend.RefreshRuntime();
                         LoadEditors();
                         Note("设置已保存。下个监控周期生效。", Theme.Green);
                     }
-                    if (error != null)
+                    else if (outcome.RolledBack)
                     {
-                        string hint = ExplainValidationError(error);
-                        Note(saved ? "已保存，请检查自启设置。" : "保存未完成，请检查设置。", Theme.Red);
-                        Warn(hint.Length > 0 ? hint + "\r\n\r\n" + error : error);
+                        trayContext.ApplyTraySettings(traySettings);
+                        backend.RefreshRuntime();
+                        LoadEditors();
+                        Note("保存未完成，设置已还原。", Theme.Red);
                     }
-                    ReadStatus();
+                    if (!string.IsNullOrEmpty(outcome.Error))
+                    {
+                        string hint = ExplainValidationError(outcome.Error);
+                        if (outcome.Committed) Note("已保存，请检查自启设置。", Theme.Red);
+                        else if (!outcome.RolledBack) Note("保存未完成，请检查设置。", Theme.Red);
+                        Warn(hint.Length > 0 ? hint + "\r\n\r\n" + outcome.Error : outcome.Error);
+                    }
+                    RefreshCurrent();
                 });
             });
         }
@@ -375,9 +469,40 @@ namespace SilentUpdateTray
             JsonUtil.WriteObjectAtomic(info.ConfigPath, config);
         }
 
+        public string AutomationLastSaveError { get; private set; }
+        public bool AutomationHasElevationField { get { return fields.ContainsKey("elevation.enabled"); } }
+        public bool AutomationElevationEnabled { get { return fields.ContainsKey("elevation.enabled") && (bool)fields["elevation.enabled"].Value(); } }
+        public bool AutomationAutoStartEnabled { get { return fields.ContainsKey("tray.autoStart") && (bool)fields["tray.autoStart"].Value(); } }
         public void AutomationSetIdleMinutes(decimal value) { ((NumericUpDown)fields["monitor.idleThresholdMinutes"].Input).Value = value; }
         public void AutomationSetPackageTimeout(decimal value) { ((NumericUpDown)fields["winget.packageTimeoutMinutes"].Input).Value = value; }
-        public bool AutomationSaveSettings() { Persist(Candidate()); LoadEditors(); return loadedConfig != null; }
+        public void AutomationSetElevation(bool value) { fields["elevation.enabled"].Load(value); }
+        public void AutomationSetAutoStart(bool value) { fields["tray.autoStart"].Load(value); }
+        public bool AutomationSaveSettings()
+        {
+            AutomationLastSaveError = "";
+            if (loadedConfig == null) { AutomationLastSaveError = "config.json is not loaded."; return false; }
+            var candidate = Candidate();
+            var next = NextTraySettings();
+            SaveOutcome outcome = SaveCore(candidate, next);
+            AutomationLastSaveError = outcome.Error ?? "";
+            if (outcome.Committed)
+            {
+                traySettings = next;
+                if (trayContext != null) trayContext.ApplyTraySettings(next);
+                backend.RefreshRuntime();
+                LoadEditors();
+                RefreshCurrent();
+                return loadedConfig != null;
+            }
+            if (outcome.RolledBack)
+            {
+                if (trayContext != null) trayContext.ApplyTraySettings(traySettings);
+                backend.RefreshRuntime();
+                LoadEditors();
+                RefreshCurrent();
+            }
+            return false;
+        }
         public bool AutomationSaveUpdatePolicy() { return AutomationSaveSettings(); }
 
         internal void VerifyEditorFlows()

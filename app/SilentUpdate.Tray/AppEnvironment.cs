@@ -30,6 +30,15 @@ namespace SilentUpdateTray
             return settings;
         }
 
+        public string ToJson()
+        {
+            Dictionary<string, object> data = new Dictionary<string, object>();
+            data["schemaVersion"] = 1;
+            data["autoStart"] = AutoStart;
+            data["hideTray"] = HideTray;
+            return JsonUtil.SerializePretty(data);
+        }
+
         public void Save()
         {
             Dictionary<string, object> data = new Dictionary<string, object>();
@@ -37,6 +46,52 @@ namespace SilentUpdateTray
             data["autoStart"] = AutoStart;
             data["hideTray"] = HideTray;
             JsonUtil.WriteObjectAtomic(AppEnvironment.SettingsPath, data);
+        }
+    }
+
+    internal static class FileSnapshot
+    {
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
+
+        public static byte[] ReadBytesOrNull(string path)
+        {
+            try { return File.Exists(path) ? File.ReadAllBytes(path) : null; }
+            catch { return null; }
+        }
+
+        public static bool RestoreIfUnchanged(string path, string expectedWritten, byte[] previous)
+        {
+            try
+            {
+                if (!File.Exists(path)) return false;
+                byte[] current = File.ReadAllBytes(path);
+                byte[] expected = Utf8NoBom.GetBytes(expectedWritten ?? "");
+                if (current.Length != expected.Length) return false;
+                for (int i = 0; i < current.Length; i++)
+                {
+                    if (current[i] != expected[i]) return false;
+                }
+                if (previous == null)
+                {
+                    File.Delete(path);
+                    return true;
+                }
+                string directory = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+                string temp = path + ".restore." + System.Diagnostics.Process.GetCurrentProcess().Id + "." + Guid.NewGuid().ToString("N");
+                try
+                {
+                    File.WriteAllBytes(temp, previous);
+                    if (File.Exists(path)) File.Replace(temp, path, null);
+                    else File.Move(temp, path);
+                }
+                finally
+                {
+                    if (File.Exists(temp)) { try { File.Delete(temp); } catch { } }
+                }
+                return true;
+            }
+            catch { return false; }
         }
     }
 
@@ -67,6 +122,8 @@ namespace SilentUpdateTray
         public static bool RequestTray;
         public static string SelfTestReport;
         public static string UiSmokeDirectory;
+        public static bool ElevatedApply;
+        public static string ElevationToken = "";
 
         public static string AppVersion
         {
@@ -99,6 +156,11 @@ namespace SilentUpdateTray
         public static string SettingsPath
         {
             get { return Path.Combine(SettingsDirectory, "tray.json"); }
+        }
+
+        public static string ElevationResultPath
+        {
+            get { return Path.Combine(SettingsDirectory, "elevation-result.json"); }
         }
 
         public static string StableDirectory
@@ -165,6 +227,8 @@ namespace SilentUpdateTray
                 else if (arg == "--test-task" && i + 1 < args.Length) TestTaskName = args[++i];
                 else if (arg == "--self-test" && i + 1 < args.Length) SelfTestReport = args[++i];
                 else if (arg == "--ui-smoke" && i + 1 < args.Length) UiSmokeDirectory = args[++i];
+                else if (arg == "--elevated-apply") ElevatedApply = true;
+                else if (arg == "--elevation-token" && i + 1 < args.Length) ElevationToken = args[++i];
             }
 
             if (!string.IsNullOrEmpty(TestRoot))

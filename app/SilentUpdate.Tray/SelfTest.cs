@@ -163,6 +163,8 @@ namespace SilentUpdateTray
             string error = "";
             string overviewPathText = "";
             bool configSavePassed = false;
+            bool elevationSavePassed = false;
+            bool elevationRollbackPassed = false;
             List<string> screenshots = new List<string>();
             BackendService backend = new BackendService();
             SettingsForm form = null;
@@ -189,6 +191,8 @@ namespace SilentUpdateTray
                 Application.DoEvents();
                 form.ReloadForAutomation();
                 overviewPathText = form.AutomationOverviewPathText;
+                if (!form.AutomationHasElevationField || form.AutomationElevationEnabled)
+                    throw new InvalidOperationException("elevation.enabled toggle is missing or not initially false.");
                 System.Threading.Thread.Sleep(250);
                 Application.DoEvents();
 
@@ -241,6 +245,86 @@ namespace SilentUpdateTray
                     throw new InvalidOperationException("Queue command failed: " + queue.Combined);
                 if (!backend.RunCli("resume", 20).Success || SettingsForm.IsPaused(JsonUtil.ReadObject(backend.Runtime.ControlPath)))
                     throw new InvalidOperationException("Resume failed.");
+
+                form.ReloadForAutomation();
+                if (!form.AutomationHasElevationField || form.AutomationElevationEnabled)
+                    throw new InvalidOperationException("Elevation toggle is missing or not initially false.");
+                form.AutomationSetElevation(true);
+                if (!form.AutomationSaveSettings())
+                    throw new InvalidOperationException("Failed to save elevation.enabled=true: " + form.AutomationLastSaveError);
+                Dictionary<string, object> enabledConfig = JsonUtil.ReadObject(backend.Runtime.ConfigPath);
+                bool elevationConfigEnabled = JsonUtil.GetBool(JsonUtil.GetDict(enabledConfig, "elevation"), "enabled", false);
+                Dictionary<string, object> enabledMetadata = JsonUtil.ReadObject(backend.Runtime.InstallJsonPath);
+                bool elevationMetadataOk = string.Equals(JsonUtil.GetString(enabledMetadata, "runLevel", ""), "Highest", StringComparison.OrdinalIgnoreCase)
+                    && JsonUtil.GetBool(enabledMetadata, "elevated", false);
+                Dictionary<string, object> elevationReport = JsonUtil.ReadObject(AppEnvironment.ElevationResultPath);
+                bool elevationReportOk = JsonUtil.GetBool(elevationReport, "ok", false)
+                    && JsonUtil.GetBool(elevationReport, "elevated", false)
+                    && JsonUtil.GetBool(elevationReport, "enabled", false)
+                    && JsonUtil.GetInt(elevationReport, "exitCode", -1) == 0;
+                form.ReloadForAutomation();
+                bool elevationReloaded = form.AutomationElevationEnabled;
+                Dictionary<string, object> restartedMetadata = JsonUtil.ReadObject(new BackendService().Runtime.InstallJsonPath);
+                bool elevationRestartOk = string.Equals(JsonUtil.GetString(restartedMetadata, "runLevel", ""), "Highest", StringComparison.OrdinalIgnoreCase)
+                    && JsonUtil.GetBool(restartedMetadata, "elevated", false);
+                string ensureMessage = "";
+                bool elevationEnsureOk = new BackendService().EnsureBackend(true, false, delegate(string text) { ensureMessage = text; });
+                if (!elevationEnsureOk)
+                    throw new InvalidOperationException("EnsureBackend failed in admin mode: " + ensureMessage);
+                if (!(elevationConfigEnabled && elevationMetadataOk && elevationReportOk && elevationReloaded && elevationRestartOk))
+                    throw new InvalidOperationException("Elevation enable verification failed: config=" + elevationConfigEnabled
+                        + " metadata=" + elevationMetadataOk + " report=" + elevationReportOk + " reload=" + elevationReloaded + " restart=" + elevationRestartOk);
+
+                byte[] rollbackConfig = File.ReadAllBytes(backend.Runtime.ConfigPath);
+                byte[] rollbackTray = File.Exists(AppEnvironment.SettingsPath) ? File.ReadAllBytes(AppEnvironment.SettingsPath) : null;
+                form.AutomationSetElevation(false);
+                form.AutomationSetAutoStart(false);
+                string rollbackError = "";
+                bool rollbackRejected = false;
+                BackendService.TestElevationOverride = delegate(bool requested)
+                {
+                    CliResult cancelled = new CliResult();
+                    cancelled.ExitCode = 1;
+                    cancelled.Error = ElevationHelper.CancelledMessage;
+                    return cancelled;
+                };
+                try
+                {
+                    rollbackRejected = !form.AutomationSaveSettings();
+                    rollbackError = form.AutomationLastSaveError ?? "";
+                }
+                finally
+                {
+                    BackendService.TestElevationOverride = null;
+                }
+                bool rollbackConfigSame = ByteArraysEqual(rollbackConfig, File.ReadAllBytes(backend.Runtime.ConfigPath));
+                bool rollbackTraySame = rollbackTray == null ? !File.Exists(AppEnvironment.SettingsPath)
+                    : ByteArraysEqual(rollbackTray, File.ReadAllBytes(AppEnvironment.SettingsPath));
+                bool rollbackFormReloaded = form.AutomationElevationEnabled && form.AutomationAutoStartEnabled;
+                TraySettings rollbackSettings = TraySettings.Load();
+                elevationRollbackPassed = rollbackRejected && rollbackError.Contains("已取消管理员授权") && rollbackConfigSame
+                    && rollbackTraySame && rollbackFormReloaded && rollbackSettings.AutoStart;
+                if (!elevationRollbackPassed)
+                    throw new InvalidOperationException("Elevation rollback verification failed: rejected=" + rollbackRejected
+                        + " config=" + rollbackConfigSame + " tray=" + rollbackTraySame + " form=" + rollbackFormReloaded + " error=" + rollbackError);
+
+                form.AutomationSetElevation(false);
+                if (!form.AutomationSaveSettings())
+                    throw new InvalidOperationException("Failed to save elevation.enabled=false: " + form.AutomationLastSaveError);
+                Dictionary<string, object> disabledConfig = JsonUtil.ReadObject(backend.Runtime.ConfigPath);
+                bool elevationDisabledConfig = !JsonUtil.GetBool(JsonUtil.GetDict(disabledConfig, "elevation"), "enabled", false);
+                Dictionary<string, object> disabledMetadata = JsonUtil.ReadObject(backend.Runtime.InstallJsonPath);
+                bool elevationDisabledMetadata = string.Equals(JsonUtil.GetString(disabledMetadata, "runLevel", ""), "Limited", StringComparison.OrdinalIgnoreCase)
+                    && !JsonUtil.GetBool(disabledMetadata, "elevated", true);
+                Dictionary<string, object> disabledReport = JsonUtil.ReadObject(AppEnvironment.ElevationResultPath);
+                bool elevationDisabledReport = JsonUtil.GetBool(disabledReport, "ok", false)
+                    && JsonUtil.GetBool(disabledReport, "elevated", false)
+                    && !JsonUtil.GetBool(disabledReport, "enabled", true)
+                    && JsonUtil.GetInt(disabledReport, "exitCode", -1) == 0;
+                if (!(elevationDisabledConfig && elevationDisabledMetadata && elevationDisabledReport))
+                    throw new InvalidOperationException("Elevation disable verification failed.");
+                elevationSavePassed = elevationConfigEnabled && elevationMetadataOk && elevationReportOk && elevationReloaded
+                    && elevationRestartOk && elevationEnsureOk && elevationDisabledConfig && elevationDisabledMetadata && elevationDisabledReport;
                 ok = true;
             }
             catch (Exception ex)
@@ -253,6 +337,25 @@ namespace SilentUpdateTray
                 {
                     try { form.PrepareForExit(); form.Close(); form.Dispose(); } catch { }
                 }
+                BackendService.TestElevationOverride = null;
+                try
+                {
+                    if (backend.Runtime.Exists && File.Exists(backend.Runtime.ConfigPath))
+                    {
+                        Dictionary<string, object> cleanupConfig = JsonUtil.ReadObject(backend.Runtime.ConfigPath);
+                        Dictionary<string, object> cleanupElevation = JsonUtil.GetDict(cleanupConfig, "elevation");
+                        if (cleanupElevation != null && JsonUtil.GetBool(cleanupElevation, "enabled", false))
+                        {
+                            JsonUtil.SetPath(cleanupConfig, new[] { "elevation", "enabled" }, false);
+                            JsonUtil.WriteObjectAtomic(backend.Runtime.ConfigPath, cleanupConfig);
+                            TraySettings cleanupTray = TraySettings.Load();
+                            cleanupTray.AutoStart = true;
+                            cleanupTray.Save();
+                            backend.ApplyElevation(false, delegate { });
+                        }
+                    }
+                }
+                catch { }
                 try
                 {
                     if (backend.Runtime.Exists) backend.RunCli("uninstall", 70);
@@ -268,6 +371,8 @@ namespace SilentUpdateTray
             report["testRoot"] = AppEnvironment.TestRoot;
             report["overviewPathText"] = overviewPathText;
             report["configSavePassed"] = configSavePassed;
+            report["elevationSavePassed"] = elevationSavePassed;
+            report["elevationRollbackPassed"] = elevationRollbackPassed;
             report["windowPaint"] = checkWindow;
             report["scale"] = Theme.Scale;
             JsonUtil.WriteObjectAtomic(Path.Combine(outputDirectory, "ui-smoke.json"), report);
@@ -342,6 +447,17 @@ namespace SilentUpdateTray
             entry["reason"] = reason;
             entry["exitCodeHex"] = status == "failed" ? "0x8A150001" : "";
             return entry;
+        }
+
+        private static bool ByteArraysEqual(byte[] left, byte[] right)
+        {
+            if (left == null || right == null) return left == right;
+            if (left.Length != right.Length) return false;
+            for (int i = 0; i < left.Length; i++)
+            {
+                if (left[i] != right[i]) return false;
+            }
+            return true;
         }
 
         private static void AddCheck(List<Dictionary<string, object>> checks, string name, bool ok, string detail)

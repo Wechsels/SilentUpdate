@@ -12,6 +12,10 @@ namespace SilentUpdateTray
         private static int Main(string[] args)
         {
             AppEnvironment.Configure(args);
+            if (AppEnvironment.ElevatedApply)
+            {
+                return ElevationHelper.Run(args);
+            }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);

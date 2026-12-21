@@ -76,17 +76,58 @@ namespace SilentUpdateTray
             autoStartItem.CheckOnClick = false;
             autoStartItem.Click += delegate
             {
-                settings.AutoStart = !settings.AutoStart;
-                try { settings.Save(); } catch { }
+                TraySettings next = new TraySettings { AutoStart = !settings.AutoStart, HideTray = settings.HideTray };
+                bool adminMode = backend.IsElevationEnabled();
+                byte[] previousTrayBytes = FileSnapshot.ReadBytesOrNull(AppEnvironment.SettingsPath);
                 ThreadPool.QueueUserWorkItem(delegate
                 {
-                    CliResult result = backend.ApplyAutoStart(settings.AutoStart, delegate { });
+                    CliResult result = null;
+                    bool committed = false;
+                    try
+                    {
+                        next.Save();
+                        string writtenTray = next.ToJson();
+                        if (adminMode)
+                        {
+                            result = backend.ApplyElevation(true, delegate { });
+                            if (result.Success)
+                            {
+                                committed = true;
+                            }
+                            else
+                            {
+                                FileSnapshot.RestoreIfUnchanged(AppEnvironment.SettingsPath, writtenTray, previousTrayBytes);
+                            }
+                        }
+                        else
+                        {
+                            committed = true;
+                            result = backend.ApplyAutoStart(next.AutoStart, delegate { });
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        result = new CliResult();
+                        result.ExitCode = 1;
+                        result.Error = ex.Message;
+                    }
                     try
                     {
                         uiInvoker.BeginInvoke(new Action(delegate
                         {
-                            form.SetAutoStart(settings.AutoStart);
-                            if (!result.Success) MessageBox.Show("开机自启设置警告：" + result.Combined, "SilentUpdate");
+                            if (exiting) return;
+                            if (committed)
+                            {
+                                settings = next;
+                                form.SetAutoStart(next.AutoStart);
+                                UpdateMenuState();
+                            }
+                            if (result == null || !result.Success)
+                            {
+                                string message = result == null ? "开机自启设置失败。" : result.Combined;
+                                if (string.IsNullOrEmpty(message)) message = "开机自启设置失败。";
+                                MessageBox.Show("开机自启设置警告：" + message, "SilentUpdate");
+                            }
                         }));
                     }
                     catch { }
