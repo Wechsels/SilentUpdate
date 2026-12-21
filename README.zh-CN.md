@@ -23,9 +23,9 @@ SilentUpdate 是一款 Windows 托盘工具，使用 WinGet 逐个更新软件�
 2. 双击托盘图标或再次启动程序。点 **检查更新** 预览可更新和跳过的软件，检查不会安装软件或改变队列。
 3. 在 **运行计划** 选择星期、时段和每批数量；在 **安全条件** 调整资源阈值与冲突进程。点 **保存设置**，下个监控周期生效。
 
-**管理员模式。** 在 **运行计划** 打开 **以管理员权限运行更新** 并保存，确认一次 Windows UAC 授权后，后台计划任务以最高权限运行，可更新当前用户和机器范围的软件。关闭该开关并保存时需要再次授权。默认仍保持最低权限。
+**管理员模式与启动设置。** **运行计划** 中的 **登录后自动启动**（默认开启，保存在 `tray.json`）与 **以管理员权限运行更新**（默认关闭，保存在 `config.json`）是两个独立设置。开启或关闭管理员模式，或在管理员模式下修改登录自启，都会请求 Windows UAC；取消或失败时保留原设置。管理员模式让后台任务以 `Highest` 权限运行，可更新已确认的机器范围软件；默认仍保持最低权限。若旧版已开启管理员模式，升级后首次启动不会自动提权：请打开窗口点击 **授权修复后台**，明确触发 Windows UAC 后完成后台升级/修复；取消会保留原有状态，可再次点击重试。SilentUpdate 不保存凭据、不安装常驻提权服务；UAC 提示、组策略及标准用户限制由 Windows 控制。
 
-从 1.x 或 2.0 升级时，先在托盘菜单退出旧版，等待正在进行的安装完成，再运行新 EXE。已有配置、历史和待处理队列会保留。
+从 1.x、2.0 或 2.1.0 升级时，先在托盘菜单退出旧版，等待正在进行的安装完成，再运行新 EXE。已有配置、历史、待处理队列和托盘设置（包括登录自启）会保留，后台组件会替换，计划任务会重新注册。管理员模式开启时，旧版管理员后台不会自动提权：请在窗口点击 **授权修复后台** 明确触发 UAC，或在管理员终端运行新 EXE；取消会保留原有状态并允许重试。
 
 ## 控制更新范围
 
@@ -33,16 +33,27 @@ SilentUpdate 是一款 Windows 托盘工具，使用 WinGet 逐个更新软件�
 | --- | --- |
 | 只在工作日夜间运行 | 选择周一至周五，设为 `22:00` 至 `07:00`。跨午夜按开始日计算，周五的时段会延续到周六早上。 |
 | 只更新指定软件 | 在 **更新策略 → 仅更新这些 ID** 每行填一个 WinGet ID，支持 `*`。留空允许所有符合条件的软件。排除规则优先。 |
+| 手动更新勾选的项目 | 在队列页的 **待处理** 或 **检查结果** 中勾选可更新项目（可用 **全选可更新**），再点 **升级选中项**；也可运行 `silentupdate update --id <ID> [--id <ID> ...] --json` 指定最多 200 个不重复 WinGet ID。仍遵守权限与范围、来源、策略和静默安装保护；未勾选项目保留在队列中。 |
 | 更新机器级安装的软件 | 在 **运行计划** 打开 **以管理员权限运行更新** 并保存，确认 Windows UAC 授权。未知范围默认跳过。 |
 | 暂时让出电脑 | 在托盘菜单暂停 1、4、24 小时，或暂停到手动恢复。退出托盘只关闭界面，后台监控继续。 |
 | 立即运行一次 | **立即维护** 会跳过空闲等待、暂停及维护时段，仍检查资源与冲突。它处理维护队列或到期的发现任务。 |
 | 排查失败 | 在 **历史与日志** 按名称、ID 或结果筛选，双击记录查看详情，也可以导出筛选后的 JSON。 |
 
-默认仅使用 `winget` 源；未开启管理员模式时，只更新已确认当前用户范围的项目并使用 `--scope user`。开启管理员模式后可更新已确认的机器范围项目，安装时使用 `--scope machine`，仍遵守来源、排除、白名单和静默安装规则；未知范围默认跳过。驱动和部分系统组件不自动更新。安装时 WinGet 会自动接受软件包与来源协议。SilentUpdate 不请求重启，不强制结束安装器。第三方安装器的行为取决于发布者。
+默认仅使用 `winget` 源（`winget.sources` 默认 `["winget"]`，`winget.excludedSources` 默认 `[]`）；未开启管理员模式时，只更新已确认当前用户范围的项目并使用 `--scope user`。开启管理员模式后可更新已确认的机器范围项目，安装时使用 `--scope machine`，仍遵守来源、排除、白名单和静默安装规则；未知范围默认跳过。驱动和部分系统组件不自动更新。安装后 SilentUpdate 会通过 ARP 并在需要时查询 `winget list` 校验实际版本（兼容带版本号的显示名，如 WinRAR 7.30）；退出码成功但版本未变化或降级会记为失败（`version_not_changed` / `version_mismatch`），无法读取实际版本时只有 WinGet 明确输出成功提示才接受，否则记为 `version_unverified`。SilentUpdate 不请求重启，不强制结束安装器。第三方安装器的行为取决于发布者。普通 `.exe` 安装器未声明静默开关时会被跳过；唯一经复核的 `.exe` 静默能力记录限定为 `winget` 源 `RARLab.WinRAR` 7.30.0、发布者 `win.rar GmbH`、英文 x64 安装器 SHA-256 `fd96b506f92e06f5875734f7804ac8352058b892e547f6809f5c9946b83730b5`；其他版本、发布者、安装器类型或哈希不获批，也不会注入升级开关或绕过哈希。
+
+**来源与 `msstore`。** 每个启用来源独立发现；单个来源报错、超时、输出无法识别或来源协议未接受，不会阻塞其他来源，只有全部启用来源失败才判定发现失败。单个来源失败时，**检查结果** 仅显示成功来源的结果并提示部分来源失败，JSON 通过 `PartialDiscovery` 和 `FailedSources` 暴露失败来源；来自失败来源或跨来源存在歧义的候选与勾选不会被视为已验证项目安装，会在 `Skipped` 中以 `source_unverified`、`ambiguous_source` 等原因码说明。升级不会重写 `config.json`，旧版配置的 `excludedSources` 可能仍包含 `msstore`。手动启用 `msstore` 时，需将它从 `excludedSources` 移除并加入 `sources`（或使用 **更新策略 → Microsoft Store (msstore) → 一键准备 msstore**），并先在 WinGet 中由用户接受其来源协议；排除仍优先于启用。安装时 SilentUpdate 会自动接受软件包协议，但只有 `winget` 源的来源协议会自动接受，其他来源在用户接受前会报告 `agreement_required`。支持边界：`winget` 是默认完整支持的来源；`msstore` 为可选手动启用，只处理 WinGet 能发现更新的商店项目，按商店安装器类型与 Product ID 校验，不推断 ARP 用户/机器范围、不传 `--scope`，仍遵守来源、排除、白名单和静默安装保护。其他自定义或私有来源没有专门适配，必须已在 WinGet 中配置，是否可用取决于 WinGet 及其清单。
 
 ## 命令行
 
-首次部署后打开新终端。界面及命令提示使用简体中文。`status`、`check`、`queue`、`history`、`logs` 和 `config` 均支持 `--json`。只读命令不会弹出 UAC。开启管理员模式后，`silentupdate update` 和 `silentupdate uninstall` 在需要时会自动请求 UAC。
+首次部署后打开新终端。界面及命令提示使用简体中文。`status`、`check`、`queue`、`history`、`logs`、`config` 和 `update` 均支持 `--json`。只读命令不会弹出 UAC。开启管理员模式后，`silentupdate update` 和 `silentupdate uninstall` 在需要时会自动请求 UAC。
+
+手动更新队列中勾选的项目时，可用重复的 `--id` 指定一个或多个 WinGet ID（不区分大小写，重复项忽略，最多 200 个）并输出 JSON；不带 `--id` 的 `silentupdate update [--json]` 仍按原方式处理队列：
+
+```powershell
+silentupdate update --id <ID> [--id <ID> ...] --json
+```
+
+手动指定的项目仍受权限与范围、来源、策略和静默安装保护。未知、不可选、歧义或来源未验证的项目会在 `Skipped` 中说明且不会安装；逐项部分失败返回 `outcome: partial_success` 和退出码 1，失败项与未勾选项保留在队列中。JSON 包含计数、`RequestedIds`、`SelectedIds`、`Duplicates`、`Skipped`、`Results`、`PartialDiscovery`、`FailedSources` 和 `Success`。
 
 ```powershell
 silentupdate status
@@ -68,4 +79,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build\Build-Release.ps
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Release-Tests.ps1 -SkipLiveBackend
 ```
 
-构建产物在 `dist\`。测试使用隔离目录和临时计划任务。详见 [架构与配置](docs/ARCHITECTURE.md) · [测试说明](docs/TEST_REPORT.md) · [反馈问题](https://github.com/Wechsels/SilentUpdate/issues) · [MIT 许可](LICENSE)
+构建产物在 `dist\`。测试使用隔离目录和临时计划任务。直接运行自检必须提供隔离目录，例如 `SilentUpdate.exe --self-test <报告路径> --test-root <目录>`；测试脚本会自动传入。详见 [架构与配置](docs/ARCHITECTURE.md) · [测试说明](docs/TEST_REPORT.md) · [反馈问题](https://github.com/Wechsels/SilentUpdate/issues) · [MIT 许可](LICENSE)

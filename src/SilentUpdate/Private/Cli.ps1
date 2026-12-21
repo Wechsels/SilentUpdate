@@ -98,6 +98,61 @@ function Read-SUPauseOptions {
     return [pscustomobject]@{ Ok = $true; ErrorKey = $null; ErrorArguments = @(); Minutes = $minutes }
 }
 
+function Test-SUPackageIdToken {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    if ($Value.Length -gt 200) { return $false }
+    return ($Value -match '^[A-Za-z0-9][A-Za-z0-9._+-]*$')
+}
+
+function Read-SUUpdateOptions {
+    param([string[]]$Arguments)
+    $json = $false
+    $ids = New-Object 'System.Collections.Generic.List[string]'
+    $duplicates = New-Object 'System.Collections.Generic.List[string]'
+    $seen = @{}
+    $tokens = @($Arguments)
+    for ($i = 0; $i -lt $tokens.Count; $i++) {
+        $token = [string]$tokens[$i]
+        if (Test-SUJsonFlagToken -Value $token) {
+            $json = $true
+            continue
+        }
+        $raw = $null
+        if ($token -ieq '--id') {
+            if (($i + 1) -ge $tokens.Count) {
+                return [pscustomobject]@{ Ok = $false; ErrorKey = 'cli.missing_option_value'; ErrorArguments = @($token); Ids = @(); Duplicates = @(); Json = $json }
+            }
+            $raw = [string]$tokens[$i + 1]
+            $i++
+        }
+        elseif ($token -match '^(?i)--id=(.*)$') {
+            $raw = [string]$Matches[1]
+        }
+        else {
+            return [pscustomobject]@{ Ok = $false; ErrorKey = 'cli.unknown_option'; ErrorArguments = @($token); Ids = @(); Duplicates = @(); Json = $json }
+        }
+        $normalized = ([string]$raw).Trim()
+        if (-not (Test-SUPackageIdToken -Value $normalized)) {
+            return [pscustomobject]@{ Ok = $false; ErrorKey = 'cli.invalid_id'; ErrorArguments = @($raw); Ids = @(); Duplicates = @(); Json = $json }
+        }
+        $key = $normalized.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) {
+            $duplicates.Add($normalized)
+            continue
+        }
+        $seen[$key] = $true
+        $ids.Add($normalized)
+        if ($ids.Count -gt 200) {
+            return [pscustomobject]@{ Ok = $false; ErrorKey = 'cli.too_many_ids'; ErrorArguments = @(200); Ids = @(); Duplicates = @(); Json = $json }
+        }
+    }
+    return [pscustomobject]@{
+        Ok = $true; ErrorKey = $null; ErrorArguments = @()
+        Ids = @($ids.ToArray()); Duplicates = @($duplicates.ToArray()); Json = $json
+    }
+}
+
 function Read-SUHistoryOptions {
     param([string[]]$Arguments)
     $count = 20
@@ -202,7 +257,14 @@ function Write-SUUsageError {
         [Parameter(Mandatory = $true)][string]$Key,
         [object[]]$ErrorArguments = @()
     )
-    Write-Host (Get-SUText $Key -Arguments @($ErrorArguments))
+    $message = Get-SUText $Key -Arguments @($ErrorArguments)
+    if ($message -eq $Key) {
+        switch ($Key) {
+            'cli.invalid_id' { $message = 'Invalid package id: ' + (@($ErrorArguments) -join ' ') }
+            'cli.too_many_ids' { $message = 'Too many package ids selected (maximum 200).' }
+        }
+    }
+    Write-Host $message
     Write-Host (Get-SUText 'cli.help_hint')
 }
 
@@ -557,20 +619,211 @@ function Format-SUMaintenanceResult {
     return ($lines -join "`r`n")
 }
 
+function ConvertTo-SUUpdateResponse {
+    param(
+        [AllowNull()][object]$Result,
+        [string[]]$RequestedIds = @(),
+        [string[]]$Duplicates = @()
+    )
+    if ($null -eq $Result) {
+        $Result = [pscustomobject]@{
+            Outcome = 'failed'; Reason = 'internal_exception'; Reasons = @('internal_exception')
+            Processed = 0; Succeeded = 0; Failed = 0; Pending = 0
+        }
+    }
+    $outcome = [string](Get-SUCliValue -Object $Result -Name 'Outcome' -Default 'failed')
+    $selectedValue = Get-SUCliValue -Object $Result -Name 'SelectedIds' -Default @()
+    $skippedValue = Get-SUCliValue -Object $Result -Name 'Skipped' -Default @()
+    $resultsValue = Get-SUCliValue -Object $Result -Name 'Results' -Default @()
+    $reasonsValue = Get-SUCliValue -Object $Result -Name 'Reasons' -Default @()
+    $failedSourcesValue = Get-SUCliValue -Object $Result -Name 'FailedSources' -Default @()
+    $selectedIds = @($selectedValue | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+    $reasons = @($reasonsValue | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+    $failedSources = @($failedSourcesValue | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
+
+    $skipped = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($skip in @($skippedValue)) {
+        if ($null -eq $skip) { continue }
+        $skipId = [string](Get-SUCliValue -Object $skip -Name 'Id' -Default '')
+        if ([string]::IsNullOrWhiteSpace($skipId)) {
+            $skipId = [string](Get-SUCliValue -Object $skip -Name 'PackageId' -Default '')
+        }
+        $skipFrom = [string](Get-SUCliValue -Object $skip -Name 'FromVersion' -Default '')
+        if ([string]::IsNullOrWhiteSpace($skipFrom)) {
+            $skipFrom = [string](Get-SUCliValue -Object $skip -Name 'Version' -Default '')
+        }
+        $skipTo = [string](Get-SUCliValue -Object $skip -Name 'ToVersion' -Default '')
+        if ([string]::IsNullOrWhiteSpace($skipTo)) {
+            $skipTo = [string](Get-SUCliValue -Object $skip -Name 'Available' -Default '')
+        }
+        $skipped.Add([pscustomobject]@{
+            Id             = $skipId
+            PackageId      = $skipId
+            Name           = [string](Get-SUCliValue -Object $skip -Name 'Name' -Default '')
+            Source         = [string](Get-SUCliValue -Object $skip -Name 'Source' -Default '')
+            Scope          = [string](Get-SUCliValue -Object $skip -Name 'Scope' -Default '')
+            FromVersion    = $skipFrom
+            ToVersion      = $skipTo
+            Version        = $skipFrom
+            Available      = $skipTo
+            InstallerTypes = @(Get-SUCliValue -Object $skip -Name 'InstallerTypes' -Default @())
+            Status         = 'skipped'
+            ReasonCode     = [string](Get-SUCliValue -Object $skip -Name 'ReasonCode' -Default '')
+            Reason         = [string](Get-SUCliValue -Object $skip -Name 'Reason' -Default '')
+            Eligible       = $false
+        })
+    }
+
+    $items = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($entry in @($resultsValue)) {
+        if ($null -eq $entry) { continue }
+        $entryId = [string](Get-SUCliValue -Object $entry -Name 'PackageId' -Default '')
+        if ([string]::IsNullOrWhiteSpace($entryId)) {
+            $entryId = [string](Get-SUCliValue -Object $entry -Name 'Id' -Default '')
+        }
+        $items.Add([pscustomobject]@{
+            Id                  = $entryId
+            PackageId           = $entryId
+            Name                = [string](Get-SUCliValue -Object $entry -Name 'Name' -Default '')
+            Source              = [string](Get-SUCliValue -Object $entry -Name 'Source' -Default '')
+            FromVersion         = [string](Get-SUCliValue -Object $entry -Name 'FromVersion' -Default '')
+            ToVersion           = [string](Get-SUCliValue -Object $entry -Name 'ToVersion' -Default '')
+            AfterVersion        = Get-SUCliValue -Object $entry -Name 'AfterVersion' -Default $null
+            Status              = [string](Get-SUCliValue -Object $entry -Name 'Status' -Default '')
+            ReasonCode          = Get-SUCliValue -Object $entry -Name 'ReasonCode' -Default $null
+            ErrorCode           = Get-SUCliValue -Object $entry -Name 'ReasonCode' -Default $null
+            Reason              = [string](Get-SUCliValue -Object $entry -Name 'Reason' -Default '')
+            ErrorText           = [string](Get-SUCliValue -Object $entry -Name 'ErrorText' -Default '')
+            ExitCode            = Get-SUCliValue -Object $entry -Name 'ExitCode' -Default $null
+            ExitCodeHex         = Get-SUCliValue -Object $entry -Name 'ExitCodeHex' -Default $null
+            StartedAtUtc        = Get-SUCliValue -Object $entry -Name 'StartedAtUtc' -Default $null
+            EndedAtUtc          = Get-SUCliValue -Object $entry -Name 'EndedAtUtc' -Default $null
+            DurationSeconds     = Get-SUCliValue -Object $entry -Name 'DurationSeconds' -Default $null
+            Attempt             = Get-SUCliValue -Object $entry -Name 'Attempt' -Default 0
+            AttemptsToday       = Get-SUCliValue -Object $entry -Name 'AttemptsToday' -Default 0
+            UserInterrupted     = [bool](Get-SUCliValue -Object $entry -Name 'UserInterrupted' -Default $false)
+            SafeCancelRequested = [bool](Get-SUCliValue -Object $entry -Name 'SafeCancelRequested' -Default $false)
+        })
+    }
+
+    $processed = [int](Get-SUCliValue -Object $Result -Name 'Processed' -Default 0)
+    $succeeded = [int](Get-SUCliValue -Object $Result -Name 'Succeeded' -Default 0)
+    $failed = [int](Get-SUCliValue -Object $Result -Name 'Failed' -Default 0)
+    $pending = [int](Get-SUCliValue -Object $Result -Name 'Pending' -Default 0)
+    $partialDiscoveryValue = Get-SUCliValue -Object $Result -Name 'PartialDiscovery' -Default $null
+    $partialDiscovery = if ($null -ne $partialDiscoveryValue) { [bool]$partialDiscoveryValue } else { $failedSources.Count -gt 0 }
+    $allSkipped = ($processed -eq 0 -and $failed -eq 0 -and $skipped.Count -gt 0)
+    $isSelection = (@($RequestedIds) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }).Count -gt 0
+    $success = ($outcome -in @('completed', 'no_updates', 'no_work')) -and ($failed -eq 0) -and
+        (-not $partialDiscovery) -and (-not $allSkipped) -and (-not ($isSelection -and $skipped.Count -gt 0))
+    $itemsArray = @($items.ToArray())
+    return [pscustomobject]@{
+        Action             = 'update'
+        Success            = [bool]$success
+        Outcome            = $outcome
+        Reason             = [string](Get-SUCliValue -Object $Result -Name 'Reason' -Default '')
+        Reasons            = @($reasons)
+        RequestedIds       = @($RequestedIds)
+        SelectedIds        = @($selectedIds)
+        Duplicates         = @($Duplicates)
+        Skipped            = @($skipped.ToArray())
+        SkippedCount       = $skipped.Count
+        AllSkipped         = [bool]$allSkipped
+        Processed          = $processed
+        Succeeded          = $succeeded
+        Failed             = $failed
+        Pending            = $pending
+        Items              = @($itemsArray)
+        Results            = @($itemsArray)
+        DiscoveryErrorCode = Get-SUCliValue -Object $Result -Name 'DiscoveryErrorCode' -Default $null
+        DiscoveryErrorText = Get-SUCliValue -Object $Result -Name 'DiscoveryErrorText' -Default $null
+        PartialDiscovery   = [bool]$partialDiscovery
+        FailedSources      = @($failedSources)
+        ErrorText          = Get-SUCliValue -Object $Result -Name 'ErrorText' -Default $null
+    }
+}
+
 function Invoke-SUUpdateCommand {
-    param([switch]$Manual)
+    param(
+        [switch]$Manual,
+        [string[]]$RequestedIds = @(),
+        [string[]]$Duplicates = @(),
+        [switch]$Json
+    )
+    $requested = @($RequestedIds | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
     $control = Read-SUControl
     if ($control.stopRequested) {
+        if ($Json) {
+            $pendingCount = @((Read-SUState).queue | Where-Object { $null -ne $_ }).Count
+            $stopResult = [pscustomobject]@{
+                Outcome = 'paused'; Reason = 'stop_requested'; Reasons = @('stop_requested')
+                Processed = 0; Succeeded = 0; Failed = 0; Pending = $pendingCount
+                RequestedIds = @($requested); SelectedIds = @(); Skipped = @(); Results = @()
+            }
+            Write-SUJsonOutput -Object (ConvertTo-SUUpdateResponse -Result $stopResult -RequestedIds $requested -Duplicates $Duplicates) -Depth 16
+            return 2
+        }
         Write-Host (Get-SUText 'update.stop_requested')
         return 2
     }
-    Write-Host (Get-SUText 'update.starting')
-    $result = Invoke-SUMaintenance -Trigger $(if ($Manual) { 'manual' } else { 'automatic' })
-    Write-Host (Format-SUMaintenanceResult -Result $result)
+    if (-not $Json) {
+        Write-Host (Get-SUText 'update.starting')
+    }
+    $result = $null
+    try {
+        if ($requested.Count -gt 0) {
+            $result = Invoke-SUMaintenance -Trigger $(if ($Manual) { 'manual' } else { 'automatic' }) -RequestedIds $requested
+        }
+        else {
+            $result = Invoke-SUMaintenance -Trigger $(if ($Manual) { 'manual' } else { 'automatic' })
+        }
+    }
+    catch {
+        if ($Json) {
+            $failure = [pscustomobject]@{
+                Outcome = 'failed'; Reason = 'internal_exception'; Reasons = @('internal_exception')
+                Processed = 0; Succeeded = 0; Failed = 0; Pending = 0
+                RequestedIds = @($requested); SelectedIds = @(); Skipped = @(); Results = @()
+                ErrorText = $_.Exception.Message
+            }
+            Write-SUJsonOutput -Object (ConvertTo-SUUpdateResponse -Result $failure -RequestedIds $requested -Duplicates $Duplicates) -Depth 16
+            return 1
+        }
+        throw
+    }
+    if ($Json) {
+        Write-SUJsonOutput -Object (ConvertTo-SUUpdateResponse -Result $result -RequestedIds $requested -Duplicates $Duplicates) -Depth 16
+    }
+    else {
+        Write-Host (Format-SUMaintenanceResult -Result $result)
+        $skippedValue = Get-SUCliValue -Object $result -Name 'Skipped' -Default @()
+        foreach ($skip in @($skippedValue)) {
+            if ($null -eq $skip) { continue }
+            $skipLine = '[{0}] {1} {2}' -f ([string](Get-SUCliValue -Object $skip -Name 'ReasonCode' -Default '')), ([string](Get-SUCliValue -Object $skip -Name 'Id' -Default '')), ([string](Get-SUCliValue -Object $skip -Name 'Reason' -Default ''))
+            Write-Host $skipLine.TrimEnd()
+        }
+        $itemValue = Get-SUCliValue -Object $result -Name 'Results' -Default @()
+        foreach ($item in @($itemValue)) {
+            if ($null -eq $item) { continue }
+            if ([string](Get-SUCliValue -Object $item -Name 'Status' -Default '') -ne 'failed') { continue }
+            $itemId = [string](Get-SUCliValue -Object $item -Name 'PackageId' -Default '')
+            if ([string]::IsNullOrWhiteSpace($itemId)) { $itemId = [string](Get-SUCliValue -Object $item -Name 'Id' -Default '') }
+            $itemLine = '[{0}] {1} {2}' -f ([string](Get-SUCliValue -Object $item -Name 'ReasonCode' -Default '')), $itemId, ([string](Get-SUCliValue -Object $item -Name 'ErrorText' -Default ''))
+            Write-Host $itemLine.TrimEnd()
+        }
+    }
     switch ([string]$result.Outcome) {
         'completed' { return 0 }
-        'no_updates' { return 0 }
+        'no_updates' {
+            $skippedResultValue = Get-SUCliValue -Object $result -Name 'Skipped' -Default @()
+            if (@($skippedResultValue | Where-Object { $null -ne $_ }).Count -gt 0) { return 1 }
+            return 0
+        }
         'no_work' { return 0 }
+        'blocked' { return 0 }
+        'paused' { return 0 }
+        'busy' { return 0 }
+        'interrupted' { return 0 }
         'partial_success' { return 1 }
         'failed' { return 1 }
         'discovery_failed' { return 1 }
@@ -656,11 +909,12 @@ function Invoke-SUCommand {
             return (Show-SUCheck -Json:$options.Json)
         }
         'update' {
-            if ($argumentList.Count -gt 0) {
-                Write-SUUsageError -Key 'cli.unknown_option' -ErrorArguments @($argumentList[0])
+            $options = Read-SUUpdateOptions -Arguments $argumentList
+            if (-not $options.Ok) {
+                Write-SUUsageError -Key $options.ErrorKey -ErrorArguments @($options.ErrorArguments)
                 return 2
             }
-            return (Invoke-SUUpdateCommand -Manual)
+            return (Invoke-SUUpdateCommand -Manual -RequestedIds @($options.Ids) -Duplicates @($options.Duplicates) -Json:$options.Json)
         }
         'pause' {
             $options = Read-SUPauseOptions -Arguments $argumentList

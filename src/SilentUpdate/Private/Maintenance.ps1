@@ -47,6 +47,593 @@ function New-SUQueueItemFromPackage {
     }
 }
 
+function Get-SUSelectionValue {
+    param(
+        [object]$Object,
+        [Parameter(Mandatory = $true)][string]$Name,
+        [object]$Default = $null
+    )
+    if ($null -eq $Object) { return $Default }
+    $property = $null
+    foreach ($candidate in $Object.PSObject.Properties) {
+        if ($candidate.Name -ieq $Name) { $property = $candidate; break }
+    }
+    if ($null -eq $property -or $null -eq $property.Value) { return $Default }
+    return $property.Value
+}
+
+function Get-SUSelectionReasonText {
+    param([string]$ReasonCode, [string]$Fallback = $null)
+    if (-not [string]::IsNullOrWhiteSpace($ReasonCode)) {
+        $key = "reason.$ReasonCode"
+        $text = Get-SUText $key
+        if (-not [string]::IsNullOrWhiteSpace($text) -and $text -ne $key) { return $text }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Fallback)) { return $Fallback }
+    if (-not [string]::IsNullOrWhiteSpace($ReasonCode)) { return $ReasonCode }
+    return ''
+}
+
+function Get-SUPlanSourceFailure {
+    param(
+        [object]$Plan,
+        [object]$Config
+    )
+    $failed = New-Object 'System.Collections.Generic.List[string]'
+    $keys = @{}
+    $addName = {
+        param($Name)
+        $text = ([string]$Name).Trim()
+        if ([string]::IsNullOrWhiteSpace($text)) { return }
+        $key = $text.ToLowerInvariant()
+        if (-not $keys.ContainsKey($key)) {
+            $keys[$key] = $true
+            $failed.Add($text)
+        }
+    }.GetNewClosure()
+
+    if ($null -ne $Plan) {
+        foreach ($propName in @('FailedSources', 'FailedSourceErrors', 'SourceErrors', 'DiscoverySourceErrors')) {
+            $prop = $Plan.PSObject.Properties[$propName]
+            if ($null -eq $prop -or $null -eq $prop.Value) { continue }
+            $value = $prop.Value
+            if ($value -is [System.Collections.IDictionary]) {
+                foreach ($entryKey in @($value.Keys)) { & $addName ([string]$entryKey) }
+            }
+            elseif ($value -is [string]) {
+                & $addName $value
+            }
+            else {
+                foreach ($entry in @($value)) {
+                    if ($null -eq $entry) { continue }
+                    if ($entry -is [string]) { & $addName $entry; continue }
+                    $entrySource = [string](Get-SUSelectionValue -Object $entry -Name 'Source' -Default '')
+                    if ([string]::IsNullOrWhiteSpace($entrySource)) {
+                        $entrySource = [string](Get-SUSelectionValue -Object $entry -Name 'Name' -Default '')
+                    }
+                    if (-not [string]::IsNullOrWhiteSpace($entrySource)) { & $addName $entrySource }
+                }
+            }
+        }
+    }
+
+    $errorText = [string](Get-SUSelectionValue -Object $Plan -Name 'DiscoveryErrorText' -Default '')
+    if (-not [string]::IsNullOrWhiteSpace($errorText)) {
+        $winget = Get-SUSelectionValue -Object $Config -Name 'winget' -Default $null
+        $configured = @((Get-SUSelectionValue -Object $winget -Name 'sources' -Default @('winget')) | Where-Object {
+            $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_)
+        } | ForEach-Object { ([string]$_).Trim() })
+        if ($configured.Count -eq 0) { $configured = @('winget') }
+        foreach ($segment in @($errorText -split ';')) {
+            $text = ([string]$segment).Trim()
+            if ([string]::IsNullOrWhiteSpace($text)) { continue }
+            $colon = $text.IndexOf(':')
+            if ($colon -le 0) { continue }
+            $candidate = $text.Substring(0, $colon).Trim()
+            if ($candidate.Length -gt 64) { continue }
+            $matched = $false
+            foreach ($name in $configured) {
+                if ($name.Equals($candidate, [StringComparison]::OrdinalIgnoreCase)) { $matched = $true; break }
+            }
+            if ($matched -or $candidate -match '^[A-Za-z0-9][A-Za-z0-9._-]*$') {
+                & $addName $candidate
+            }
+        }
+        if ($failed.Count -eq 0) {
+            foreach ($name in $configured) {
+                $escaped = [regex]::Escape($name)
+                if ($errorText -match ('(?i)(^|[^A-Za-z0-9._-])' + $escaped + '([^A-Za-z0-9._-]|$)')) {
+                    & $addName $name
+                }
+            }
+        }
+        if ($failed.Count -eq 0) { & $addName '*' }
+    }
+
+    return [pscustomobject]@{
+        HasPartialFailure = ($failed.Count -gt 0)
+        FailedSources     = @($failed.ToArray())
+        FailedSourceKeys  = $keys
+        ErrorText         = $errorText
+    }
+}
+
+function Test-SUSourceFailed {
+    param(
+        [object]$SourceFailure,
+        [string]$Source
+    )
+    if ($null -eq $SourceFailure) { return $false }
+    $keys = $SourceFailure.FailedSourceKeys
+    if ($null -eq $keys) { return $false }
+    $count = 0
+    foreach ($entryKey in @($keys.Keys)) { $count++ }
+    if ($count -eq 0) { return $false }
+    if ($keys.ContainsKey('*')) { return $true }
+    $text = ([string]$Source).Trim().ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($text)) { return $false }
+    return [bool]$keys.ContainsKey($text)
+}
+
+function Get-SUSelectionFailedSourceKeys {
+    param(
+        [object]$SourceFailure,
+        [string[]]$FailedSources = @()
+    )
+    $keys = @{}
+    if ($null -ne $SourceFailure) {
+        $prop = $SourceFailure.PSObject.Properties['FailedSourceKeys']
+        if ($null -ne $prop -and $null -ne $prop.Value) {
+            foreach ($entryKey in @($prop.Value.Keys)) {
+                $keys[([string]$entryKey).Trim().ToLowerInvariant()] = $true
+            }
+        }
+    }
+    foreach ($name in @($FailedSources)) {
+        if ($null -eq $name) { continue }
+        $text = ([string]$name).Trim().ToLowerInvariant()
+        if (-not [string]::IsNullOrWhiteSpace($text)) { $keys[$text] = $true }
+    }
+    return $keys
+}
+
+function Get-SUActiveConfiguredSources {
+    param([object]$Config)
+    $winget = Get-SUSelectionValue -Object $Config -Name 'winget' -Default $null
+    $rawSources = Get-SUSelectionValue -Object $winget -Name 'sources' -Default $null
+    if ($null -eq $rawSources) { $rawSources = @('winget') }
+    $excluded = @{}
+    foreach ($rawExcluded in @(Get-SUSelectionValue -Object $winget -Name 'excludedSources' -Default @())) {
+        if ($null -eq $rawExcluded) { continue }
+        $excludedText = ([string]$rawExcluded).Trim().ToLowerInvariant()
+        if (-not [string]::IsNullOrWhiteSpace($excludedText)) { $excluded[$excludedText] = $true }
+    }
+    $active = New-Object 'System.Collections.Generic.List[string]'
+    $seen = @{}
+    foreach ($rawSource in @($rawSources)) {
+        if ($null -eq $rawSource) { continue }
+        $sourceText = ([string]$rawSource).Trim().ToLowerInvariant()
+        if ([string]::IsNullOrWhiteSpace($sourceText)) { continue }
+        if ($excluded.ContainsKey($sourceText) -or $seen.ContainsKey($sourceText)) { continue }
+        $seen[$sourceText] = $true
+        $active.Add($sourceText)
+    }
+    return @($active.ToArray())
+}
+
+function Test-SUSelectionUniquePartialSourceBasis {
+    param(
+        [string]$Id,
+        [string]$Source,
+        [object]$Config,
+        [object]$SourceFailure,
+        [string[]]$FailedSources = @()
+    )
+    $failedKeys = Get-SUSelectionFailedSourceKeys -SourceFailure $SourceFailure -FailedSources $FailedSources
+    if ($failedKeys.Count -eq 0 -or $failedKeys.ContainsKey('*')) { return $false }
+    $candidateSource = ([string]$Source).Trim().ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($candidateSource)) { return $false }
+    if ($failedKeys.ContainsKey($candidateSource)) { return $false }
+
+    $official = @('winget', 'msstore')
+    foreach ($failedKey in @($failedKeys.Keys)) {
+        if ($official -notcontains ([string]$failedKey)) { return $false }
+    }
+    $activeSources = @(Get-SUActiveConfiguredSources -Config $Config)
+    if ($activeSources.Count -eq 0) { return $false }
+    foreach ($activeSource in $activeSources) {
+        if ($official -notcontains ([string]$activeSource)) { return $false }
+    }
+
+    $idText = ([string]$Id).Trim()
+    if ([string]::IsNullOrWhiteSpace($idText)) { return $false }
+    if ($candidateSource -eq 'winget') {
+        if ($idText -match '\.') { return $true }
+        return $false
+    }
+    if ($candidateSource -eq 'msstore') {
+        if ($idText -match '\.') { return $false }
+        if ($idText -match '^[A-Za-z0-9]{12}$') { return $true }
+        return $false
+    }
+    return $false
+}
+
+function Set-SUQueueItemSourceUnverified {
+    param(
+        [object]$Item,
+        [bool]$Unverified = $true
+    )
+    if ($null -eq $Item) { return }
+    $Item | Add-Member -NotePropertyName 'SourceUnverified' -NotePropertyValue ([bool]$Unverified) -Force
+}
+
+function Test-SUQueueItemSourceUnverified {
+    param([object]$Item)
+    if ($null -eq $Item) { return $false }
+    $property = $Item.PSObject.Properties['SourceUnverified']
+    if ($null -eq $property -or $null -eq $property.Value) { return $false }
+    return [bool]$property.Value
+}
+
+function New-SUSkippedSelectionEntry {
+    param(
+        [object]$Package,
+        [string]$Id = '',
+        [Parameter(Mandatory = $true)][string]$ReasonCode,
+        [string]$Reason = ''
+    )
+    $resolvedId = $Id
+    if ([string]::IsNullOrWhiteSpace($resolvedId)) {
+        $resolvedId = [string](Get-SUSelectionValue -Object $Package -Name 'Id' -Default '')
+    }
+    $version = [string](Get-SUSelectionValue -Object $Package -Name 'Version' -Default '')
+    if ([string]::IsNullOrWhiteSpace($version)) {
+        $version = [string](Get-SUSelectionValue -Object $Package -Name 'FromVersion' -Default '')
+    }
+    $available = [string](Get-SUSelectionValue -Object $Package -Name 'Available' -Default '')
+    if ([string]::IsNullOrWhiteSpace($available)) {
+        $available = [string](Get-SUSelectionValue -Object $Package -Name 'ToVersion' -Default '')
+    }
+    $reasonText = Get-SUSelectionReasonText -ReasonCode $ReasonCode -Fallback $Reason
+    return [pscustomobject]@{
+        Id             = $resolvedId
+        PackageId      = $resolvedId
+        Name           = [string](Get-SUSelectionValue -Object $Package -Name 'Name' -Default '')
+        Source         = [string](Get-SUSelectionValue -Object $Package -Name 'Source' -Default '')
+        Scope          = [string](Get-SUSelectionValue -Object $Package -Name 'Scope' -Default '')
+        FromVersion    = $version
+        ToVersion      = $available
+        Version        = $version
+        Available      = $available
+        InstallerTypes = @(Get-SUSelectionValue -Object $Package -Name 'InstallerTypes' -Default @())
+        Status         = 'skipped'
+        ReasonCode     = $ReasonCode
+        Reason         = $reasonText
+        Eligible       = $false
+    }
+}
+
+function Get-SUAmbiguousIdReport {
+    param([object[]]$Items = @())
+
+    $groups = @{}
+    $order = New-Object 'System.Collections.Generic.List[string]'
+    $cleanItems = @($Items | Where-Object { $null -ne $_ })
+    foreach ($item in $cleanItems) {
+        $id = ([string](Get-SUSelectionValue -Object $item -Name 'Id' -Default '')).Trim()
+        if ([string]::IsNullOrWhiteSpace($id)) { continue }
+        $key = $id.ToLowerInvariant()
+        if (-not $groups.ContainsKey($key)) {
+            $groups[$key] = New-Object 'System.Collections.Generic.List[object]'
+            $order.Add($key)
+        }
+        $groups[$key].Add($item)
+    }
+
+    $keys = @{}
+    $notes = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($key in $order) {
+        $group = $groups[$key]
+        if ($group.Count -le 1) { continue }
+        $keys[$key] = $true
+        $sources = @($group | ForEach-Object {
+            ([string](Get-SUSelectionValue -Object $_ -Name 'Source' -Default '')).Trim().ToLowerInvariant()
+        } | Sort-Object -Unique)
+        $reasonCode = if ($sources.Count -gt 1) { 'ambiguous_source' } else { 'ambiguous_candidate' }
+        $first = $group[0]
+        $reasonText = if ($sources.Count -gt 1) {
+            'ambiguous_source: ' + ($sources -join ', ')
+        }
+        else {
+            'ambiguous_candidate: ' + [string](Get-SUSelectionValue -Object $first -Name 'Id' -Default '')
+        }
+        $notes.Add((New-SUSkippedSelectionEntry -Package $first -ReasonCode $reasonCode -Reason $reasonText))
+    }
+    return [pscustomobject]@{
+        Keys  = $keys
+        Notes = @($notes.ToArray())
+    }
+}
+
+function New-SUSelectionQueueItem {
+    param(
+        [Parameter(Mandatory = $true)][object]$Package,
+        [Parameter(Mandatory = $true)][string]$NowUtc
+    )
+    $installerTypes = @(Get-SUSelectionValue -Object $Package -Name 'InstallerTypes' -Default @())
+    $fromVersion = [string](Get-SUSelectionValue -Object $Package -Name 'Version' -Default '')
+    if ([string]::IsNullOrWhiteSpace($fromVersion)) {
+        $fromVersion = [string](Get-SUSelectionValue -Object $Package -Name 'FromVersion' -Default '')
+    }
+    $toVersion = [string](Get-SUSelectionValue -Object $Package -Name 'Available' -Default '')
+    if ([string]::IsNullOrWhiteSpace($toVersion)) {
+        $toVersion = [string](Get-SUSelectionValue -Object $Package -Name 'ToVersion' -Default '')
+    }
+    return [pscustomobject]@{
+        Id                  = [string](Get-SUSelectionValue -Object $Package -Name 'Id' -Default '')
+        Name                = [string](Get-SUSelectionValue -Object $Package -Name 'Name' -Default '')
+        Source              = [string](Get-SUSelectionValue -Object $Package -Name 'Source' -Default '')
+        FromVersion         = $fromVersion
+        ToVersion           = $toVersion
+        Scope               = [string](Get-SUSelectionValue -Object $Package -Name 'Scope' -Default 'User')
+        InstallerTypes      = @($installerTypes)
+        Status              = 'pending'
+        AttemptsToday       = 0
+        AttemptDate         = $null
+        TotalAttempts       = 0
+        NextEligibleAtUtc   = $NowUtc
+        LastAttemptAtUtc    = $null
+        LastExitCode        = $null
+        LastExitCodeHex     = $null
+        LastErrorCode       = $null
+        LastErrorText       = $null
+        LastDurationSeconds = $null
+    }
+}
+
+function Get-SUSelectionCandidateRejection {
+    param(
+        [Parameter(Mandatory = $true)][object]$Candidate,
+        [Parameter(Mandatory = $true)][object]$Config
+    )
+
+    $id = ([string](Get-SUSelectionValue -Object $Candidate -Name 'Id' -Default '')).Trim()
+    $name = [string](Get-SUSelectionValue -Object $Candidate -Name 'Name' -Default '')
+    $source = ([string](Get-SUSelectionValue -Object $Candidate -Name 'Source' -Default '')).Trim()
+    if ([string]::IsNullOrWhiteSpace($id) -or [string]::IsNullOrWhiteSpace($source)) {
+        return 'invalid_candidate'
+    }
+    $filterReason = Test-SUPackageFilter -Config $Config -Id $id -Name $name -Source $source
+    if ($null -ne $filterReason -and -not [string]::IsNullOrWhiteSpace([string]$filterReason)) {
+        return [string]$filterReason
+    }
+
+    $winget = Get-SUSelectionValue -Object $Config -Name 'winget' -Default $null
+    $onlyUserScope = [bool](Get-SUSelectionValue -Object $winget -Name 'onlyUserScope' -Default $true)
+    $skipUnknownScope = [bool](Get-SUSelectionValue -Object $winget -Name 'skipUnknownScope' -Default $true)
+    $skipUnsafeInstaller = [bool](Get-SUSelectionValue -Object $winget -Name 'skipUnsafeInstaller' -Default $true)
+    $elevationEnabled = $false
+    try { $elevationEnabled = [bool](Test-SUAdminModeEnabled -Config $Config) } catch { $elevationEnabled = $false }
+
+    $scope = ([string](Get-SUSelectionValue -Object $Candidate -Name 'Scope' -Default '')).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($scope)) {
+        if ($onlyUserScope -and -not $elevationEnabled -and -not $scope.Equals('User', [StringComparison]::OrdinalIgnoreCase)) {
+            if ($scope.Equals('Machine', [StringComparison]::OrdinalIgnoreCase)) { return 'scope_machine' }
+            if ($skipUnknownScope) { return 'scope_unknown' }
+        }
+        if ($scope.Equals('Unknown', [StringComparison]::OrdinalIgnoreCase) -and $skipUnknownScope) {
+            return 'scope_unknown'
+        }
+    }
+
+    if ($skipUnsafeInstaller) {
+        $silentProperty = $Candidate.PSObject.Properties['SilentSafe']
+        if ($null -ne $silentProperty -and $null -ne $silentProperty.Value -and -not [bool]$silentProperty.Value) {
+            return 'unsafe_interactive_installer'
+        }
+    }
+    return $null
+}
+
+function Resolve-SUSelectionCandidates {
+    param(
+        [Parameter(Mandatory = $true)][object]$Plan,
+        [string[]]$RequestedIds = @(),
+        [object[]]$ExistingQueue = @(),
+        [Parameter(Mandatory = $true)][object]$Config,
+        [Parameter(Mandatory = $true)][string]$NowUtc,
+        [bool]$PartialDiscoveryFailure = $false,
+        [string[]]$FailedSources = @(),
+        [object]$SourceFailure = $null
+    )
+
+    $byId = @{}
+    $planEntries = @()
+    $allValue = Get-SUSelectionValue -Object $Plan -Name 'All' -Default $null
+    if ($null -ne $allValue -and @($allValue).Count -gt 0) { $planEntries = @($allValue) }
+    foreach ($entry in $planEntries) {
+        if ($null -eq $entry) { continue }
+        $entryId = ([string](Get-SUSelectionValue -Object $entry -Name 'Id' -Default '')).Trim()
+        if ([string]::IsNullOrWhiteSpace($entryId)) { continue }
+        $key = $entryId.ToLowerInvariant()
+        if (-not $byId.ContainsKey($key)) { $byId[$key] = New-Object 'System.Collections.Generic.List[object]' }
+        $byId[$key].Add($entry)
+    }
+    $eligibleValue = Get-SUSelectionValue -Object $Plan -Name 'Eligible' -Default $null
+    if ($null -ne $eligibleValue) {
+        foreach ($entry in @($eligibleValue)) {
+            if ($null -eq $entry) { continue }
+            $entryId = ([string](Get-SUSelectionValue -Object $entry -Name 'Id' -Default '')).Trim()
+            if ([string]::IsNullOrWhiteSpace($entryId)) { continue }
+            $key = $entryId.ToLowerInvariant()
+            if (-not $byId.ContainsKey($key)) {
+                $byId[$key] = New-Object 'System.Collections.Generic.List[object]'
+                $byId[$key].Add($entry)
+            }
+        }
+    }
+    $skippedValue = Get-SUSelectionValue -Object $Plan -Name 'Skipped' -Default $null
+    if ($null -ne $skippedValue) {
+        foreach ($entry in @($skippedValue)) {
+            if ($null -eq $entry) { continue }
+            $entryId = ([string](Get-SUSelectionValue -Object $entry -Name 'Id' -Default '')).Trim()
+            if ([string]::IsNullOrWhiteSpace($entryId)) { continue }
+            $key = $entryId.ToLowerInvariant()
+            if (-not $byId.ContainsKey($key)) {
+                $byId[$key] = New-Object 'System.Collections.Generic.List[object]'
+                $byId[$key].Add($entry)
+            }
+        }
+    }
+
+    $existingById = @{}
+    foreach ($item in @($ExistingQueue)) {
+        if ($null -eq $item) { continue }
+        $itemId = ([string](Get-SUSelectionValue -Object $item -Name 'Id' -Default '')).Trim()
+        if ([string]::IsNullOrWhiteSpace($itemId)) { continue }
+        $key = $itemId.ToLowerInvariant()
+        if (-not $existingById.ContainsKey($key)) { $existingById[$key] = New-Object 'System.Collections.Generic.List[object]' }
+        $existingById[$key].Add($item)
+    }
+
+    $maxAttemptsPerDay = 0
+    $retry = Get-SUSelectionValue -Object (Get-SUSelectionValue -Object $Config -Name 'schedule' -Default $null) -Name 'retry' -Default $null
+    if ($null -ne $retry) {
+        try { $maxAttemptsPerDay = [int](Get-SUSelectionValue -Object $retry -Name 'maxAttemptsPerDay' -Default 0) } catch { $maxAttemptsPerDay = 0 }
+    }
+    $today = Get-SULocalDateText
+
+    $queueItems = New-Object 'System.Collections.Generic.List[object]'
+    $skipped = New-Object 'System.Collections.Generic.List[object]'
+    $selectedIds = New-Object 'System.Collections.Generic.List[string]'
+    $seenRequested = @{}
+    $failedSourceKeys = Get-SUSelectionFailedSourceKeys -SourceFailure $SourceFailure -FailedSources $FailedSources
+    $failedSourceList = @($FailedSources | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if ($failedSourceList.Count -eq 0 -and $null -ne $SourceFailure) {
+        $failedSourceList = @(Get-SUSelectionValue -Object $SourceFailure -Name 'FailedSources' -Default @() | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    }
+    $partialFailureReason = 'ambiguous_source: discovery incomplete'
+    if ($failedSourceList.Count -gt 0) { $partialFailureReason += ' (failed: ' + ($failedSourceList -join ', ') + ')' }
+
+    foreach ($requested in @($RequestedIds)) {
+        $requestedId = ([string]$requested).Trim()
+        if ([string]::IsNullOrWhiteSpace($requestedId)) { continue }
+        $key = $requestedId.ToLowerInvariant()
+        if ($seenRequested.ContainsKey($key)) { continue }
+        $seenRequested[$key] = $true
+
+        if (-not $byId.ContainsKey($key)) {
+            $skipped.Add((New-SUSkippedSelectionEntry -Package $null -Id $requestedId -ReasonCode 'unknown_id'))
+            continue
+        }
+        $entries = $byId[$key]
+        $eligibleEntries = @($entries | Where-Object {
+            $isEligible = [bool](Get-SUSelectionValue -Object $_ -Name 'Eligible' -Default $false)
+            $entryStatus = [string](Get-SUSelectionValue -Object $_ -Name 'Status' -Default '')
+            return ($isEligible -or $entryStatus.Equals('eligible', [StringComparison]::OrdinalIgnoreCase))
+        })
+        if ($eligibleEntries.Count -eq 0) {
+            $primary = $entries[0]
+            $reasonCode = [string](Get-SUSelectionValue -Object $primary -Name 'ReasonCode' -Default '')
+            if ([string]::IsNullOrWhiteSpace($reasonCode)) { $reasonCode = 'not_eligible' }
+            $reason = [string](Get-SUSelectionValue -Object $primary -Name 'Reason' -Default '')
+            $skipped.Add((New-SUSkippedSelectionEntry -Package $primary -Id ([string](Get-SUSelectionValue -Object $primary -Name 'Id' -Default $requestedId)) -ReasonCode $reasonCode -Reason $reason))
+            continue
+        }
+        if ($eligibleEntries.Count -gt 1) {
+            $ambiguity = Get-SUAmbiguousIdReport -Items $eligibleEntries
+            if (@($ambiguity.Notes).Count -gt 0) { $skipped.Add($ambiguity.Notes[0]) }
+            else { $skipped.Add((New-SUSkippedSelectionEntry -Package $eligibleEntries[0] -ReasonCode 'ambiguous_candidate')) }
+            continue
+        }
+
+        $candidate = $eligibleEntries[0]
+        $candidateSource = ([string](Get-SUSelectionValue -Object $candidate -Name 'Source' -Default '')).Trim()
+        $rejection = Get-SUSelectionCandidateRejection -Candidate $candidate -Config $Config
+        if ($null -ne $rejection -and -not [string]::IsNullOrWhiteSpace([string]$rejection)) {
+            $rejectionText = [string](Get-SUSelectionValue -Object $candidate -Name 'Reason' -Default '')
+            $skipped.Add((New-SUSkippedSelectionEntry -Package $candidate -ReasonCode ([string]$rejection) -Reason $rejectionText))
+            continue
+        }
+        if ($PartialDiscoveryFailure -and $failedSourceKeys.ContainsKey($candidateSource.ToLowerInvariant())) {
+            $skipped.Add((New-SUSkippedSelectionEntry -Package $candidate -ReasonCode 'ambiguous_source' -Reason $partialFailureReason))
+            continue
+        }
+
+        $runItem = $null
+        if ($existingById.ContainsKey($key)) {
+            $existingMatches = $existingById[$key]
+            if ($existingMatches.Count -gt 1) {
+                $ambiguity = Get-SUAmbiguousIdReport -Items $existingMatches
+                if (@($ambiguity.Notes).Count -gt 0) { $skipped.Add($ambiguity.Notes[0]) }
+                else { $skipped.Add((New-SUSkippedSelectionEntry -Package $candidate -ReasonCode 'ambiguous_candidate')) }
+                continue
+            }
+            $existing = $existingMatches[0]
+            $existingSource = ([string](Get-SUSelectionValue -Object $existing -Name 'Source' -Default '')).Trim()
+            if (-not $existingSource.Equals($candidateSource, [StringComparison]::OrdinalIgnoreCase)) {
+                $skipped.Add((New-SUSkippedSelectionEntry -Package $candidate -ReasonCode 'source_mismatch' -Reason ('source_mismatch: queue=' + $existingSource + ', plan=' + $candidateSource)))
+                continue
+            }
+            $attemptsToday = 0
+            try { $attemptsToday = [int](Get-SUSelectionValue -Object $existing -Name 'AttemptsToday' -Default 0) } catch { $attemptsToday = 0 }
+            $attemptDate = [string](Get-SUSelectionValue -Object $existing -Name 'AttemptDate' -Default '')
+            if ($maxAttemptsPerDay -gt 0 -and $attemptDate -eq $today -and $attemptsToday -ge $maxAttemptsPerDay) {
+                $skipped.Add((New-SUSkippedSelectionEntry -Package $candidate -ReasonCode 'daily_limit'))
+                continue
+            }
+            $runItem = Copy-SUQueueItem -Item $existing
+            $runItem.Id = [string](Get-SUSelectionValue -Object $candidate -Name 'Id' -Default $runItem.Id)
+            $runItem.Name = [string](Get-SUSelectionValue -Object $candidate -Name 'Name' -Default $runItem.Name)
+            $runItem.Source = $candidateSource
+            $runItem.FromVersion = [string](Get-SUSelectionValue -Object $candidate -Name 'Version' -Default $runItem.FromVersion)
+            $runItem.ToVersion = [string](Get-SUSelectionValue -Object $candidate -Name 'Available' -Default $runItem.ToVersion)
+            $runItem.Scope = [string](Get-SUSelectionValue -Object $candidate -Name 'Scope' -Default $runItem.Scope)
+            $runItem.InstallerTypes = @(Get-SUSelectionValue -Object $candidate -Name 'InstallerTypes' -Default @())
+            Set-SUQueueItemSourceUnverified -Item $runItem -Unverified $false
+        }
+        else {
+            if ($PartialDiscoveryFailure) {
+                $candidateId = [string](Get-SUSelectionValue -Object $candidate -Name 'Id' -Default $requestedId)
+                $uniqueBasis = Test-SUSelectionUniquePartialSourceBasis -Id $candidateId -Source $candidateSource -Config $Config -SourceFailure $SourceFailure -FailedSources $FailedSources
+                if (-not $uniqueBasis) {
+                    $skipped.Add((New-SUSkippedSelectionEntry -Package $candidate -ReasonCode 'ambiguous_source' -Reason $partialFailureReason))
+                    continue
+                }
+            }
+            $runItem = New-SUSelectionQueueItem -Package $candidate -NowUtc $NowUtc
+        }
+
+        $queueItems.Add($runItem)
+        $selectedIds.Add([string](Get-SUSelectionValue -Object $candidate -Name 'Id' -Default $requestedId))
+    }
+
+    return [pscustomobject]@{
+        Items       = @($queueItems.ToArray())
+        Skipped     = @($skipped.ToArray())
+        SelectedIds = @($selectedIds.ToArray())
+    }
+}
+
+function New-SUMaintenanceHooks {
+    param([Parameter(Mandatory = $true)][object]$Config)
+    return @{
+        OnPackageStart = {
+            param($queueItem, $activeRunId)
+            Set-SUMaintenanceActivePackageState -Item $queueItem -RunId $activeRunId
+        }.GetNewClosure()
+        OnPackageEnd = {
+            param($queueItem, $packageResult)
+            $remainingItem = $null
+            if ($null -ne $packageResult -and [string]$packageResult.Status -ne 'success') {
+                $remainingItem = Update-SUQueueItemAfterFailure -Item (Copy-SUQueueItem -Item $queueItem) -Result $packageResult -Config $Config
+            }
+            Set-SUMaintenancePackageEndedState -ItemId ([string]$queueItem.Id) -RemainingItem $remainingItem -ItemSource ([string]$queueItem.Source)
+        }.GetNewClosure()
+    }
+}
+
 function Update-SUQueueItemAfterFailure {
     param(
         [Parameter(Mandatory = $true)][object]$Item,
@@ -147,12 +734,20 @@ function Set-SUMaintenanceActivePackageState {
 function Set-SUMaintenancePackageEndedState {
     param(
         [string]$ItemId,
-        [object]$RemainingItem
+        [object]$RemainingItem,
+        [string]$ItemSource = $null
     )
+    $sourceFilter = ([string]$ItemSource).Trim()
     [void](Update-SUState -Mutate {
         param($s)
         $s.activePackage = $null
-        $preserved = @($s.queue | Where-Object { $null -ne $_ -and [string]$_.Id -ne $ItemId })
+        $preserved = @($s.queue | Where-Object {
+            if ($null -eq $_) { return $false }
+            if ([string]$_.Id -ne $ItemId) { return $true }
+            if ([string]::IsNullOrWhiteSpace($sourceFilter)) { return $false }
+            $existingSource = [string](Get-SUSelectionValue -Object $_ -Name 'Source' -Default '')
+            return (-not $existingSource.Trim().Equals($sourceFilter, [StringComparison]::OrdinalIgnoreCase))
+        })
         if ($null -ne $RemainingItem) {
             $s.queue = @($preserved + @($RemainingItem))
         }
@@ -182,6 +777,35 @@ function Invoke-SUQueue {
     $failed = 0
     $processed = 0
     $root = Get-SURootPath
+    $ambiguity = Get-SUAmbiguousIdReport -Items @($pending.ToArray())
+    if ($ambiguity.Keys.Count -gt 0) {
+        for ($index = $pending.Count - 1; $index -ge 0; $index--) {
+            $pendingItem = $pending[$index]
+            $pendingId = ([string](Get-SUSelectionValue -Object $pendingItem -Name 'Id' -Default '')).Trim().ToLowerInvariant()
+            if ($ambiguity.Keys.ContainsKey($pendingId)) {
+                $pending.RemoveAt($index)
+                $deferred.Insert(0, $pendingItem)
+            }
+        }
+        if (@($ambiguity.Notes).Count -gt 0) {
+            Add-SUSkippedHistoryEntries -Skipped @($ambiguity.Notes) -RunId $RunId -Trigger $Trigger -Config $Config
+            foreach ($ambiguityNote in @($ambiguity.Notes)) {
+                Write-SULog -Event 'candidate_skipped' -Config $Config -Data @{
+                    run_id = $RunId; package_id = $ambiguityNote.Id; reason_code = $ambiguityNote.ReasonCode
+                }
+            }
+        }
+    }
+    for ($index = $pending.Count - 1; $index -ge 0; $index--) {
+        $unverifiedItem = $pending[$index]
+        if (Test-SUQueueItemSourceUnverified -Item $unverifiedItem) {
+            $pending.RemoveAt($index)
+            $deferred.Insert(0, $unverifiedItem)
+            Write-SULog -Event 'candidate_skipped' -Config $Config -Data @{
+                run_id = $RunId; package_id = [string](Get-SUSelectionValue -Object $unverifiedItem -Name 'Id' -Default ''); reason_code = 'source_unverified'
+            }
+        }
+    }
     $idleThresholdSeconds = [double]$Config.monitor.idleThresholdMinutes * 60.0
 
     $getControlHook = if ($Hooks.ContainsKey('GetControl')) { $Hooks.GetControl } else {
@@ -531,11 +1155,174 @@ function Update-SUMaintenancePauseState {
     return $state
 }
 
+function Invoke-SUSelectionMaintenance {
+    param(
+        [Parameter(Mandatory = $true)][object]$Config,
+        [string]$RootPath,
+        [Parameter(Mandatory = $true)][object]$State,
+        [Parameter(Mandatory = $true)][string]$Trigger,
+        [switch]$Manual,
+        [Parameter(Mandatory = $true)][string]$RunId,
+        [string[]]$RequestedIds = @()
+    )
+
+    $requestedList = @($RequestedIds | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_) })
+    $selectionStarted = Get-SUNowUtcString
+    $existingQueue = @($State.queue | Where-Object { $null -ne $_ })
+    $pendingBefore = $existingQueue.Count
+
+    $safety = Test-SUSafety -Config $Config -RootPath $RootPath -RequireIdle:(-not $Manual)
+    if ($null -eq $safety -or -not [bool]$safety.Ok) {
+        $reasons = if ($null -ne $safety) { @($safety.Reasons) } else { @('safety_probe_failed') }
+        [void](Update-SUMaintenancePauseState -Reasons $reasons -Snapshot $safety.Snapshot -Config $Config)
+        return [pscustomobject]@{
+            RunId = $RunId; Outcome = 'blocked'; Reason = [string]@($reasons)[0]; Reasons = @($reasons)
+            Processed = 0; Succeeded = 0; Failed = 0; Pending = $pendingBefore
+            RequestedIds = @($requestedList); SelectedIds = @(); Skipped = @(); Results = @()
+            DiscoveryErrorCode = $null; DiscoveryErrorText = $null; FailedSources = @(); PartialDiscovery = $false
+        }
+    }
+
+    Write-SULog -Event 'discovery_started' -Config $Config -Data @{ run_id = $RunId }
+    $plan = Get-SUUpgradePlan -Config $Config -RootPath $RootPath
+    if ($null -eq $plan -or -not [bool](Get-SUSelectionValue -Object $plan -Name 'DiscoverySucceeded' -Default $false)) {
+        $discoveryCode = [string](Get-SUSelectionValue -Object $plan -Name 'DiscoveryErrorCode' -Default 'discovery_failed')
+        if ([string]::IsNullOrWhiteSpace($discoveryCode)) { $discoveryCode = 'discovery_failed' }
+        $discoveryText = [string](Get-SUSelectionValue -Object $plan -Name 'DiscoveryErrorText' -Default '')
+        Write-SULog -Event 'discovery_failed' -Level 'WARN' -Config $Config -Data @{
+            run_id = $RunId; error_code = $discoveryCode; error = $discoveryText
+        }
+        return [pscustomobject]@{
+            RunId = $RunId; Outcome = 'discovery_failed'; Reason = $discoveryCode; Reasons = @($discoveryCode)
+            Processed = 0; Succeeded = 0; Failed = 0; Pending = $pendingBefore
+            RequestedIds = @($requestedList); SelectedIds = @(); Skipped = @(); Results = @()
+            DiscoveryErrorCode = $discoveryCode; DiscoveryErrorText = $discoveryText
+            FailedSources = @(); PartialDiscovery = $false
+        }
+    }
+
+    $selectionSourceFailure = Get-SUPlanSourceFailure -Plan $plan -Config $Config
+    $selectionPartialDiscovery = [bool]$selectionSourceFailure.HasPartialFailure
+    $selectionFailedSources = @($selectionSourceFailure.FailedSources)
+    $selectionDiscoveryErrorText = [string]$selectionSourceFailure.ErrorText
+    $resolution = Resolve-SUSelectionCandidates -Plan $plan -RequestedIds $requestedList -ExistingQueue $existingQueue -Config $Config -NowUtc (Get-SUNowUtcString) -PartialDiscoveryFailure $selectionPartialDiscovery -FailedSources $selectionFailedSources -SourceFailure $selectionSourceFailure
+    $selectedIds = @($resolution.SelectedIds)
+    $skippedEntries = @($resolution.Skipped)
+    $queueToRun = @($resolution.Items)
+    $skipReasons = @($skippedEntries | ForEach-Object { [string]$_.ReasonCode } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+    if ($selectionPartialDiscovery -and -not ($skipReasons -contains 'discovery_partial_failure')) {
+        $skipReasons = @($skipReasons) + @('discovery_partial_failure')
+    }
+
+    if ($queueToRun.Count -eq 0) {
+        $outcome = if ($skippedEntries.Count -gt 0) { 'failed' } else { 'no_work' }
+        $primaryReason = if ($skipReasons.Count -gt 0) { [string]$skipReasons[0] } else { 'no_work' }
+        Write-SULog -Event 'maintenance_complete' -Config $Config -Data @{
+            run_id = $RunId; outcome = $outcome; processed = 0; succeeded = 0; failed = 0; pending = $pendingBefore
+        }
+        return [pscustomobject]@{
+            RunId = $RunId; Outcome = $outcome; Reason = $primaryReason; Reasons = @($skipReasons)
+            Processed = 0; Succeeded = 0; Failed = 0; Pending = $pendingBefore
+            RequestedIds = @($requestedList); SelectedIds = @(); Skipped = @($skippedEntries); Results = @()
+            DiscoveryErrorCode = $null; DiscoveryErrorText = $selectionDiscoveryErrorText
+            FailedSources = @($selectionFailedSources); PartialDiscovery = $selectionPartialDiscovery
+        }
+    }
+
+    $selectedKeyMap = @{}
+    foreach ($selectedId in $selectedIds) {
+        $selectedKeyMap[([string]$selectedId).Trim().ToLowerInvariant()] = $true
+    }
+    $unselected = @($existingQueue | Where-Object {
+        $itemId = ([string](Get-SUSelectionValue -Object $_ -Name 'Id' -Default '')).Trim().ToLowerInvariant()
+        return (-not $selectedKeyMap.ContainsKey($itemId))
+    })
+    [void](Update-SUState -Mutate {
+        param($s)
+        $s.queue = @($unselected + $queueToRun)
+        $s.activePackage = $null
+        $s.phase = 'maintaining'
+        $s.lastPauseReasons = @()
+    })
+
+    $hooks = New-SUMaintenanceHooks -Config $Config
+    $queueResult = Invoke-SUQueue -Config $Config -Queue $queueToRun -RunId $RunId -Trigger $Trigger -Manual:$Manual -Hooks $hooks
+    $ended = Get-SUNowUtcString
+    $combinedQueue = @($unselected) + @($queueResult.Queue | Where-Object { $null -ne $_ })
+    $outcome = [string]$queueResult.Outcome
+    $reasonList = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($reason in @($queueResult.Reasons)) {
+        $reasonText = [string]$reason
+        if (-not [string]::IsNullOrWhiteSpace($reasonText) -and -not $reasonList.Contains($reasonText)) { $reasonList.Add($reasonText) }
+    }
+    foreach ($skipReason in @($skipReasons)) {
+        $skipText = [string]$skipReason
+        if (-not [string]::IsNullOrWhiteSpace($skipText) -and -not $reasonList.Contains($skipText)) { $reasonList.Add($skipText) }
+    }
+    if ($skippedEntries.Count -gt 0 -and $outcome -in @('completed', 'no_updates', 'no_work', 'failed')) {
+        $outcome = 'partial_success'
+    }
+    $primaryReason = [string]$queueResult.Reason
+    if ([string]::IsNullOrWhiteSpace($primaryReason) -and $skipReasons.Count -gt 0 -and $outcome -eq 'partial_success') {
+        $primaryReason = [string]$skipReasons[0]
+    }
+    $reasonsArray = @($reasonList.ToArray())
+    $summary = [pscustomobject]@{
+        RunId = $RunId; Trigger = $Trigger; StartedAtUtc = $selectionStarted; EndedAtUtc = $ended
+        Outcome = $outcome; Processed = [int]$queueResult.Processed; Succeeded = [int]$queueResult.Succeeded
+        Failed = [int]$queueResult.Failed; Pending = $combinedQueue.Count; Reasons = @($reasonsArray)
+    }
+    $resultOrphanPid = $queueResult.PSObject.Properties['OrphanProcessId']
+    $resultOrphanPackage = $queueResult.PSObject.Properties['OrphanPackageId']
+    [void](Update-SUState -Mutate {
+        param($s)
+        $s.queue = @($combinedQueue)
+        $s.activePackage = $null
+        $s.lastMaintenance = $summary
+        if ($outcome -eq 'blocked') {
+            $s.phase = 'blocked'
+            $s.lastPauseReasons = @($queueResult.Reasons)
+        }
+        elseif ($outcome -eq 'interrupted') {
+            $s.phase = if ([string]$queueResult.Reason -eq 'outside_window') { 'paused' } else { 'interrupted' }
+            $s.lastPauseReasons = @($queueResult.Reasons)
+        }
+        else {
+            $s.phase = 'idle'
+            $s.lastPauseReasons = @()
+        }
+        if ($null -ne $resultOrphanPid -and $null -ne $resultOrphanPid.Value) {
+            $s.orphanProcess = [pscustomobject]@{
+                processId = $resultOrphanPid.Value; packageId = $resultOrphanPackage.Value
+                detectedAtUtc = $ended
+            }
+        }
+        if ($outcome -in @('completed', 'partial_success')) {
+            $s.lastCompletedAtUtc = $ended
+        }
+    })
+    Write-SULog -Event 'maintenance_complete' -Config $Config -Data @{
+        run_id = $RunId; outcome = $outcome; processed = $queueResult.Processed
+        succeeded = $queueResult.Succeeded; failed = $queueResult.Failed; pending = $combinedQueue.Count
+        requested = @($requestedList).Count; selected = @($selectedIds).Count; rejected = @($skippedEntries).Count
+    }
+    return [pscustomobject]@{
+        RunId = $RunId; Outcome = $outcome; Reason = $primaryReason; Reasons = @($reasonsArray)
+        Processed = [int]$queueResult.Processed; Succeeded = [int]$queueResult.Succeeded
+        Failed = [int]$queueResult.Failed; Pending = $combinedQueue.Count
+        RequestedIds = @($requestedList); SelectedIds = @($selectedIds); Skipped = @($skippedEntries)
+        Results = @($queueResult.Results)
+        DiscoveryErrorCode = $null; DiscoveryErrorText = $selectionDiscoveryErrorText
+        FailedSources = @($selectionFailedSources); PartialDiscovery = $selectionPartialDiscovery
+    }
+}
+
 function Invoke-SUMaintenance {
     param(
         [ValidateSet('automatic', 'manual')][string]$Trigger = 'automatic',
         [object]$Config,
-        [string]$RootPath
+        [string]$RootPath,
+        [string[]]$RequestedIds = @()
     )
 
     if ($null -eq $Config) { $Config = Read-SUConfig }
@@ -591,6 +1378,10 @@ function Invoke-SUMaintenance {
                 }
             }
         }
+        $selectionRequested = @($RequestedIds | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_) })
+        if ($selectionRequested.Count -gt 0) {
+            return (Invoke-SUSelectionMaintenance -Config $Config -RootPath $RootPath -State $state -Trigger $Trigger -Manual:$manual -RunId $runId -RequestedIds $selectionRequested)
+        }
         $decision = Get-SUQueueDecision -State $state -Config $Config -Manual:$manual
         if ($decision.Type -eq 'none') {
             $state = Update-SUState -Mutate {
@@ -616,6 +1407,11 @@ function Invoke-SUMaintenance {
 
         $queueToRun = @()
         $notDue = @()
+        $maintenanceSkipped = @()
+        $maintenanceHardReasons = @()
+        $maintenancePartialDiscovery = $false
+        $maintenanceFailedSources = @()
+        $maintenanceDiscoveryErrorText = $null
         if ($decision.Type -eq 'full') {
             if (-not $manual -and -not (Test-SUScheduleWindow -Config $Config)) {
                 [void](Update-SUMaintenancePauseState -Reasons @('outside_window') -Snapshot $null -Config $Config -Phase 'paused')
@@ -627,53 +1423,127 @@ function Invoke-SUMaintenance {
             }
             Write-SULog -Event 'discovery_started' -Config $Config -Data @{ run_id = $runId }
             $plan = Get-SUUpgradePlan -Config $Config -RootPath $RootPath
-            if (-not $plan.DiscoverySucceeded) {
+            if ($null -eq $plan -or -not [bool](Get-SUSelectionValue -Object $plan -Name 'DiscoverySucceeded' -Default $false)) {
+                $discoveryCode = [string](Get-SUSelectionValue -Object $plan -Name 'DiscoveryErrorCode' -Default 'discovery_failed')
+                $discoveryText = [string](Get-SUSelectionValue -Object $plan -Name 'DiscoveryErrorText' -Default '')
                 $next = [DateTime]::UtcNow.AddMinutes([double]$Config.schedule.retry.discoveryFailureDelayMinutes).ToString('o')
                 [void](Update-SUState -Mutate {
                     param($s)
                     $s.phase = 'cooldown'
                     $s.nextDiscoveryAtUtc = $next
-                    $s.lastPauseReasons = @([string]$plan.DiscoveryErrorCode)
+                    $s.lastPauseReasons = @($discoveryCode)
                 })
                 Write-SULog -Event 'discovery_failed' -Level 'WARN' -Config $Config -Data @{
-                    run_id = $runId; error_code = $plan.DiscoveryErrorCode; error = $plan.DiscoveryErrorText
+                    run_id = $runId; error_code = $discoveryCode; error = $discoveryText
                 }
                 return [pscustomobject]@{
-                    RunId = $runId; Outcome = 'discovery_failed'; Reason = [string]$plan.DiscoveryErrorCode
-                    Reasons = @([string]$plan.DiscoveryErrorCode); Processed = 0; Succeeded = 0; Failed = 0; Pending = 0
+                    RunId = $runId; Outcome = 'discovery_failed'; Reason = $discoveryCode
+                    Reasons = @($discoveryCode); Processed = 0; Succeeded = 0; Failed = 0; Pending = 0
+                    DiscoveryErrorCode = $discoveryCode; DiscoveryErrorText = $discoveryText
+                    FailedSources = @(); PartialDiscovery = $false
                 }
             }
 
-            Add-SUSkippedHistoryEntries -Skipped @($plan.Skipped) -RunId $runId -Trigger $Trigger -Config $Config
-            foreach ($skipped in @($plan.Skipped)) {
+            $sourceFailure = Get-SUPlanSourceFailure -Plan $plan -Config $Config
+            $partialDiscovery = [bool]$sourceFailure.HasPartialFailure
+            $failedSources = @($sourceFailure.FailedSources)
+            $discoveryErrorText = [string]$sourceFailure.ErrorText
+            $existingBeforeDiscovery = @($state.queue | Where-Object { $null -ne $_ })
+            $preservedFailedQueue = New-Object 'System.Collections.Generic.List[object]'
+            foreach ($oldItem in $existingBeforeDiscovery) {
+                if ($null -eq $oldItem) { continue }
+                $oldSource = [string](Get-SUSelectionValue -Object $oldItem -Name 'Source' -Default '')
+                if ($partialDiscovery -and (Test-SUSourceFailed -SourceFailure $sourceFailure -Source $oldSource)) {
+                    Set-SUQueueItemSourceUnverified -Item $oldItem -Unverified $true
+                    $preservedFailedQueue.Add($oldItem)
+                }
+            }
+            $planAll = @(Get-SUSelectionValue -Object $plan -Name 'All' -Default @() | Where-Object { $null -ne $_ })
+            $planSkippedOriginal = @(Get-SUSelectionValue -Object $plan -Name 'Skipped' -Default @() | Where-Object { $null -ne $_ })
+            $planEligible = @(Get-SUSelectionValue -Object $plan -Name 'Eligible' -Default @() | Where-Object { $null -ne $_ })
+            $failedSourceCandidateNotes = New-Object 'System.Collections.Generic.List[object]'
+            $eligibleForQueue = New-Object 'System.Collections.Generic.List[object]'
+            foreach ($candidate in $planEligible) {
+                $candidateSource = [string](Get-SUSelectionValue -Object $candidate -Name 'Source' -Default '')
+                if ($partialDiscovery -and (Test-SUSourceFailed -SourceFailure $sourceFailure -Source $candidateSource)) {
+                    $failedSourceCandidateNotes.Add((New-SUSkippedSelectionEntry -Package $candidate -ReasonCode 'source_unverified' -Reason ('source_unverified: ' + $candidateSource)))
+                    continue
+                }
+                $eligibleForQueue.Add($candidate)
+            }
+            $eligibleAmbiguity = Get-SUAmbiguousIdReport -Items @($eligibleForQueue.ToArray())
+            $preservedIdKeys = @{}
+            foreach ($preservedItem in $preservedFailedQueue) {
+                $preservedId = ([string](Get-SUSelectionValue -Object $preservedItem -Name 'Id' -Default '')).Trim().ToLowerInvariant()
+                if (-not [string]::IsNullOrWhiteSpace($preservedId)) { $preservedIdKeys[$preservedId] = $true }
+            }
+            $preservedConflictNotes = New-Object 'System.Collections.Generic.List[object]'
+            $uniqueEligible = New-Object 'System.Collections.Generic.List[object]'
+            foreach ($candidate in @($eligibleForQueue.ToArray())) {
+                $candidateId = ([string](Get-SUSelectionValue -Object $candidate -Name 'Id' -Default '')).Trim().ToLowerInvariant()
+                if ($preservedIdKeys.ContainsKey($candidateId)) {
+                    $preservedConflictNotes.Add((New-SUSkippedSelectionEntry -Package $candidate -ReasonCode 'ambiguous_source' -Reason 'ambiguous_source: same id preserved from unverified source'))
+                    continue
+                }
+                if ($eligibleAmbiguity.Keys.ContainsKey($candidateId)) { continue }
+                $uniqueEligible.Add($candidate)
+            }
+            $hardSkipped = @($eligibleAmbiguity.Notes) + @($failedSourceCandidateNotes.ToArray()) + @($preservedConflictNotes.ToArray())
+            $planSkipped = @($planSkippedOriginal) + @($hardSkipped)
+            $hardReasonCodes = @($hardSkipped | ForEach-Object { [string]$_.ReasonCode } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+            $allSkipReasonCodes = @($planSkipped | ForEach-Object { [string]$_.ReasonCode } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+            Add-SUSkippedHistoryEntries -Skipped $planSkipped -RunId $runId -Trigger $Trigger -Config $Config
+            foreach ($skipped in $planSkipped) {
                 Write-SULog -Event 'candidate_skipped' -Config $Config -Data @{
                     run_id = $runId; package_id = $skipped.Id; reason_code = $skipped.ReasonCode
                 }
             }
             $nowUtc = Get-SUNowUtcString
-            $queueToRun = @($plan.Eligible | ForEach-Object { New-SUQueueItemFromPackage -Package $_ -NowUtc $nowUtc })
-            $notDue = @()
-            $skippedSnapshot = @($plan.Skipped | Select-Object -First 100 | ForEach-Object {
+            $queueToRun = @($uniqueEligible.ToArray() | ForEach-Object { New-SUQueueItemFromPackage -Package $_ -NowUtc $nowUtc })
+            $preservedQueueItems = @($preservedFailedQueue.ToArray())
+            $notDue = @($preservedQueueItems)
+            $queueSnapshot = @($queueToRun) + @($preservedQueueItems)
+            $skippedSnapshot = @($planSkipped | Select-Object -First 100 | ForEach-Object {
                 [pscustomobject]@{ Id = $_.Id; Name = $_.Name; ReasonCode = $_.ReasonCode; AtUtc = $nowUtc }
             })
+            $initialReasons = New-Object 'System.Collections.Generic.List[string]'
+            if ($partialDiscovery) { $initialReasons.Add('discovery_partial_failure') }
+            foreach ($hardCode in @($hardReasonCodes)) {
+                if (-not $initialReasons.Contains([string]$hardCode)) { $initialReasons.Add([string]$hardCode) }
+            }
+            if ($queueToRun.Count -eq 0) {
+                foreach ($skipCode in @($allSkipReasonCodes)) {
+                    if (-not $initialReasons.Contains([string]$skipCode)) { $initialReasons.Add([string]$skipCode) }
+                }
+            }
+            $initialOutcome = if ($partialDiscovery) { 'partial_success' } else { 'no_updates' }
+            $initialReasonArray = @($initialReasons.ToArray())
             [void](Update-SUState -Mutate {
                 param($s)
                 $s.lastFullRunDate = Get-SULocalDateText
                 $s.lastDiscoveryAtUtc = $nowUtc
                 $s.nextDiscoveryAtUtc = $null
                 $s.lastSkipped = @($skippedSnapshot)
-                $s.queue = @($queueToRun)
+                $s.queue = @($queueSnapshot)
                 $s.phase = if ($queueToRun.Count -gt 0) { 'maintaining' } else { 'idle' }
                 $s.lastPauseReasons = @()
             })
             Write-SULog -Event 'discovery_complete' -Config $Config -Data @{
-                run_id = $runId; candidates = @($plan.All).Count; eligible = $queueToRun.Count; skipped = @($plan.Skipped).Count
+                run_id = $runId; candidates = $planAll.Count; eligible = $queueToRun.Count; skipped = $planSkipped.Count
+                failed_sources = ($failedSources -join ',')
             }
+            $maintenanceSkipped = @($planSkipped)
+            $maintenanceHardReasons = @($hardReasonCodes)
+            $maintenancePartialDiscovery = $partialDiscovery
+            $maintenanceFailedSources = @($failedSources)
+            $maintenanceDiscoveryErrorText = $discoveryErrorText
             if ($queueToRun.Count -eq 0) {
                 $ended = Get-SUNowUtcString
+                $initialPrimaryReason = if ($initialReasonArray.Count -gt 0) { [string]$initialReasonArray[0] } else { 'no_updates' }
                 $summary = [pscustomobject]@{
                     RunId = $runId; Trigger = $Trigger; StartedAtUtc = $runStarted; EndedAtUtc = $ended
-                    Outcome = 'no_updates'; Processed = 0; Succeeded = 0; Failed = 0; Pending = 0; Reasons = @()
+                    Outcome = $initialOutcome; Processed = 0; Succeeded = 0; Failed = 0; Pending = $preservedQueueItems.Count
+                    Reasons = @($initialReasonArray); DiscoveryErrorText = $discoveryErrorText; FailedSources = @($failedSources)
                 }
                 [void](Update-SUState -Mutate {
                     param($s)
@@ -681,42 +1551,126 @@ function Invoke-SUMaintenance {
                     $s.lastCompletedAtUtc = $ended
                     $s.phase = 'idle'
                 })
-                Write-SULog -Event 'maintenance_complete' -Config $Config -Data @{ run_id = $runId; outcome = 'no_updates'; succeeded = 0; failed = 0 }
+                Write-SULog -Event 'maintenance_complete' -Config $Config -Data @{
+                    run_id = $runId; outcome = $initialOutcome; succeeded = 0; failed = 0; pending = $preservedQueueItems.Count
+                    reasons = (@($initialReasonArray) -join ',')
+                }
                 return [pscustomobject]@{
-                    RunId = $runId; Outcome = 'no_updates'; Reason = 'no_updates'; Reasons = @()
-                    Processed = 0; Succeeded = 0; Failed = 0; Pending = 0
+                    RunId = $runId; Outcome = $initialOutcome; Reason = $initialPrimaryReason; Reasons = @($initialReasonArray)
+                    Processed = 0; Succeeded = 0; Failed = 0; Pending = $preservedQueueItems.Count
+                    RequestedIds = @(); SelectedIds = @(); Skipped = @($planSkipped); Results = @()
+                    DiscoveryErrorCode = $null; DiscoveryErrorText = $discoveryErrorText
+                    FailedSources = @($failedSources); PartialDiscovery = $partialDiscovery
                 }
             }
         }
         else {
-            $queueToRun = @($decision.Queue)
-            $notDue = @($decision.NotDue)
+            $stateQueueAll = @($state.queue | Where-Object { $null -ne $_ })
+            $queueAmbiguity = Get-SUAmbiguousIdReport -Items $stateQueueAll
+            $runnable = New-Object 'System.Collections.Generic.List[object]'
+            $ambiguousDue = New-Object 'System.Collections.Generic.List[object]'
+            $unverifiedDue = New-Object 'System.Collections.Generic.List[object]'
+            $dueAmbiguousKeys = @{}
+            foreach ($dueItem in @($decision.Queue)) {
+                if ($null -eq $dueItem) { continue }
+                $dueKey = ([string](Get-SUSelectionValue -Object $dueItem -Name 'Id' -Default '')).Trim().ToLowerInvariant()
+                if ($queueAmbiguity.Keys.Count -gt 0 -and $queueAmbiguity.Keys.ContainsKey($dueKey)) {
+                    $ambiguousDue.Add($dueItem)
+                    $dueAmbiguousKeys[$dueKey] = $true
+                }
+                elseif (Test-SUQueueItemSourceUnverified -Item $dueItem) {
+                    $unverifiedDue.Add($dueItem)
+                }
+                else {
+                    $runnable.Add($dueItem)
+                }
+            }
+            $queueToRun = @($runnable.ToArray())
+            $notDue = @($decision.NotDue) + @($ambiguousDue.ToArray()) + @($unverifiedDue.ToArray())
+            $ambiguousNotes = @($queueAmbiguity.Notes | Where-Object {
+                $noteKey = ([string](Get-SUSelectionValue -Object $_ -Name 'Id' -Default '')).Trim().ToLowerInvariant()
+                return $dueAmbiguousKeys.ContainsKey($noteKey)
+            })
+            if ($ambiguousNotes.Count -gt 0) {
+                Add-SUSkippedHistoryEntries -Skipped $ambiguousNotes -RunId $runId -Trigger $Trigger -Config $Config
+                foreach ($ambiguousNote in $ambiguousNotes) {
+                    Write-SULog -Event 'candidate_skipped' -Config $Config -Data @{
+                        run_id = $runId; package_id = $ambiguousNote.Id; reason_code = $ambiguousNote.ReasonCode
+                    }
+                }
+            }
+            foreach ($unverifiedItem in $unverifiedDue) {
+                Write-SULog -Event 'candidate_skipped' -Config $Config -Data @{
+                    run_id = $runId; package_id = [string](Get-SUSelectionValue -Object $unverifiedItem -Name 'Id' -Default ''); reason_code = 'source_unverified'
+                }
+            }
+            if ($queueToRun.Count -eq 0 -and ($unverifiedDue.Count -gt 0 -or $ambiguousDue.Count -gt 0)) {
+                $blockReason = if ($unverifiedDue.Count -gt 0) { 'source_unverified' } else { 'ambiguous_source' }
+                $filteredSkipped = New-Object 'System.Collections.Generic.List[object]'
+                foreach ($unverifiedBlocked in $unverifiedDue) {
+                    $filteredSkipped.Add((New-SUSkippedSelectionEntry -Package $unverifiedBlocked -ReasonCode 'source_unverified' -Reason 'source_unverified: discovery failed'))
+                }
+                if (@($ambiguousNotes).Count -gt 0) {
+                    foreach ($ambiguousBlocked in @($ambiguousNotes)) { $filteredSkipped.Add($ambiguousBlocked) }
+                }
+                else {
+                    foreach ($ambiguousItem in $ambiguousDue) {
+                        $filteredSkipped.Add((New-SUSkippedSelectionEntry -Package $ambiguousItem -ReasonCode 'ambiguous_source'))
+                    }
+                }
+                [void](Update-SUState -Mutate { param($s) $s.phase = 'blocked'; $s.lastPauseReasons = @($blockReason) })
+                $blockedPendingCount = @((Read-SUState).queue | Where-Object { $null -ne $_ }).Count
+                Write-SULog -Event 'maintenance_complete' -Config $Config -Data @{
+                    run_id = $runId; outcome = 'blocked'; processed = 0; succeeded = 0; failed = 0; pending = $blockedPendingCount; reasons = $blockReason
+                }
+                return [pscustomobject]@{
+                    RunId = $runId; Outcome = 'blocked'; Reason = $blockReason; Reasons = @($blockReason)
+                    Processed = 0; Succeeded = 0; Failed = 0; Pending = $blockedPendingCount
+                    RequestedIds = @(); SelectedIds = @(); Skipped = @($filteredSkipped.ToArray()); Results = @()
+                    DiscoveryErrorCode = $null; DiscoveryErrorText = $null; FailedSources = @(); PartialDiscovery = $false
+                }
+            }
             [void](Update-SUState -Mutate { param($s) $s.phase = 'maintaining'; $s.lastPauseReasons = @() })
         }
 
-        $hooks = @{
-            OnPackageStart = {
-                param($queueItem, $activeRunId)
-                Set-SUMaintenanceActivePackageState -Item $queueItem -RunId $activeRunId
-            }.GetNewClosure()
-            OnPackageEnd = {
-                param($queueItem, $packageResult)
-                $remainingItem = $null
-                if ($null -ne $packageResult -and [string]$packageResult.Status -ne 'success') {
-                    $remainingItem = Update-SUQueueItemAfterFailure -Item (Copy-SUQueueItem -Item $queueItem) -Result $packageResult -Config $Config
-                }
-                Set-SUMaintenancePackageEndedState -ItemId ([string]$queueItem.Id) -RemainingItem $remainingItem
-            }.GetNewClosure()
-        }
+        $hooks = New-SUMaintenanceHooks -Config $Config
 
         $queueResult = Invoke-SUQueue -Config $Config -Queue $queueToRun -RunId $runId -Trigger $Trigger -Manual:$manual -Hooks $hooks
         $ended = Get-SUNowUtcString
         $combinedQueue = @($queueResult.Queue | Where-Object { $null -ne $_ }) + @($notDue | Where-Object { $null -ne $_ })
         $outcome = [string]$queueResult.Outcome
+        $finalReasonList = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($queueReason in @($queueResult.Reasons)) {
+            $queueReasonText = [string]$queueReason
+            if (-not [string]::IsNullOrWhiteSpace($queueReasonText) -and -not $finalReasonList.Contains($queueReasonText)) {
+                $finalReasonList.Add($queueReasonText)
+            }
+        }
+        if ($decision.Type -eq 'full') {
+            if ($maintenancePartialDiscovery -and -not $finalReasonList.Contains('discovery_partial_failure')) {
+                $finalReasonList.Add('discovery_partial_failure')
+            }
+            foreach ($hardReason in @($maintenanceHardReasons)) {
+                $hardReasonText = [string]$hardReason
+                if (-not [string]::IsNullOrWhiteSpace($hardReasonText) -and -not $finalReasonList.Contains($hardReasonText)) {
+                    $finalReasonList.Add($hardReasonText)
+                }
+            }
+            if ((@($maintenanceHardReasons).Count -gt 0 -or $maintenancePartialDiscovery) -and $outcome -in @('completed', 'no_updates', 'no_work')) {
+                $outcome = 'partial_success'
+            }
+        }
+        $finalReasons = @($finalReasonList.ToArray())
+        $finalReason = [string]$queueResult.Reason
+        if ([string]::IsNullOrWhiteSpace($finalReason) -and $outcome -eq 'partial_success' -and $finalReasons.Count -gt 0) {
+            $finalReason = [string]$finalReasons[0]
+        }
         $summary = [pscustomobject]@{
             RunId = $runId; Trigger = $Trigger; StartedAtUtc = $runStarted; EndedAtUtc = $ended
             Outcome = $outcome; Processed = [int]$queueResult.Processed; Succeeded = [int]$queueResult.Succeeded
-            Failed = [int]$queueResult.Failed; Pending = $combinedQueue.Count; Reasons = @($queueResult.Reasons)
+            Failed = [int]$queueResult.Failed; Pending = $combinedQueue.Count; Reasons = @($finalReasons)
+            DiscoveryErrorText = $maintenanceDiscoveryErrorText; FailedSources = @($maintenanceFailedSources)
+            PartialDiscovery = $maintenancePartialDiscovery
         }
         $resultOrphanPid = $queueResult.PSObject.Properties['OrphanProcessId']
         $resultOrphanPackage = $queueResult.PSObject.Properties['OrphanPackageId']
@@ -750,11 +1704,15 @@ function Invoke-SUMaintenance {
         Write-SULog -Event 'maintenance_complete' -Config $Config -Data @{
             run_id = $runId; outcome = $outcome; processed = $queueResult.Processed
             succeeded = $queueResult.Succeeded; failed = $queueResult.Failed; pending = $combinedQueue.Count
+            reasons = ($finalReasons -join ',')
         }
         return [pscustomobject]@{
-            RunId = $runId; Outcome = $outcome; Reason = $queueResult.Reason; Reasons = @($queueResult.Reasons)
+            RunId = $runId; Outcome = $outcome; Reason = $finalReason; Reasons = @($finalReasons)
             Processed = [int]$queueResult.Processed; Succeeded = [int]$queueResult.Succeeded
             Failed = [int]$queueResult.Failed; Pending = $combinedQueue.Count
+            RequestedIds = @(); SelectedIds = @(); Skipped = @($maintenanceSkipped); Results = @($queueResult.Results)
+            DiscoveryErrorCode = $null; DiscoveryErrorText = $maintenanceDiscoveryErrorText
+            FailedSources = @($maintenanceFailedSources); PartialDiscovery = $maintenancePartialDiscovery
         }
     }
     finally {

@@ -180,6 +180,187 @@ function Get-SUUpgradePlan {
     return $runtime
 }
 
+function New-UpdateRuntime {
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $runtime = New-TestRuntime -Name $Name
+    $mockScript = @'
+function Get-SUUpgradePlan {
+    param(
+        [Parameter(Mandatory = $true)][object]$Config,
+        [string]$RootPath
+    )
+    $mode = [string]$env:SILENTUPDATE_TEST_PLAN_MODE
+    if ([string]::IsNullOrWhiteSpace($mode)) { $mode = 'selection' }
+    if ($env:SILENTUPDATE_TEST_TRACE) {
+        Add-Content -LiteralPath $env:SILENTUPDATE_TEST_TRACE -Value ("plan|" + $mode) -Encoding ASCII
+    }
+    if ($mode -eq 'failure') {
+        return [pscustomobject]@{
+            DiscoverySucceeded = $false
+            DiscoveryErrorCode = 'winget_discovery_failed'
+            DiscoveryErrorText = 'mock discovery failure'
+            All                = @()
+            Eligible           = @()
+            Skipped            = @()
+        }
+    }
+    if ($mode -eq 'empty') {
+        return [pscustomobject]@{
+            DiscoverySucceeded = $true; DiscoveryErrorCode = $null; DiscoveryErrorText = $null
+            All = @(); Eligible = @(); Skipped = @()
+        }
+    }
+    if ($mode -eq 'dedupe') {
+        $good = [pscustomobject]@{ Name = 'Good App'; Id = 'Good.App'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+        $dupOne = [pscustomobject]@{ Name = 'Same App'; Id = 'Same.App'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+        $dupTwo = [pscustomobject]@{ Name = 'Same App'; Id = 'Same.App'; Source = 'msstore'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msix'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+        $skipped = [pscustomobject]@{ Name = 'Skipped App'; Id = 'Skipped.App'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'Machine'; InstallerTypes = @('exe'); SilentSafe = $false; Eligible = $false; Status = 'skipped'; ReasonCode = 'scope_machine'; Reason = 'mock scope machine' }
+        return [pscustomobject]@{
+            DiscoverySucceeded = $true; DiscoveryErrorCode = $null; DiscoveryErrorText = $null
+            All = @($good, $dupOne, $dupTwo, $skipped)
+            Eligible = @($good, $dupOne, $dupTwo)
+            Skipped = @($skipped)
+        }
+    }
+    if ($mode -eq 'skipped_only') {
+        $skipped = [pscustomobject]@{ Name = 'Skipped App'; Id = 'Skipped.App'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'Machine'; InstallerTypes = @('exe'); SilentSafe = $false; Eligible = $false; Status = 'skipped'; ReasonCode = 'scope_machine'; Reason = 'mock scope machine' }
+        return [pscustomobject]@{
+            DiscoverySucceeded = $true; DiscoveryErrorCode = $null; DiscoveryErrorText = $null
+            All = @($skipped); Eligible = @(); Skipped = @($skipped)
+        }
+    }
+    if ($mode -eq 'fullmix') {
+        $ok = [pscustomobject]@{ Name = 'Good App'; Id = 'Good.App'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+        $fail = [pscustomobject]@{ Name = 'Fail App'; Id = 'Fail.App'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+        return [pscustomobject]@{
+            DiscoverySucceeded = $true; DiscoveryErrorCode = $null; DiscoveryErrorText = $null
+            All = @($ok, $fail); Eligible = @($ok, $fail); Skipped = @()
+        }
+    }
+    if ($mode -eq 'partial') {
+        $good = [pscustomobject]@{ Name = 'Good App'; Id = 'Good.App'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+        $same = [pscustomobject]@{ Name = 'Same App'; Id = 'Same.App'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+        $leak = [pscustomobject]@{ Name = 'Leak App'; Id = 'Leak.App'; Source = 'msstore'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msix'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+        $skipped = [pscustomobject]@{ Name = 'Policy App'; Id = 'Policy.App'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'Machine'; InstallerTypes = @('exe'); SilentSafe = $false; Eligible = $false; Status = 'skipped'; ReasonCode = 'scope_machine'; Reason = 'mock scope machine' }
+        return [pscustomobject]@{
+            DiscoverySucceeded = $true; DiscoveryErrorCode = $null; DiscoveryErrorText = 'msstore:timeout'
+            All = @($good, $same, $leak, $skipped)
+            Eligible = @($good, $same, $leak)
+            Skipped = @($skipped)
+        }
+    }
+    if ($mode -eq 'agreement') {
+        $vendor = [pscustomobject]@{ Name = 'Vendor App'; Id = 'Vendor.App'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+        $legacy = [pscustomobject]@{ Name = 'Legacy App'; Id = 'LegacyApp'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+        $noDot = [pscustomobject]@{ Name = 'No Dot App'; Id = 'NoDotApp'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+        $noSource = [pscustomobject]@{ Name = 'Missing Source'; Id = 'Missing.Source'; Source = ''; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+        $dupOne = [pscustomobject]@{ Name = 'Dup App'; Id = 'Dup.App'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+        $dupTwo = [pscustomobject]@{ Name = 'Dup App'; Id = 'Dup.App'; Source = 'msstore'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msix'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+        $same = [pscustomobject]@{ Name = 'Same App'; Id = 'Same.App'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+        return [pscustomobject]@{
+            DiscoverySucceeded = $true; DiscoveryErrorCode = $null; DiscoveryErrorText = 'msstore:agreement_required'
+            All = @($vendor, $legacy, $noDot, $noSource, $dupOne, $dupTwo, $same)
+            Eligible = @($vendor, $legacy, $noDot, $noSource, $dupOne, $dupTwo, $same)
+            Skipped = @()
+        }
+    }
+    $one = [pscustomobject]@{ Name = 'Mock One'; Id = 'Mock.One'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+    $two = [pscustomobject]@{ Name = 'Mock Two'; Id = 'Mock.Two'; Source = 'winget'; Version = '1.0'; Available = '3.0'; Scope = 'User'; InstallerTypes = @('exe'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+    $fail = [pscustomobject]@{ Name = 'Mock Fail'; Id = 'Mock.Fail'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+    $dupOne = [pscustomobject]@{ Name = 'Mock Dup'; Id = 'Mock.Dup'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+    $dupTwo = [pscustomobject]@{ Name = 'Mock Dup'; Id = 'Mock.Dup'; Source = 'msstore'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msix'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+    $machineEligible = [pscustomobject]@{ Name = 'Mock Machine'; Id = 'Mock.MachineEligible'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'Machine'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+    $unsafe = [pscustomobject]@{ Name = 'Mock Unsafe'; Id = 'Mock.UnsafeFlag'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('exe'); SilentSafe = $false; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+    $excluded = [pscustomobject]@{ Name = 'Mock Redist'; Id = 'Microsoft.VCRedist.2015+.arm64'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'User'; InstallerTypes = @('msi'); SilentSafe = $true; Eligible = $true; Status = 'eligible'; ReasonCode = $null; Reason = $null }
+    $skipped = [pscustomobject]@{ Name = 'Mock Skipped'; Id = 'Mock.SkippedMachine'; Source = 'winget'; Version = '1.0'; Available = '2.0'; Scope = 'Machine'; InstallerTypes = @('exe'); SilentSafe = $false; Eligible = $false; Status = 'skipped'; ReasonCode = 'scope_machine'; Reason = 'mock scope machine' }
+    return [pscustomobject]@{
+        DiscoverySucceeded = $true; DiscoveryErrorCode = $null; DiscoveryErrorText = $null
+        All = @($one, $two, $fail, $dupOne, $dupTwo, $machineEligible, $unsafe, $excluded, $skipped)
+        Eligible = @($one, $two, $fail, $dupOne, $dupTwo, $machineEligible, $unsafe, $excluded)
+        Skipped = @($skipped)
+    }
+}
+function Test-SUSafety {
+    param([object]$Config, [string]$RootPath, [switch]$RequireIdle)
+    if ($env:SILENTUPDATE_TEST_TRACE) {
+        Add-Content -LiteralPath $env:SILENTUPDATE_TEST_TRACE -Value ("safety|" + [bool]$RequireIdle) -Encoding ASCII
+    }
+    if ($env:SILENTUPDATE_TEST_SAFETY_MODE -eq 'blocked') {
+        return [pscustomobject]@{ Ok = $false; Reasons = @('cpu_high'); Snapshot = $null }
+    }
+    if ($env:SILENTUPDATE_TEST_SAFETY_MODE -eq 'blocked_multi') {
+        return [pscustomobject]@{ Ok = $false; Reasons = @('cpu_high', 'installer_conflict'); Snapshot = $null }
+    }
+    return [pscustomobject]@{ Ok = $true; Reasons = @(); Snapshot = $null }
+}
+function Test-SUElevated {
+    return ($env:SILENTUPDATE_TEST_ELEVATED -eq '1')
+}
+function Invoke-SUPackageUpdate {
+    param([Parameter(Mandatory = $true)][object]$Package, [Parameter(Mandatory = $true)][object]$Config, [switch]$Manual)
+    $now = Get-SUNowUtcString
+    if ($env:SILENTUPDATE_TEST_TRACE) {
+        $line = "install|{0}|{1}|{2}|{3}|{4}|{5}|{6}" -f $Package.Id, $Package.Source, $Package.Scope, $Package.FromVersion, $Package.ToVersion, [bool]$Manual, (@($Package.InstallerTypes) -join ',')
+        Add-Content -LiteralPath $env:SILENTUPDATE_TEST_TRACE -Value $line -Encoding ASCII
+    }
+    if ($env:SILENTUPDATE_TEST_ABORT_ID -eq [string]$Package.Id) {
+        [Environment]::Exit(99)
+    }
+    $failIds = @()
+    if ($env:SILENTUPDATE_TEST_FAIL_IDS) { $failIds = @($env:SILENTUPDATE_TEST_FAIL_IDS -split ',') }
+    if ($failIds -contains [string]$Package.Id) {
+        return [pscustomobject]@{
+            Status = 'failed'; ExitCode = 42; ExitCodeHex = '0x0000002A'
+            ErrorCode = 'winget_failed'; ErrorText = 'mock package failure'
+            FromVersion = $Package.FromVersion; AfterVersion = $null
+            StartedAtUtc = $now; EndedAtUtc = $now; DurationSeconds = 0.1
+            TimedOut = $false; LeavingProcess = $false; ProcessId = 2001
+            UserInterrupted = $false; InterruptReason = $null; SafeCancelRequested = $false
+        }
+    }
+    return [pscustomobject]@{
+        Status = 'success'; ExitCode = 0; ExitCodeHex = '0x00000000'
+        ErrorCode = $null; ErrorText = ''
+        FromVersion = $Package.FromVersion; AfterVersion = $Package.ToVersion
+        StartedAtUtc = $now; EndedAtUtc = $now; DurationSeconds = 0.1
+        TimedOut = $false; LeavingProcess = $false; ProcessId = 2002
+        UserInterrupted = $false; InterruptReason = $null; SafeCancelRequested = $false
+    }
+}
+'@
+        $mockPath = Join-Path $runtime 'modules\SilentUpdate\Private\ZzUpdateTestMock.ps1'
+        [IO.File]::WriteAllText($mockPath, $mockScript, $script:Utf8NoBom)
+    return $runtime
+}
+
+function Get-TraceLines {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+    return @([IO.File]::ReadAllLines($Path) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+}
+
+function New-CliQueueItem {
+    param(
+        [Parameter(Mandatory = $true)][string]$Id,
+        [string]$Name = 'Queue App',
+        [string]$Source = 'winget',
+        [string]$Scope = 'User',
+        [string]$Status = 'pending',
+        [int]$AttemptsToday = 0,
+        [string]$AttemptDate = $null,
+        [int]$TotalAttempts = 0,
+        [string]$NextEligibleAtUtc = $null,
+        [string]$LastErrorText = $null
+    )
+    return [pscustomobject]@{
+        Id = $Id; Name = $Name; Source = $Source; FromVersion = '1.0'; ToVersion = '2.0'
+        Scope = $Scope; InstallerTypes = @('msi'); Status = $Status; AttemptsToday = $AttemptsToday
+        AttemptDate = $AttemptDate; TotalAttempts = $TotalAttempts; NextEligibleAtUtc = $NextEligibleAtUtc
+        LastAttemptAtUtc = $null; LastExitCode = $null; LastExitCodeHex = $null
+        LastErrorCode = $null; LastErrorText = $LastErrorText; LastDurationSeconds = $null
+    }
+}
+
 function ConvertTo-CliArgument {
     param([string]$Value)
     if ($Value -notmatch '[\s"]') { return $Value }
@@ -632,6 +813,562 @@ try {
             $result = Invoke-Cli -Runtime $runtime -Arguments $case
             Assert-True ($result.ExitCode -ne 0) "Expected non-zero exit for: $($case -join ' ')"
         }
+    }
+
+    Invoke-Test 'update validates ids and options without side effects' {
+        $updateRuntime = New-UpdateRuntime -Name 'update-validation'
+        $trace = Join-Path $updateRuntime 'trace.txt'
+        $statePath = Join-Path $updateRuntime 'state.json'
+        $invalidCases = @(
+            @('update', '--id'),
+            @('update', '--id', '--json'),
+            @('update', '--id=', '--json'),
+            @('update', '--id', 'bad id', '--json'),
+            @('update', '--id', 'bad;id', '--json'),
+            @('update', '--id', '*', '--json'),
+            @('update', '--id', '-Leading', '--json'),
+            @('update', '--id', 'Quote"x', '--json'),
+            @('update', '--json', '--bogus')
+        )
+        foreach ($case in $invalidCases) {
+            $result = Invoke-Cli -Runtime $updateRuntime -Arguments $case -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace }
+            Assert-True ($result.ExitCode -eq 2) "Expected exit 2 for: $($case -join ' '), got $($result.ExitCode)"
+            Assert-True ($result.StdOut -notmatch '"Outcome"') "Usage error should not emit update JSON: $($case -join ' ')"
+        }
+        $manyIds = @('update')
+        for ($i = 1; $i -le 201; $i++) { $manyIds += @('--id', "Many.$i") }
+        $tooMany = Invoke-Cli -Runtime $updateRuntime -Arguments ($manyIds + @('--json')) -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace }
+        Assert-True ($tooMany.ExitCode -eq 2) 'More than 200 ids should return usage exit 2.'
+        Assert-True (@(Get-TraceLines -Path $trace).Count -eq 0) 'Invalid update options must not invoke discovery, safety or install.'
+        Assert-True (-not (Test-Path -LiteralPath $statePath)) 'Invalid update options must not write state.'
+    }
+
+    Invoke-Test 'update --id dedupes ids, runs only selected software and preserves unselected queue' {
+        $updateRuntime = New-UpdateRuntime -Name 'update-selection'
+        $trace = Join-Path $updateRuntime 'trace.txt'
+        $future = [DateTime]::UtcNow.AddHours(2).ToString('o')
+        $keep = New-CliQueueItem -Id 'Keep.App' -Name 'Keep App' -Status 'failed' -AttemptsToday 2 -AttemptDate '2020-01-01' -TotalAttempts 5 -NextEligibleAtUtc $future -LastErrorText 'keep error'
+        $existingOne = New-CliQueueItem -Id 'Mock.One' -Name 'Old Name' -Status 'failed' -AttemptsToday 1 -AttemptDate '2020-01-01' -TotalAttempts 2 -NextEligibleAtUtc $future -LastErrorText 'old error'
+        $state = [pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @($keep, $existingOne)
+            lastFullRunDate = '2000-01-01'
+        }
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object $state
+
+        $result = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--json', '--id', 'Mock.One', '--id', 'mock.one', '--id', 'Mock.Two', '--id', 'Mock.One', '--id=Mock.Two') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace }
+        Assert-True ($result.ExitCode -eq 0) "update --id failed with $($result.ExitCode): $($result.StdOut) $($result.StdErr)"
+        $response = ConvertFrom-BareJson -Text $result.StdOut -Label 'update --id --json'
+        Assert-True ($result.StdOut.Trim().StartsWith('{') -and $result.StdOut.Trim().EndsWith('}')) 'update --id --json should be bare JSON.'
+        Assert-True ([bool]$response.Success) 'Selection update should succeed.'
+        Assert-True ([string]$response.Outcome -eq 'completed') "Expected completed, got $($response.Outcome)"
+        Assert-True (@($response.RequestedIds) -join ',' -eq 'Mock.One,Mock.Two') 'RequestedIds dedupe/order mismatch.'
+        Assert-True (@($response.SelectedIds) -join ',' -eq 'Mock.One,Mock.Two') 'SelectedIds mismatch.'
+        Assert-True (@($response.Duplicates).Count -eq 3) "Expected 3 duplicates reported, got $(@($response.Duplicates).Count)."
+        Assert-True (@($response.Skipped).Count -eq 0) 'No explicit ids should be skipped.'
+        Assert-True ([int]$response.Processed -eq 2 -and [int]$response.Succeeded -eq 2 -and [int]$response.Failed -eq 0 -and [int]$response.Pending -eq 1) 'Selection counts mismatch.'
+        Assert-True (@($response.Items).Count -eq 2) 'Selection Items count mismatch.'
+        Assert-True (@($response.Results).Count -eq 2) 'Selection Results alias count mismatch.'
+        Assert-True ([string]@($response.Items)[0].Id -eq 'Mock.One' -and [string]@($response.Items)[1].Id -eq 'Mock.Two') 'Selection item order mismatch.'
+        Assert-True ([string]@($response.Items)[0].Source -eq 'winget') 'Selection item lost source.'
+
+        $lines = @(Get-TraceLines -Path $trace)
+        $installs = @($lines | Where-Object { $_ -like 'install|*' })
+        Assert-True ($installs.Count -eq 2) "Expected 2 install calls, got $($installs.Count)."
+        Assert-True ($installs[0] -eq 'install|Mock.One|winget|User|1.0|2.0|True|msi') "Unexpected first install trace: $($installs[0])"
+        Assert-True ($installs[1] -eq 'install|Mock.Two|winget|User|1.0|3.0|True|exe') "Unexpected second install trace: $($installs[1])"
+        $safetyLines = @($lines | Where-Object { $_ -like 'safety|*' })
+        Assert-True ($safetyLines.Count -ge 3) 'Selection should run pre-discovery and per-package safety checks.'
+        Assert-True (@($safetyLines | Where-Object { $_ -eq 'safety|True' }).Count -eq 0) 'Manual selection must not require idle.'
+        Assert-True (@($lines | Where-Object { $_ -like 'install|Keep.App|*' -or $_ -like 'install|Mock.Machine*' }).Count -eq 0) 'Unselected or ineligible packages must not install.'
+
+        $after = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'state.json')
+        Assert-True (@($after.queue).Count -eq 1) "Unselected queue should keep exactly one item, got $(@($after.queue).Count)."
+        $remaining = @($after.queue)[0]
+        Assert-True ([string]$remaining.Id -eq 'Keep.App' -and [string]$remaining.Status -eq 'failed' -and [int]$remaining.AttemptsToday -eq 2 -and [int]$remaining.TotalAttempts -eq 5) 'Unselected queue item fields changed.'
+        Assert-True ([string]$remaining.AttemptDate -eq '2020-01-01' -and [string]$remaining.NextEligibleAtUtc -eq $future -and [string]$remaining.LastErrorText -eq 'keep error') 'Unselected queue item details changed.'
+        Assert-True ([string]$after.lastFullRunDate -eq '2000-01-01') 'Selection must not consume the daily full-discovery marker.'
+
+        $history = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'history.json')
+        $entries = @($history.entries)
+        Assert-True ($entries.Count -eq 2) "Selection should record 2 history entries, got $($entries.Count)."
+        Assert-True (@($entries | Where-Object { $_.Status -eq 'skipped' }).Count -eq 0) 'Selection must not add skipped history for unrelated plan entries.'
+    }
+
+    Invoke-Test 'update --id reports stale, ineligible, ambiguous and mismatched selections without installing' {
+        $updateRuntime = New-UpdateRuntime -Name 'update-reject'
+        $trace = Join-Path $updateRuntime 'trace.txt'
+        $keep = New-CliQueueItem -Id 'Keep.App' -Status 'failed' -LastErrorText 'keep error'
+        $state = [pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @($keep)
+            lastFullRunDate = '2000-01-01'
+        }
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object $state
+
+        $ids = @('Unknown.App', 'Mock.SkippedMachine', 'Mock.Dup', 'Mock.MachineEligible', 'Mock.UnsafeFlag', 'Microsoft.VCRedist.2015+.arm64')
+        $arguments = @('update', '--json')
+        foreach ($id in $ids) { $arguments += @('--id', $id) }
+        $result = Invoke-Cli -Runtime $updateRuntime -Arguments $arguments -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace }
+        Assert-True ($result.ExitCode -eq 1) "All-rejected selection should exit 1, got $($result.ExitCode)."
+        $response = ConvertFrom-BareJson -Text $result.StdOut -Label 'update --id rejected'
+        Assert-True (-not [bool]$response.Success) 'Rejected selection should not be successful.'
+        Assert-True ([string]$response.Outcome -eq 'failed') "Expected failed outcome, got $($response.Outcome)"
+        Assert-True ([int]$response.Processed -eq 0 -and [int]$response.Succeeded -eq 0 -and [int]$response.Failed -eq 0) 'Rejected selection must not process packages.'
+        Assert-True (@($response.SelectedIds).Count -eq 0) 'Rejected selection must not report selected ids.'
+        $skipped = @($response.Skipped)
+        Assert-True ($skipped.Count -eq 6) "Expected 6 skipped selections, got $($skipped.Count)."
+        $reasonById = @{}
+        foreach ($skip in $skipped) { $reasonById[[string]$skip.Id] = [string]$skip.ReasonCode }
+        Assert-True ($reasonById['Unknown.App'] -eq 'unknown_id') 'Unknown id should report unknown_id.'
+        Assert-True ($reasonById['Mock.SkippedMachine'] -eq 'scope_machine') 'Plan-skipped id should report its reason.'
+        Assert-True ($reasonById['Mock.Dup'] -eq 'ambiguous_source') 'Same id from multiple sources must report ambiguous_source.'
+        Assert-True ($reasonById['Mock.MachineEligible'] -eq 'scope_machine') 'Machine scope must be rejected without admin mode.'
+        Assert-True ($reasonById['Mock.UnsafeFlag'] -eq 'unsafe_interactive_installer') 'Unsafe silent capability must be rejected.'
+        Assert-True ($reasonById['Microsoft.VCRedist.2015+.arm64'] -eq 'excluded_id') 'Excluded id must be rejected even if the plan marks it eligible.'
+        Assert-True (@(Get-TraceLines -Path $trace | Where-Object { $_ -like 'install|*' }).Count -eq 0) 'Rejected selection must not install anything.'
+        $after = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'state.json')
+        Assert-True (@($after.queue).Count -eq 1 -and [string]$after.queue[0].Id -eq 'Keep.App' -and [string]$after.queue[0].LastErrorText -eq 'keep error') 'Rejected selection must preserve queue.'
+        Assert-True ([string]$after.lastFullRunDate -eq '2000-01-01') 'Rejected selection must not consume discovery quota.'
+
+        $today = Get-Date -Format 'yyyy-MM-dd'
+        $mismatch = New-CliQueueItem -Id 'Mock.Two' -Source 'msstore' -Status 'failed' -LastErrorText 'other source'
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object ([pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @($mismatch); lastFullRunDate = '2000-01-01'
+        })
+        $mismatchResult = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--id', 'Mock.Two', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace }
+        $mismatchResponse = ConvertFrom-BareJson -Text $mismatchResult.StdOut -Label 'update --id source mismatch'
+        Assert-True ([string]@($mismatchResponse.Skipped)[0].ReasonCode -eq 'source_mismatch') 'Existing queue item from another source must be rejected.'
+        $afterMismatch = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'state.json')
+        Assert-True (@($afterMismatch.queue).Count -eq 1 -and [string]$afterMismatch.queue[0].Source -eq 'msstore') 'Source mismatch must preserve queue item.'
+
+        $capped = New-CliQueueItem -Id 'Mock.One' -Status 'failed' -AttemptsToday 3 -AttemptDate $today -TotalAttempts 3
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object ([pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @($capped); lastFullRunDate = '2000-01-01'
+        })
+        $cappedResult = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--id', 'Mock.One', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace }
+        $cappedResponse = ConvertFrom-BareJson -Text $cappedResult.StdOut -Label 'update --id daily limit'
+        Assert-True ([string]@($cappedResponse.Skipped)[0].ReasonCode -eq 'daily_limit') 'Daily retry cap must reject selection.'
+        Assert-True (@(Get-TraceLines -Path $trace | Where-Object { $_ -like 'install|*' }).Count -eq 0) 'Rejected selections must never install.'
+
+        $duplicateQueue = @(
+            (New-CliQueueItem -Id 'Mock.Two' -Source 'winget'),
+            (New-CliQueueItem -Id 'Mock.Two' -Source 'msstore')
+        )
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object ([pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = $duplicateQueue; lastFullRunDate = '2000-01-01'
+        })
+        $dupResult = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--id', 'Mock.Two', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace }
+        $dupResponse = ConvertFrom-BareJson -Text $dupResult.StdOut -Label 'update --id duplicate queue'
+        Assert-True ([string]@($dupResponse.Skipped)[0].ReasonCode -eq 'ambiguous_source') 'Duplicate queue ids from multiple sources must be rejected.'
+        Assert-True (@(Get-TraceLines -Path $trace | Where-Object { $_ -like 'install|*' }).Count -eq 0) 'Ambiguous queue ids must not install.'
+    }
+
+    Invoke-Test 'update --id exposes failure and stale feedback while preserving unselected items' {
+        $updateRuntime = New-UpdateRuntime -Name 'update-failure'
+        $trace = Join-Path $updateRuntime 'trace.txt'
+        $keep = New-CliQueueItem -Id 'Keep.App' -Status 'failed' -LastErrorText 'keep error'
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object ([pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @($keep); lastFullRunDate = '2000-01-01'
+        })
+        $result = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--id', 'Mock.One', '--id', 'Mock.Fail', '--id', 'Unknown.App', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace; SILENTUPDATE_TEST_FAIL_IDS = 'Mock.Fail' }
+        Assert-True ($result.ExitCode -eq 1) "Partial selection failure should exit 1, got $($result.ExitCode)."
+        $response = ConvertFrom-BareJson -Text $result.StdOut -Label 'update --id failure'
+        Assert-True (-not [bool]$response.Success) 'Partial failure should not report success.'
+        Assert-True ([string]$response.Outcome -eq 'partial_success') "Expected partial_success, got $($response.Outcome)"
+        Assert-True ([int]$response.Processed -eq 2 -and [int]$response.Succeeded -eq 1 -and [int]$response.Failed -eq 1 -and [int]$response.Pending -eq 2) 'Failure selection counts mismatch.'
+        $skipped = @($response.Skipped)
+        Assert-True ($skipped.Count -eq 1 -and [string]$skipped[0].Id -eq 'Unknown.App' -and [string]$skipped[0].ReasonCode -eq 'unknown_id') 'Stale id feedback mismatch.'
+        $items = @($response.Items)
+        Assert-True ($items.Count -eq 2) 'Selection failure should report both attempted items.'
+        $failedItem = @($items | Where-Object { [string]$_.Id -eq 'Mock.Fail' })[0]
+        Assert-True ([string]$failedItem.Status -eq 'failed' -and [string]$failedItem.ReasonCode -eq 'winget_failed' -and [int]$failedItem.ExitCode -eq 42) 'Failed item feedback mismatch.'
+        Assert-True ([string]$failedItem.ErrorText -eq 'mock package failure' -and [string]$failedItem.ExitCodeHex -eq '0x0000002A') 'Failed item error details mismatch.'
+
+        $after = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'state.json')
+        $queue = @($after.queue)
+        Assert-True ($queue.Count -eq 2) "Expected unselected plus failed item in queue, got $($queue.Count)."
+        $keepAfter = @($queue | Where-Object { [string]$_.Id -eq 'Keep.App' })[0]
+        Assert-True ($null -ne $keepAfter -and [string]$keepAfter.Status -eq 'failed' -and [string]$keepAfter.LastErrorText -eq 'keep error') 'Unselected item changed after partial selection failure.'
+        $failAfter = @($queue | Where-Object { [string]$_.Id -eq 'Mock.Fail' })[0]
+        Assert-True ($null -ne $failAfter -and [string]$failAfter.Status -eq 'failed' -and [int]$failAfter.AttemptsToday -eq 1 -and [int]$failAfter.TotalAttempts -eq 1) 'Failed selected item should remain queued with updated attempts.'
+        Assert-True ([string]$failAfter.LastErrorText -eq 'mock package failure' -and [string]$failAfter.Source -eq 'winget') 'Failed selected item should retain source and error.'
+        $history = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'history.json')
+        Assert-True (@($history.entries).Count -eq 2) 'Failure selection should record success and failure history entries.'
+    }
+
+    Invoke-Test 'update reports blocked safety and discovery failure without errors or queue changes' {
+        $updateRuntime = New-UpdateRuntime -Name 'update-guards'
+        $trace = Join-Path $updateRuntime 'trace.txt'
+        $keep = New-CliQueueItem -Id 'Keep.App' -Status 'failed' -LastErrorText 'keep error'
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object ([pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @($keep); lastFullRunDate = $null
+        })
+        $blocked = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace; SILENTUPDATE_TEST_SAFETY_MODE = 'blocked'; SILENTUPDATE_TEST_PLAN_MODE = 'empty' }
+        Assert-True ($blocked.ExitCode -eq 0) "Blocked immediate maintenance should not be an error, got $($blocked.ExitCode)."
+        $blockedResponse = ConvertFrom-BareJson -Text $blocked.StdOut -Label 'update --json blocked'
+        Assert-True ([string]$blockedResponse.Outcome -eq 'blocked' -and [string]$blockedResponse.Reason -eq 'cpu_high') 'Blocked outcome/reason mismatch.'
+        $blockedTrace = @(Get-TraceLines -Path $trace)
+        Assert-True ($blockedTrace.Count -eq 1 -and $blockedTrace[0] -eq 'safety|False') 'Blocked maintenance should stop after safety check.'
+        $afterBlocked = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'state.json')
+        Assert-True (@($afterBlocked.queue).Count -eq 1 -and [string]$afterBlocked.queue[0].Id -eq 'Keep.App') 'Blocked maintenance must preserve queue.'
+
+        $trace2 = Join-Path $updateRuntime 'trace2.txt'
+        $selectionBlocked = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--id', 'Mock.One', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace2; SILENTUPDATE_TEST_SAFETY_MODE = 'blocked' }
+        Assert-True ($selectionBlocked.ExitCode -eq 0) 'Blocked selection maintenance should not be an error.'
+        $selectionResponse = ConvertFrom-BareJson -Text $selectionBlocked.StdOut -Label 'update --id blocked'
+        Assert-True ([string]$selectionResponse.Outcome -eq 'blocked' -and [string]$selectionResponse.Reason -eq 'cpu_high') 'Selection blocked outcome mismatch.'
+        $selectionTrace = @(Get-TraceLines -Path $trace2)
+        Assert-True ($selectionTrace.Count -eq 1 -and $selectionTrace[0] -eq 'safety|False') 'Blocked selection must not run discovery or install.'
+        $afterSelectionBlocked = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'state.json')
+        Assert-True (@($afterSelectionBlocked.queue).Count -eq 1 -and [string]$afterSelectionBlocked.queue[0].Id -eq 'Keep.App') 'Blocked selection must preserve queue.'
+
+        $trace3 = Join-Path $updateRuntime 'trace3.txt'
+        $discoveryFailed = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--id', 'Mock.One', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace3; SILENTUPDATE_TEST_PLAN_MODE = 'failure' }
+        Assert-True ($discoveryFailed.ExitCode -eq 1) 'Failed selection discovery should exit 1.'
+        $discoveryResponse = ConvertFrom-BareJson -Text $discoveryFailed.StdOut -Label 'update --id discovery failed'
+        Assert-True ([string]$discoveryResponse.Outcome -eq 'discovery_failed' -and [string]$discoveryResponse.DiscoveryErrorCode -eq 'winget_discovery_failed' -and [string]$discoveryResponse.DiscoveryErrorText -eq 'mock discovery failure') 'Discovery failure feedback mismatch.'
+        Assert-True (@($discoveryResponse.Skipped).Count -eq 0 -and @($discoveryResponse.SelectedIds).Count -eq 0) 'Discovery failure should not report selected or skipped ids.'
+        $failedTrace = @(Get-TraceLines -Path $trace3)
+        Assert-True ($failedTrace.Count -eq 2 -and $failedTrace[0] -eq 'safety|False' -and $failedTrace[1] -eq 'plan|failure') 'Discovery failure trace mismatch.'
+        $afterDiscoveryFailed = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'state.json')
+        Assert-True (@($afterDiscoveryFailed.queue).Count -eq 1 -and [string]$afterDiscoveryFailed.queue[0].Id -eq 'Keep.App' -and $null -eq $afterDiscoveryFailed.lastFullRunDate) 'Discovery failure must leave queue and discovery marker intact.'
+    }
+
+    Invoke-Test 'selection keeps admin mode guard before discovery' {
+        $adminRuntime = New-UpdateRuntime -Name 'update-admin'
+        $config = Get-SUDefaultConfig
+        $config.elevation.enabled = $true
+        Write-JsonFile -Path (Join-Path $adminRuntime 'config.json') -Object $config
+        $keep = New-CliQueueItem -Id 'Keep.App' -Status 'failed'
+        Write-JsonFile -Path (Join-Path $adminRuntime 'state.json') -Object ([pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @($keep); lastFullRunDate = '2000-01-01'
+        })
+        $trace = Join-Path $adminRuntime 'trace.txt'
+        $result = Invoke-Cli -Runtime $adminRuntime -Arguments @('update', '--id', 'Mock.One', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace; SILENTUPDATE_ELEVATED_CHILD = '1' }
+        Assert-True ($result.ExitCode -eq 0) "Blocked admin guard should not be an error, got $($result.ExitCode)."
+        $response = ConvertFrom-BareJson -Text $result.StdOut -Label 'update --id admin guard'
+        Assert-True ([string]$response.Outcome -eq 'blocked' -and [string]$response.Reason -eq 'elevation_required') 'Admin mode guard should block selection.'
+        Assert-True (@(Get-TraceLines -Path $trace).Count -eq 0) 'Admin guard must run before safety, discovery or install.'
+        $after = Read-JsonFileForTest -Path (Join-Path $adminRuntime 'state.json')
+        Assert-True (@($after.queue).Count -eq 1 -and [string]$after.queue[0].Id -eq 'Keep.App') 'Admin guard must preserve queue.'
+    }
+
+    Invoke-Test 'full update skips duplicate ids across sources and history compacts repeated skips' {
+        $updateRuntime = New-UpdateRuntime -Name 'update-dedupe'
+        $trace = Join-Path $updateRuntime 'trace.txt'
+        $oldEntries = New-Object 'System.Collections.Generic.List[object]'
+        for ($i = 0; $i -lt 4; $i++) {
+            $oldEntries.Add([pscustomobject]@{
+                TimestampUtc = [DateTime]::UtcNow.AddMinutes(-20 + $i).ToString('o'); RunId = "old-$i"; Trigger = 'test'
+                PackageId = 'Skipped.App'; Name = 'Skipped App'; Source = 'winget'; FromVersion = '1.0'; ToVersion = '2.0'
+                AfterVersion = $null; Status = 'skipped'; ReasonCode = 'scope_machine'; Reason = 'old skip'
+            })
+        }
+        Write-JsonFile -Path (Join-Path $updateRuntime 'history.json') -Object ([pscustomobject]@{ schemaVersion = 1; entries = @($oldEntries.ToArray()) })
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object ([pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @(); lastFullRunDate = $null
+        })
+
+        $first = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace; SILENTUPDATE_TEST_PLAN_MODE = 'dedupe' }
+        Assert-True ($first.ExitCode -eq 1) "Full update with ambiguous skip should exit 1, got $($first.ExitCode): $($first.StdOut)"
+        $firstResponse = ConvertFrom-BareJson -Text $first.StdOut -Label 'update --json full dedupe'
+        Assert-True ([string]$firstResponse.Outcome -eq 'partial_success' -and -not [bool]$firstResponse.Success -and [int]$firstResponse.Processed -eq 1 -and [int]$firstResponse.Succeeded -eq 1) 'Full update should install only the unique eligible id and report partial success.'
+        Assert-True (@($firstResponse.Skipped).Count -eq 2 -and (@($firstResponse.Reasons) -contains 'ambiguous_source')) 'Full update JSON should expose skipped and ambiguous details.'
+        Assert-True (@($firstResponse.Skipped | ForEach-Object { $_.ReasonCode }) -contains 'scope_machine') 'Full update JSON should include policy skip details.'
+        $installs = @(Get-TraceLines -Path $trace | Where-Object { $_ -like 'install|*' })
+        Assert-True ($installs.Count -eq 1 -and $installs[0] -like 'install|Good.App|winget|*') 'Duplicate multi-source id must not be installed.'
+        $history = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'history.json')
+        $entries = @($history.entries)
+        $skipped = @($entries | Where-Object { $_.Status -eq 'skipped' })
+        Assert-True ($skipped.Count -eq 2) "Expected 2 compacted skipped entries, got $($skipped.Count)."
+        Assert-True (@($skipped | Where-Object { $_.PackageId -eq 'Skipped.App' }).Count -eq 1) 'Repeated skip row was not compacted.'
+        Assert-True (@($skipped | Where-Object { $_.PackageId -eq 'Same.App' -and $_.ReasonCode -eq 'ambiguous_source' }).Count -eq 1) 'Ambiguous multi-source skip was not recorded.'
+        Assert-True (@($entries | Where-Object { $_.Status -eq 'success' -and $_.PackageId -eq 'Good.App' }).Count -eq 1) 'Unique package success was not recorded.'
+
+        $state = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'state.json')
+        $state.lastFullRunDate = $null
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object $state
+        $second = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace; SILENTUPDATE_TEST_PLAN_MODE = 'dedupe' }
+        Assert-True ($second.ExitCode -eq 1) 'Second full update with ambiguous skip should exit 1.'
+        $secondResponse = ConvertFrom-BareJson -Text $second.StdOut -Label 'update --json full dedupe second'
+        Assert-True ([string]$secondResponse.Outcome -eq 'partial_success' -and -not [bool]$secondResponse.Success) 'Second full update should remain partial success.'
+        $history2 = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'history.json')
+        $skipped2 = @($history2.entries | Where-Object { $_.Status -eq 'skipped' })
+        Assert-True ($skipped2.Count -eq 2) "Repeated discovery should not grow skipped history, got $($skipped2.Count)."
+        Assert-True (@(Get-TraceLines -Path $trace | Where-Object { $_ -like 'install|Same.App|*' }).Count -eq 0) 'Duplicate id was installed on a later run.'
+
+        $readRuntime = New-UpdateRuntime -Name 'history-read-compact'
+        $duplicateEntries = New-Object 'System.Collections.Generic.List[object]'
+        for ($i = 0; $i -lt 5; $i++) {
+            $duplicateEntries.Add([pscustomobject]@{
+                TimestampUtc = [DateTime]::UtcNow.AddMinutes(-10 + $i).ToString('o'); RunId = "dup-$i"; Trigger = 'test'
+                PackageId = 'Repeat.App'; Name = 'Repeat App'; Source = 'winget'; FromVersion = '1.0'; ToVersion = '2.0'
+                AfterVersion = $null; Status = 'skipped'; ReasonCode = 'scope_machine'; Reason = 'duplicate'
+            })
+        }
+        $duplicateEntries.Add([pscustomobject]@{
+            TimestampUtc = [DateTime]::UtcNow.ToString('o'); RunId = 'other'; Trigger = 'test'
+            PackageId = 'Other.App'; Name = 'Other App'; Source = 'winget'; FromVersion = '1.0'; ToVersion = '2.0'
+            AfterVersion = $null; Status = 'skipped'; ReasonCode = 'excluded_id'; Reason = 'other'
+        })
+        $duplicateEntries.Add([pscustomobject]@{
+            TimestampUtc = [DateTime]::UtcNow.ToString('o'); RunId = 'ok'; Trigger = 'test'
+            PackageId = 'Good.App'; Name = 'Good App'; Source = 'winget'; FromVersion = '1.0'; ToVersion = '2.0'
+            AfterVersion = '2.0'; Status = 'success'; ReasonCode = $null; Reason = 'ok'
+        })
+        Write-JsonFile -Path (Join-Path $readRuntime 'history.json') -Object ([pscustomobject]@{ schemaVersion = 1; entries = @($duplicateEntries.ToArray()) })
+        $compacted = Invoke-Cli -Runtime $readRuntime -Arguments @('history', '--status', 'skipped', '--json')
+        Assert-True ($compacted.ExitCode -eq 0) 'Compacted history query failed.'
+        $compactedItems = @(ConvertFrom-BareJson -Text $compacted.StdOut -Label 'history compacted')
+        Assert-True ($compactedItems.Count -eq 2) "Expected 2 unique skipped entries, got $($compactedItems.Count)."
+        $repeat = @($compactedItems | Where-Object { $_.PackageId -eq 'Repeat.App' })
+        Assert-True ($repeat.Count -eq 1 -and [string]$repeat[0].RunId -eq 'dup-4') 'Compaction should keep the newest skipped entry.'
+        $empty = Invoke-Cli -Runtime $readRuntime -Arguments @('update', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_PLAN_MODE = 'empty' }
+        Assert-True ($empty.ExitCode -eq 0) 'Empty update --json should succeed.'
+        $emptyResponse = ConvertFrom-BareJson -Text $empty.StdOut -Label 'update --json empty'
+        Assert-True ([string]$emptyResponse.Outcome -eq 'no_updates' -and [bool]$emptyResponse.Success) 'Empty update --json outcome mismatch.'
+        Assert-True ($empty.StdOut -match '"Outcome"') 'update --json should emit JSON without human preamble.'
+        Assert-True ([int]$emptyResponse.Processed -eq 0 -and [int]$emptyResponse.Pending -eq 0) 'Empty update counts mismatch.'
+    }
+
+    Invoke-Test 'selection process abort mid-run preserves unselected queue on disk' {
+        $updateRuntime = New-UpdateRuntime -Name 'update-abort'
+        $trace = Join-Path $updateRuntime 'trace.txt'
+        $future = [DateTime]::UtcNow.AddHours(2).ToString('o')
+        $keep = New-CliQueueItem -Id 'Keep.App' -Name 'Keep App' -Status 'failed' -AttemptsToday 2 -AttemptDate '2020-01-01' -TotalAttempts 5 -NextEligibleAtUtc $future -LastErrorText 'keep error'
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object ([pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @($keep); lastFullRunDate = '2000-01-01'
+        })
+        $result = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--id', 'Mock.One', '--id', 'Mock.Two', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace; SILENTUPDATE_TEST_ABORT_ID = 'Mock.One' }
+        Assert-True ($result.ExitCode -eq 99) "Aborted selection should terminate with the injected exit code, got $($result.ExitCode)."
+        $lines = @(Get-TraceLines -Path $trace)
+        $installs = @($lines | Where-Object { $_ -like 'install|*' })
+        Assert-True ($installs.Count -eq 1 -and $installs[0] -like 'install|Mock.One|*') 'Abort should happen during the first selected package only.'
+        $state = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'state.json')
+        $queue = @($state.queue)
+        Assert-True ($queue.Count -eq 3) "Aborted selection must keep unselected and selected queue items, got $($queue.Count)."
+        $keepAfter = @($queue | Where-Object { [string]$_.Id -eq 'Keep.App' })[0]
+        Assert-True ($null -ne $keepAfter -and [string]$keepAfter.Status -eq 'failed' -and [int]$keepAfter.AttemptsToday -eq 2 -and [int]$keepAfter.TotalAttempts -eq 5) 'Aborted selection changed the unselected queue item.'
+        Assert-True ([string]$keepAfter.LastErrorText -eq 'keep error' -and [string]$keepAfter.NextEligibleAtUtc -eq $future) 'Aborted selection lost unselected queue details.'
+        Assert-True (@($queue | Where-Object { [string]$_.Id -eq 'Mock.One' }).Count -eq 1) 'Active selected item should remain in the queue after abort.'
+        Assert-True (@($queue | Where-Object { [string]$_.Id -eq 'Mock.Two' }).Count -eq 1) 'Pending selected item should remain in the queue after abort.'
+        $active = $state.activePackage
+        Assert-True ($null -ne $active -and [string]$active.Id -eq 'Mock.One') 'Aborted selection should still record the active package.'
+    }
+
+    Invoke-Test 'partial source failure preserves failed-source queue and blocks unverified installs' {
+        $updateRuntime = New-UpdateRuntime -Name 'update-partial-full'
+        $trace = Join-Path $updateRuntime 'trace.txt'
+        $oldMs = New-CliQueueItem -Id 'Old.Ms' -Source 'msstore' -Status 'failed' -AttemptsToday 1 -AttemptDate '2020-01-01' -TotalAttempts 2 -LastErrorText 'old ms error'
+        $sameOld = New-CliQueueItem -Id 'Same.App' -Source 'msstore' -Status 'failed' -LastErrorText 'same old'
+        $oldWin = New-CliQueueItem -Id 'Old.Win' -Source 'winget' -Status 'pending'
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object ([pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @($oldMs, $sameOld, $oldWin); lastFullRunDate = $null
+        })
+        $result = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace; SILENTUPDATE_TEST_PLAN_MODE = 'partial' }
+        Assert-True ($result.ExitCode -eq 1) "Partial source discovery run should exit 1, got $($result.ExitCode): $($result.StdOut)"
+        $response = ConvertFrom-BareJson -Text $result.StdOut -Label 'update --json partial source failure'
+        Assert-True ([string]$response.Outcome -eq 'partial_success' -and -not [bool]$response.Success) 'Partial source discovery should not report success.'
+        Assert-True ([bool]$response.PartialDiscovery -and [string]$response.DiscoveryErrorText -eq 'msstore:timeout') 'Partial discovery details missing.'
+        Assert-True (@($response.FailedSources) -contains 'msstore') 'FailedSources should identify msstore.'
+        Assert-True ((@($response.Reasons) -contains 'discovery_partial_failure') -and (@($response.Reasons) -contains 'ambiguous_source')) 'Partial source failure reasons missing.'
+        Assert-True ([int]$response.Processed -eq 1 -and [int]$response.Succeeded -eq 1 -and [int]$response.Pending -eq 2) 'Partial source discovery counts mismatch.'
+        $installs = @(Get-TraceLines -Path $trace | Where-Object { $_ -like 'install|*' })
+        Assert-True ($installs.Count -eq 1 -and $installs[0] -like 'install|Good.App|winget|*') "Only verified source package should install, got $($installs -join ',')."
+        $skipped = @($response.Skipped)
+        Assert-True (@($skipped | Where-Object { $_.Id -eq 'Leak.App' -and $_.ReasonCode -eq 'source_unverified' }).Count -eq 1) 'Package from failed source must be skipped as source_unverified.'
+        Assert-True (@($skipped | Where-Object { $_.Id -eq 'Same.App' -and $_.ReasonCode -eq 'ambiguous_source' }).Count -eq 1) 'Same id preserved from failed source must block new-source candidate.'
+        Assert-True (@($skipped | Where-Object { $_.Id -eq 'Policy.App' -and $_.ReasonCode -eq 'scope_machine' }).Count -eq 1) 'Policy skips should remain visible in JSON.'
+
+        $state = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'state.json')
+        $queue = @($state.queue)
+        Assert-True ($queue.Count -eq 2) "Failed source old queue should be preserved, got $($queue.Count)."
+        $oldMsAfter = @($queue | Where-Object { [string]$_.Id -eq 'Old.Ms' -and [string]$_.Source -eq 'msstore' })[0]
+        Assert-True ($null -ne $oldMsAfter -and [string]$oldMsAfter.Status -eq 'failed' -and [int]$oldMsAfter.AttemptsToday -eq 1 -and [string]$oldMsAfter.LastErrorText -eq 'old ms error') 'Preserved failed-source queue item changed.'
+        Assert-True ([bool]$oldMsAfter.SourceUnverified) 'Preserved failed-source item should be marked unverified.'
+        $sameAfter = @($queue | Where-Object { [string]$_.Id -eq 'Same.App' -and [string]$_.Source -eq 'msstore' })[0]
+        Assert-True ($null -ne $sameAfter -and [string]$sameAfter.LastErrorText -eq 'same old') 'Conflicting old source queue item should be preserved.'
+        Assert-True (@($queue | Where-Object { [string]$_.Id -eq 'Old.Win' }).Count -eq 0) 'Successful source old queue should be rebuilt, not preserved.'
+
+        $trace2 = Join-Path $updateRuntime 'trace2.txt'
+        $next = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace2; SILENTUPDATE_TEST_PLAN_MODE = 'partial' }
+        Assert-True (@(Get-TraceLines -Path $trace2 | Where-Object { $_ -like 'install|*' }).Count -eq 0) 'Preserved unverified source items must not install on a later queue run.'
+        $nextResponse = ConvertFrom-BareJson -Text $next.StdOut -Label 'update --json later queue unverified'
+        Assert-True ([string]$nextResponse.Outcome -eq 'blocked' -and [string]$nextResponse.Reason -eq 'source_unverified' -and -not [bool]$nextResponse.Success) 'Later queue run should stay blocked on unverified source items.'
+        Assert-True (@($nextResponse.Skipped | Where-Object { $_.ReasonCode -eq 'source_unverified' }).Count -ge 1) 'Blocked later queue run should report source_unverified details.'
+        $afterNext = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'state.json')
+        Assert-True (@($afterNext.queue).Count -eq 2) 'Later queue run must keep preserved unverified items.'
+    }
+
+    Invoke-Test 'selection allows clear winget id and rejects stale source during partial discovery' {
+        $updateRuntime = New-UpdateRuntime -Name 'update-partial-select'
+        $trace = Join-Path $updateRuntime 'trace.txt'
+        $oldMs = New-CliQueueItem -Id 'Same.App' -Source 'msstore' -Status 'failed' -LastErrorText 'old ms'
+        $keep = New-CliQueueItem -Id 'Keep.App' -Status 'failed' -LastErrorText 'keep error'
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object ([pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @($oldMs, $keep); lastFullRunDate = '2000-01-01'
+        })
+        $result = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--id', 'Good.App', '--id', 'Same.App', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace; SILENTUPDATE_TEST_PLAN_MODE = 'partial' }
+        Assert-True ($result.ExitCode -eq 1) 'Mixed partial discovery selection with a rejected id should exit 1.'
+        $response = ConvertFrom-BareJson -Text $result.StdOut -Label 'update --id partial discovery'
+        Assert-True ([string]$response.Outcome -eq 'partial_success' -and -not [bool]$response.Success) 'Mixed partial discovery selection should report partial success.'
+        Assert-True ([bool]$response.PartialDiscovery -and [string]$response.DiscoveryErrorText -eq 'msstore:timeout') 'Selection partial discovery details missing.'
+        Assert-True (@($response.FailedSources) -contains 'msstore') 'Selection FailedSources missing msstore.'
+        Assert-True ((@($response.SelectedIds) -join ',') -eq 'Good.App') 'Dotted winget id should remain selectable during msstore failure.'
+        Assert-True ([int]$response.Processed -eq 1 -and [int]$response.Succeeded -eq 1 -and [int]$response.Pending -eq 2) 'Mixed partial discovery selection counts mismatch.'
+        $skipped = @($response.Skipped)
+        Assert-True ($skipped.Count -eq 1 -and [string]$skipped[0].Id -eq 'Same.App' -and [string]$skipped[0].ReasonCode -eq 'source_mismatch') 'Stale-source id should be rejected as source_mismatch.'
+        Assert-True ((@($response.Reasons) -contains 'discovery_partial_failure') -and (@($response.Reasons) -contains 'source_mismatch')) 'Selection partial discovery reasons missing.'
+        $installs = @(Get-TraceLines -Path $trace | Where-Object { $_ -like 'install|*' })
+        Assert-True ($installs.Count -eq 1 -and $installs[0] -eq 'install|Good.App|winget|User|1.0|2.0|True|msi') 'Clear winget id should install while stale source does not.'
+        $after = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'state.json')
+        $queue = @($after.queue)
+        Assert-True ($queue.Count -eq 2) "Mixed partial discovery selection should preserve unselected queue, got $($queue.Count)."
+        $oldMsAfter = @($queue | Where-Object { [string]$_.Id -eq 'Same.App' })[0]
+        Assert-True ($null -ne $oldMsAfter -and [string]$oldMsAfter.Source -eq 'msstore' -and [string]$oldMsAfter.LastErrorText -eq 'old ms') 'Stale source queue item changed.'
+        $keepAfter = @($queue | Where-Object { [string]$_.Id -eq 'Keep.App' })[0]
+        Assert-True ($null -ne $keepAfter -and [string]$keepAfter.LastErrorText -eq 'keep error') 'Unselected queue item changed during partial discovery selection.'
+        Assert-True ([string]$after.lastFullRunDate -eq '2000-01-01') 'Partial discovery selection must not consume discovery quota.'
+    }
+
+    Invoke-Test 'selection allows dotted winget id during msstore agreement failure' {
+        $updateRuntime = New-UpdateRuntime -Name 'update-agreement'
+        $trace = Join-Path $updateRuntime 'trace.txt'
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object ([pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @(); lastFullRunDate = '2000-01-01'
+        })
+        $result = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--id', 'Vendor.App', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace; SILENTUPDATE_TEST_PLAN_MODE = 'agreement' }
+        Assert-True ($result.ExitCode -eq 0) "Unambiguous winget selection should succeed, got $($result.ExitCode): $($result.StdOut)"
+        $response = ConvertFrom-BareJson -Text $result.StdOut -Label 'update --id msstore agreement'
+        Assert-True ([string]$response.Outcome -eq 'completed' -and [bool]$response.Success -eq $false) 'Completed partial discovery selection should retain non-success flag.'
+        Assert-True (@($response.SelectedIds) -join ',' -eq 'Vendor.App' -and @($response.Skipped).Count -eq 0) 'Dotted winget id should be selected without rejection.'
+        Assert-True ([int]$response.Processed -eq 1 -and [int]$response.Succeeded -eq 1 -and [int]$response.Failed -eq 0) 'Agreement failure selection counts mismatch.'
+        Assert-True ([bool]$response.PartialDiscovery -and [string]$response.DiscoveryErrorText -eq 'msstore:agreement_required') 'Agreement failure partial discovery hint missing.'
+        Assert-True (@($response.FailedSources) -contains 'msstore') 'Agreement failure FailedSources missing msstore.'
+        Assert-True (@($response.Reasons) -contains 'discovery_partial_failure') 'Agreement failure reason hint missing.'
+        $installs = @(Get-TraceLines -Path $trace | Where-Object { $_ -like 'install|*' })
+        Assert-True ($installs.Count -eq 1 -and $installs[0] -eq 'install|Vendor.App|winget|User|1.0|2.0|True|msi') 'Dotted winget id should install during msstore agreement failure.'
+        $after = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'state.json')
+        Assert-True (@($after.queue).Count -eq 0 -and [string]$after.lastFullRunDate -eq '2000-01-01') 'Agreement failure selection should leave queue and discovery marker intact.'
+    }
+
+    Invoke-Test 'selection partial discovery returns allowed, queue-consistent and rejected ids per item' {
+        $updateRuntime = New-UpdateRuntime -Name 'update-agreement-mixed'
+        $trace = Join-Path $updateRuntime 'trace.txt'
+        $legacy = New-CliQueueItem -Id 'LegacyApp' -Source 'winget' -Status 'failed' -LastErrorText 'old legacy'
+        $oldMs = New-CliQueueItem -Id 'Same.App' -Source 'msstore' -Status 'failed' -LastErrorText 'old ms'
+        $keep = New-CliQueueItem -Id 'Keep.App' -Status 'failed' -LastErrorText 'keep error'
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object ([pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @($legacy, $oldMs, $keep); lastFullRunDate = '2000-01-01'
+        })
+        $args = @('update', '--id', 'Vendor.App', '--id', 'LegacyApp', '--id', 'NoDotApp', '--id', 'Missing.Source', '--id', 'Dup.App', '--id', 'Same.App', '--json')
+        $result = Invoke-Cli -Runtime $updateRuntime -Arguments $args -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace; SILENTUPDATE_TEST_PLAN_MODE = 'agreement' }
+        Assert-True ($result.ExitCode -eq 1) 'Mixed agreement selection should exit 1.'
+        $response = ConvertFrom-BareJson -Text $result.StdOut -Label 'update --id agreement mixed'
+        Assert-True ([string]$response.Outcome -eq 'partial_success' -and -not [bool]$response.Success) 'Mixed agreement selection should report partial success.'
+        Assert-True ((@($response.SelectedIds) -join ',') -eq 'Vendor.App,LegacyApp') 'Only unambiguous and queue-consistent ids should be selected.'
+        Assert-True ([int]$response.Processed -eq 2 -and [int]$response.Succeeded -eq 2 -and [int]$response.Failed -eq 0 -and [int]$response.Pending -eq 2) 'Mixed agreement selection counts mismatch.'
+        $skipped = @($response.Skipped)
+        Assert-True ($skipped.Count -eq 4) "Expected 4 skipped ids, got $($skipped.Count)."
+        $reasonById = @{}
+        foreach ($skip in $skipped) { $reasonById[[string]$skip.Id] = [string]$skip.ReasonCode }
+        Assert-True ($reasonById['NoDotApp'] -eq 'ambiguous_source') 'Undotted winget id without old queue basis should be rejected.'
+        Assert-True ($reasonById['Missing.Source'] -eq 'invalid_candidate') 'Missing source id should be rejected.'
+        Assert-True ($reasonById['Dup.App'] -eq 'ambiguous_source') 'Conflicting multi-source id should be rejected.'
+        Assert-True ($reasonById['Same.App'] -eq 'source_mismatch') 'Source-mismatched queue id should be rejected.'
+        Assert-True ([bool]$response.PartialDiscovery -and [string]$response.DiscoveryErrorText -eq 'msstore:agreement_required' -and (@($response.FailedSources) -contains 'msstore')) 'Mixed agreement selection lost partial discovery hint.'
+        Assert-True ((@($response.Reasons) -contains 'ambiguous_source') -and (@($response.Reasons) -contains 'source_mismatch') -and (@($response.Reasons) -contains 'discovery_partial_failure')) 'Mixed agreement selection reasons mismatch.'
+        $installs = @(Get-TraceLines -Path $trace | Where-Object { $_ -like 'install|*' })
+        Assert-True ($installs.Count -eq 2 -and $installs[0] -like 'install|Vendor.App|winget|*' -and $installs[1] -like 'install|LegacyApp|winget|*') 'Mixed agreement selection installed wrong packages.'
+        $after = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'state.json')
+        $queue = @($after.queue)
+        Assert-True ($queue.Count -eq 2) "Expected preserved Keep.App and Same.App queue items, got $($queue.Count)."
+        Assert-True ($null -ne @($queue | Where-Object { [string]$_.Id -eq 'Keep.App' -and [string]$_.LastErrorText -eq 'keep error' })[0]) 'Unselected Keep.App changed.'
+        Assert-True ($null -ne @($queue | Where-Object { [string]$_.Id -eq 'Same.App' -and [string]$_.Source -eq 'msstore' -and [string]$_.LastErrorText -eq 'old ms' })[0]) 'Stale msstore queue item changed.'
+        Assert-True (@($queue | Where-Object { [string]$_.Id -eq 'LegacyApp' }).Count -eq 0) 'Succeeded queue-consistent item should be removed.'
+        Assert-True ([string]$after.lastFullRunDate -eq '2000-01-01') 'Mixed agreement selection must not consume discovery quota.'
+    }
+
+    Invoke-Test 'update --json exposes blocked reasons, all-skipped and partial failure details' {
+        $updateRuntime = New-UpdateRuntime -Name 'update-json-details'
+        $trace = Join-Path $updateRuntime 'trace.txt'
+        $keep = New-CliQueueItem -Id 'Keep.App' -Status 'failed' -LastErrorText 'keep error'
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object ([pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @($keep); lastFullRunDate = $null
+        })
+        $blocked = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace; SILENTUPDATE_TEST_SAFETY_MODE = 'blocked_multi'; SILENTUPDATE_TEST_PLAN_MODE = 'empty' }
+        Assert-True ($blocked.ExitCode -eq 0) "Blocked JSON maintenance should remain non-error exit, got $($blocked.ExitCode)."
+        $blockedResponse = ConvertFrom-BareJson -Text $blocked.StdOut -Label 'update --json blocked multi'
+        Assert-True ([string]$blockedResponse.Outcome -eq 'blocked' -and -not [bool]$blockedResponse.Success) 'Blocked response outcome mismatch.'
+        Assert-True ([string]$blockedResponse.Reason -eq 'cpu_high') 'Blocked primary reason mismatch.'
+        $blockedReasons = @($blockedResponse.Reasons)
+        Assert-True ($blockedReasons.Count -eq 2 -and ($blockedReasons -contains 'cpu_high') -and ($blockedReasons -contains 'installer_conflict')) 'Blocked response must contain all real safety reasons.'
+        Assert-True (@($blockedResponse.Skipped).Count -eq 0 -and [int]$blockedResponse.Processed -eq 0) 'Blocked response should not include skipped or processed items.'
+
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object ([pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @(); lastFullRunDate = $null
+        })
+        $allSkipped = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_PLAN_MODE = 'skipped_only' }
+        Assert-True ($allSkipped.ExitCode -eq 1) "All-skipped full update should exit 1, got $($allSkipped.ExitCode)."
+        $allSkippedResponse = ConvertFrom-BareJson -Text $allSkipped.StdOut -Label 'update --json all skipped'
+        Assert-True ([string]$allSkippedResponse.Outcome -eq 'no_updates' -and -not [bool]$allSkippedResponse.Success) 'All-skipped update must not report success.'
+        Assert-True ([bool]$allSkippedResponse.AllSkipped -and [int]$allSkippedResponse.SkippedCount -eq 1) 'All-skipped flags/count mismatch.'
+        $allSkippedItems = @($allSkippedResponse.Skipped)
+        Assert-True ($allSkippedItems.Count -eq 1 -and [string]$allSkippedItems[0].Id -eq 'Skipped.App' -and [string]$allSkippedItems[0].ReasonCode -eq 'scope_machine') 'All-skipped details missing.'
+        Assert-True ([string]$allSkippedItems[0].FromVersion -eq '1.0' -and [string]$allSkippedItems[0].ToVersion -eq '2.0') 'All-skipped version details missing.'
+        Assert-True (@($allSkippedResponse.Reasons) -contains 'scope_machine') 'All-skipped reasons missing.'
+        Assert-True ([int]$allSkippedResponse.Processed -eq 0 -and @($allSkippedResponse.Items).Count -eq 0) 'All-skipped update must not process packages.'
+
+        Write-JsonFile -Path (Join-Path $updateRuntime 'state.json') -Object ([pscustomobject]@{
+            schemaVersion = 1; updatedAtUtc = [DateTime]::UtcNow.ToString('o'); phase = 'idle'
+            monitor = [pscustomobject]@{ processId = $null; startedAtUtc = $null; lastHeartbeatAt = $null; lastCycleAtUtc = $null; running = $false }
+            queue = @(); lastFullRunDate = $null
+        })
+        $trace2 = Join-Path $updateRuntime 'trace2.txt'
+        $mixed = Invoke-Cli -Runtime $updateRuntime -Arguments @('update', '--json') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $trace2; SILENTUPDATE_TEST_PLAN_MODE = 'fullmix'; SILENTUPDATE_TEST_FAIL_IDS = 'Fail.App' }
+        Assert-True ($mixed.ExitCode -eq 1) 'Partial failure full update should exit 1.'
+        $mixedResponse = ConvertFrom-BareJson -Text $mixed.StdOut -Label 'update --json full partial failure'
+        Assert-True ([string]$mixedResponse.Outcome -eq 'partial_success' -and -not [bool]$mixedResponse.Success) 'Partial failure update must not report success.'
+        Assert-True ([int]$mixedResponse.Processed -eq 2 -and [int]$mixedResponse.Succeeded -eq 1 -and [int]$mixedResponse.Failed -eq 1) 'Partial failure counts mismatch.'
+        $mixedItems = @($mixedResponse.Items)
+        Assert-True ($mixedItems.Count -eq 2) 'Partial failure Items count mismatch.'
+        $failedItem = @($mixedItems | Where-Object { [string]$_.Id -eq 'Fail.App' })[0]
+        Assert-True ([string]$failedItem.Status -eq 'failed' -and [string]$failedItem.ReasonCode -eq 'winget_failed' -and [int]$failedItem.ExitCode -eq 42) 'Partial failure item details missing.'
+        Assert-True ([string]$failedItem.ErrorText -eq 'mock package failure' -and [string]$failedItem.ErrorCode -eq 'winget_failed') 'Partial failure item error text missing.'
+        Assert-True (@($mixedResponse.Results).Count -eq 2) 'Partial failure Results alias missing.'
+        $stateAfterMixed = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'state.json')
+        Assert-True (@($stateAfterMixed.queue).Count -eq 1 -and [string]$stateAfterMixed.queue[0].Id -eq 'Fail.App' -and [string]$stateAfterMixed.queue[0].Status -eq 'failed') 'Full partial failure should keep failed item queued.'
     }
 }
 catch {

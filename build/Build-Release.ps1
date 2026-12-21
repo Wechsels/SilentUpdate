@@ -25,6 +25,10 @@ $psd1 = Get-Content -LiteralPath (Join-Path $projectRoot 'src\SilentUpdate\Silen
 if ($psd1 -notmatch ("ModuleVersion\s*=\s*'" + [regex]::Escape($version) + "'")) {
     throw "VERSION ($version) does not match SilentUpdate.psd1."
 }
+$manifest = Get-Content -LiteralPath (Join-Path $projectRoot 'app\SilentUpdate.Tray\app.manifest') -Raw -Encoding UTF8
+if ($manifest -notmatch ('<assemblyIdentity\b[^>]*\bversion="' + [regex]::Escape($version) + '\.0"')) {
+    throw "VERSION ($version) does not match app.manifest."
+}
 $releaseFiles = @('README.md', 'README.zh-CN.md', 'LICENSE', 'VERSION')
 foreach ($file in $releaseFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $projectRoot $file) -PathType Leaf)) {

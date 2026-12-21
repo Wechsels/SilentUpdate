@@ -5,6 +5,56 @@ function Get-SUDefaultHistory {
     }
 }
 
+function Get-SUHistoryValue {
+    param([object]$Object, [Parameter(Mandatory = $true)][string]$Name)
+    if ($null -eq $Object) { return '' }
+    $property = $null
+    foreach ($candidate in $Object.PSObject.Properties) {
+        if ($candidate.Name -ieq $Name) { $property = $candidate; break }
+    }
+    if ($null -eq $property -or $null -eq $property.Value) { return '' }
+    return $property.Value
+}
+
+function Get-SUHistorySkipKey {
+    param([object]$Entry)
+    if ($null -eq $Entry) { return $null }
+    $status = [string](Get-SUHistoryValue -Object $Entry -Name 'Status')
+    if (-not $status.Equals('skipped', [StringComparison]::OrdinalIgnoreCase)) { return $null }
+    $packageId = ([string](Get-SUHistoryValue -Object $Entry -Name 'PackageId')).Trim().ToLowerInvariant()
+    $reasonCode = ([string](Get-SUHistoryValue -Object $Entry -Name 'ReasonCode')).Trim().ToLowerInvariant()
+    $fromVersion = ([string](Get-SUHistoryValue -Object $Entry -Name 'FromVersion')).Trim()
+    $toVersion = ([string](Get-SUHistoryValue -Object $Entry -Name 'ToVersion')).Trim()
+    $source = ([string](Get-SUHistoryValue -Object $Entry -Name 'Source')).Trim().ToLowerInvariant()
+    return ($packageId + '|' + $reasonCode + '|' + $fromVersion + '|' + $toVersion + '|' + $source)
+}
+
+function Compress-SUHistoryEntries {
+    param([object[]]$Entries = @())
+
+    $items = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($entry in @($Entries)) {
+        if ($null -ne $entry) { $items.Add($entry) }
+    }
+    if ($items.Count -lt 2) {
+        return @($items.ToArray())
+    }
+
+    $lastIndex = @{}
+    for ($i = 0; $i -lt $items.Count; $i++) {
+        $key = Get-SUHistorySkipKey -Entry $items[$i]
+        if ($null -ne $key) { $lastIndex[$key] = $i }
+    }
+    $result = New-Object 'System.Collections.Generic.List[object]'
+    for ($i = 0; $i -lt $items.Count; $i++) {
+        $key = Get-SUHistorySkipKey -Entry $items[$i]
+        if ($null -eq $key -or [int]$lastIndex[$key] -eq $i) {
+            $result.Add($items[$i])
+        }
+    }
+    return @($result.ToArray())
+}
+
 function Read-SUHistory {
     $path = Get-SUPath 'history'
     if (-not (Test-Path -LiteralPath $path)) {
@@ -15,6 +65,7 @@ function Read-SUHistory {
         if ($null -eq $history.PSObject.Properties['entries'] -or $null -eq $history.entries) {
             $history | Add-Member -NotePropertyName entries -NotePropertyValue @() -Force
         }
+        $history.entries = @(Compress-SUHistoryEntries -Entries @($history.entries))
         return $history
     }
     catch {
@@ -53,10 +104,15 @@ function Add-SUHistoryEntry {
             if ($null -ne $existing) { $list.Add($existing) }
         }
         $list.Add($Entry)
-        while ($list.Count -gt $maxEntries) {
-            $list.RemoveAt(0)
+        $compressed = @(Compress-SUHistoryEntries -Entries @($list.ToArray()))
+        $kept = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($entry in $compressed) {
+            if ($null -ne $entry) { $kept.Add($entry) }
         }
-        $history.entries = @($list.ToArray())
+        while ($maxEntries -gt 0 -and $kept.Count -gt $maxEntries) {
+            $kept.RemoveAt(0)
+        }
+        $history.entries = @($kept.ToArray())
         Write-SUJsonAtomic -Path (Get-SUPath 'history') -Object $history -Depth 12
     }
     finally {

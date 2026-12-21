@@ -142,16 +142,10 @@ function Start-SUMonitor {
     }
 
     $exitCode = 0
+    $config = $null
+    $startupPending = (-not [bool]$Once)
+    $configErrorLogged = $false
     try {
-        try {
-            $config = Read-SUConfig
-        }
-        catch {
-            Write-SULog -Event 'monitor_config_error' -Level 'ERROR' -Data @{ error = $_.Exception.Message }
-            $exitCode = 1
-            return 1
-        }
-
         $bootTime = $null
         try {
             $bootTime = (Get-CimInstance -ClassName 'Win32_OperatingSystem' -ErrorAction Stop).LastBootUpTime.ToUniversalTime().ToString('o')
@@ -173,32 +167,70 @@ function Start-SUMonitor {
             $s.activePackage = $null
         })
 
-        if (-not $Once -and [double]$config.monitor.startupDelaySeconds -gt 0) {
-            $null = Wait-SUControlAware -Seconds ([double]$config.monitor.startupDelaySeconds)
-        }
-
         while ($true) {
             try {
                 $config = Read-SUConfig
+                $configErrorLogged = $false
             }
             catch {
-                Write-SULog -Event 'monitor_config_error' -Level 'ERROR' -Data @{ error = $_.Exception.Message }
-                [void](Update-SUState -Mutate {
-                    param($s)
-                    $s.phase = 'config_error'
-                    $s.lastPauseReasons = @('config_invalid')
-                    $s.monitor.lastCycleAtUtc = Get-SUNowUtcString
-                    $s.monitor.lastHeartbeatAt = Get-SUNowUtcString
-                })
-                if ($Once) { break }
-                if ((Wait-SUControlAware -Seconds ([math]::Max(5, [int]$config.monitor.intervalSeconds))) -eq 'stop') { break }
+                if (-not $configErrorLogged) {
+                    try { Write-SULog -Event 'monitor_config_error' -Level 'ERROR' -Data @{ error = $_.Exception.Message } } catch { }
+                    $configErrorLogged = $true
+                }
+                try {
+                    [void](Update-SUState -Mutate {
+                        param($s)
+                        $s.phase = 'config_error'
+                        $s.lastPauseReasons = @('config_invalid')
+                        $s.monitor.lastCycleAtUtc = Get-SUNowUtcString
+                        $s.monitor.lastHeartbeatAt = Get-SUNowUtcString
+                    })
+                }
+                catch { }
+                if ($Once) {
+                    $exitCode = 1
+                    break
+                }
+                if ((Wait-SUControlAware -Seconds 5) -eq 'stop') { break }
                 continue
             }
 
-            $cycle = Invoke-SUMonitorCycle -Config $config
-            if ($cycle.Action -eq 'stop') { break }
+            if ($startupPending) {
+                $startupPending = $false
+                if ([double]$config.monitor.startupDelaySeconds -gt 0) {
+                    if ((Wait-SUControlAware -Seconds ([double]$config.monitor.startupDelaySeconds)) -eq 'stop') { break }
+                }
+            }
+
+            $cycle = $null
+            try {
+                $cycle = Invoke-SUMonitorCycle -Config $config
+            }
+            catch {
+                try {
+                    Write-SULog -Event 'monitor_cycle_error' -Level 'ERROR' -Config $config `
+                        -Message 'Monitor cycle failed; retrying next cycle.' `
+                        -Data @{ error = $_.Exception.Message; type = $_.Exception.GetType().FullName }
+                }
+                catch { }
+                try {
+                    [void](Update-SUState -Mutate {
+                        param($s)
+                        $s.monitor.lastCycleAtUtc = Get-SUNowUtcString
+                        $s.monitor.lastHeartbeatAt = Get-SUNowUtcString
+                    })
+                }
+                catch { }
+                $cycle = [pscustomobject]@{ Action = 'error'; Reason = $_.Exception.Message }
+                if ($Once) {
+                    $exitCode = 1
+                    break
+                }
+            }
+
+            if ($null -ne $cycle -and $cycle.Action -eq 'stop') { break }
             if ($Once) { break }
-            $wait = Wait-SUControlAware -Seconds ([double]$config.monitor.intervalSeconds)
+            $wait = Wait-SUControlAware -Seconds ([math]::Max(1, [double]$config.monitor.intervalSeconds))
             if ($wait -eq 'stop') { break }
         }
 

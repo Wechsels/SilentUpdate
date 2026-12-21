@@ -42,6 +42,7 @@ $originalExecutable = Get-ModuleFunctionBody 'Get-SUWingetExecutable'
 $originalUpgrades = Get-ModuleFunctionBody 'Get-SUWingetUpgrades'
 $originalArp = Get-ModuleFunctionBody 'Get-SUArpEntries'
 $originalPackageInfo = Get-ModuleFunctionBody 'Get-SUWingetPackageInfo'
+$originalHostArchitecture = Get-ModuleFunctionBody 'Get-SUHostArchitecture'
 
 $mockStartWingetProcess = {
     param(
@@ -110,6 +111,7 @@ $mockPackageInfo = {
         $info = [pscustomobject]@{
             Ok = $true; Applicable = $true; InstallerTypes = @('msi')
             SilentSafe = $true; Error = $null; ProcessId = 1
+            Publisher = ''; SignatureVerified = $true; SilentCapability = 'manifest'
         }
     }
     return $info
@@ -119,6 +121,10 @@ function Initialize-MockState {
     $global:SUWingetTestMock = @{
         Calls = New-Object 'System.Collections.Generic.List[object]'
         Responses = New-Object 'System.Collections.Generic.Queue[object]'
+        UpdateCalls = New-Object 'System.Collections.Generic.List[object]'
+        UpdateStdOut = ''
+        UpdateStdErr = ''
+        UpdateExitCode = 0
         Arp = @()
         InfoById = @{}
         Discovery = $null
@@ -160,6 +166,31 @@ function Assert-PassReason {
         throw ("$Message (expected pass, got '$Reason')")
     }
 }
+function New-ShowText {
+    param(
+        [string]$Name = 'Example',
+        [string]$Id = 'Example.App',
+        [string]$Version = '2.0',
+        [string]$Publisher = 'Contoso',
+        [string]$InstallerType = 'msi',
+        [string]$Hash = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        [string]$StoreId = '',
+        [string]$Extra = ''
+    )
+    $lines = @(
+        "Found $Name [$Id]",
+        "Version: $Version",
+        "Publisher: $Publisher"
+    )
+    if (-not [string]::IsNullOrWhiteSpace($StoreId)) { $lines += "Store Product Id: $StoreId" }
+    if (-not [string]::IsNullOrWhiteSpace($InstallerType)) {
+        $lines += 'Installer:'
+        $lines += "  Installer Type: $InstallerType"
+        if (-not [string]::IsNullOrWhiteSpace($Hash)) { $lines += "  Installer SHA256: $Hash" }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Extra)) { $lines += $Extra }
+    return ($lines -join "`n")
+}
 
 try {
     Set-ModuleFunction 'Invoke-SUProcessCapture' $mockCapture
@@ -167,6 +198,7 @@ try {
 
     Invoke-TestCase 'Test-SUPackageFilter source, exclusion priority, includeIds and old config' {
         $config = Get-SUDefaultConfig
+        $config.winget.excludedSources = @('msstore')
         $config.winget.excludeIds = @('Microsoft.VCRedist.*')
         $config.winget.excludeNamePatterns = @('(?i)\b(driver|firmware)\b')
 
@@ -175,6 +207,12 @@ try {
 
         $reason = Test-SUPackageFilter -Config $config -Id 'Google.Chrome' -Name 'Google Chrome' -Source 'msstore'
         Assert-True ($reason -is [string] -and $reason -eq 'excluded_source') "Excluded source returned '$reason'."
+
+        $configMs = Get-SUDefaultConfig
+        $configMs.winget.sources = @('winget', 'msstore')
+        $configMs.winget.excludedSources = @()
+        $reason = Test-SUPackageFilter -Config $configMs -Id '9NBLGGH4R32N' -Name 'Feedback Hub' -Source 'msstore'
+        Assert-PassReason $reason 'Enabled msstore source should pass source filtering.'
 
         $reason = Test-SUPackageFilter -Config $config -Id 'Google.Chrome' -Name 'Google Chrome' -Source 'WINGET'
         Assert-PassReason $reason 'Source comparison should be case-insensitive.'
@@ -244,8 +282,8 @@ try {
         ) -join "`n"
         $parsed = @(ConvertFrom-SUWingetUpgradeOutput -Text $newText)
         Assert-True ($parsed.Count -eq 2) "New Source-column format should parse 2 packages, got $($parsed.Count)."
-        Assert-True ($parsed[0].Source -eq 'winget' -and $parsed[0].Version -eq '2.41.0') 'New format Source/Version parsed incorrectly.'
-        Assert-True ($parsed[1].Name -eq $cjkName -and $parsed[1].Available -eq 'Unknown') 'New format CJK/Unknown parsed incorrectly.'
+        Assert-True ($parsed[0].Id -eq 'Git.Git' -and $parsed[0].Source -eq 'winget') 'Source column not parsed.'
+        Assert-True ($parsed[1].Name -eq $cjkName -and $parsed[1].Available -eq 'Unknown') 'CJK row with Unknown available parsed incorrectly.'
 
         $header = Convert-EscapedText '\u540D\u79F0    ID    \u7248\u672C    \u53EF\u7528    \u6E90'
         $summary = Convert-EscapedText '2 \u4E2A\u5347\u7EA7\u53EF\u7528\u3002'
@@ -266,7 +304,6 @@ try {
             '1 upgrade available.'
         $parsed = @(ConvertFrom-SUWingetUpgradeOutput -Text $progressText)
         Assert-True ($parsed.Count -eq 1 -and $parsed[0].Id -eq 'Git.Git') 'ANSI/progress/backspace output was not parsed.'
-        Assert-True (@(ConvertFrom-SUWingetUpgradeOutput -Text $progressText).Count -eq 1) 'Progress marker should not be parsed as a package.'
         $emptyParsed = @(ConvertFrom-SUWingetUpgradeOutput -Text '')
         Assert-True ($emptyParsed.Count -eq 0) 'Empty output should yield no packages.'
         $noUpdateParsed = @(ConvertFrom-SUWingetUpgradeOutput -Text 'No installed package found matching input criteria.')
@@ -354,30 +391,186 @@ try {
         Assert-True ($global:SUWingetTestMock.Calls.Count -eq 0) 'Excluded source should never be queried.'
     }
 
-    Invoke-TestCase 'Package info parsing and plan integration keep user scope safe' {
+    Invoke-TestCase 'ARP scope resolution handles versioned names, ambiguity and system entries' {
+        $arp = @(
+            [pscustomobject]@{ DisplayName = 'WinRAR 7.23 (64-bit)'; DisplayVersion = '7.23.0'; Scope = 'Machine'; RegistryKey = 'WinRAR archiver'; Publisher = 'win.rar GmbH' },
+            [pscustomobject]@{ DisplayName = 'lolPing 0.5.1'; DisplayVersion = '0.5.1'; Scope = 'Machine'; RegistryKey = 'lolping'; Publisher = 'Danrui Meng' },
+            [pscustomobject]@{ DisplayName = 'Both App'; DisplayVersion = '1.0.0'; Scope = 'User'; RegistryKey = 'u2' },
+            [pscustomobject]@{ DisplayName = 'Both App'; DisplayVersion = '1.0.0'; Scope = 'Machine'; RegistryKey = 'm2' },
+            [pscustomobject]@{ DisplayName = 'VC Runtime'; DisplayVersion = '1.0.0'; Scope = 'Machine'; RegistryKey = 'sys'; SystemComponent = 1 },
+            [pscustomobject]@{ DisplayName = 'VC Runtime'; DisplayVersion = '1.0.0'; Scope = 'User'; RegistryKey = 'usr' }
+        )
+        $winrar = [pscustomobject]@{ Name = 'WinRAR 7.23 (64-bit)'; Version = '7.23.0' }
+        Assert-True ((Resolve-SUPackageScope -Package $winrar -ArpEntries $arp) -eq 'Machine') 'WinRAR machine scope was not resolved.'
+        $winrarRenamed = [pscustomobject]@{ Name = 'WinRAR 7.30 (64-bit)'; Version = '7.30.0' }
+        Assert-True ((Resolve-SUPackageScope -Package ([pscustomobject]@{ Name = 'WinRAR 7.23 (64-bit)'; Version = '7.23.0' }) -ArpEntries $arp) -eq 'Machine') 'Version-suffixed display name should resolve by exact match.'
+        $lolping = [pscustomobject]@{ Name = 'lolPing 0.6.1'; Version = '0.6.1' }
+        Assert-True ((Resolve-SUPackageScope -Package $lolping -ArpEntries $arp) -eq 'Machine') 'Renamed version-suffixed package should resolve by normalized match.'
+        $both = [pscustomobject]@{ Name = 'Both App'; Version = '1.0.0' }
+        Assert-True ((Resolve-SUPackageScope -Package $both -ArpEntries $arp) -eq 'Unknown') 'Ambiguous scope should stay Unknown.'
+        $vc = [pscustomobject]@{ Name = 'VC Runtime'; Version = '1.0.0' }
+        Assert-True ((Resolve-SUPackageScope -Package $vc -ArpEntries $arp) -eq 'User') 'Non-system ARP entry should beat SystemComponent entry.'
+        $none = [pscustomobject]@{ Name = 'Missing App'; Version = '1.0.0' }
+        Assert-True ((Resolve-SUPackageScope -Package $none -ArpEntries $arp) -eq 'Unknown') 'Missing ARP entry should be Unknown.'
+    }
+
+    Invoke-TestCase 'Package info verifies identity, source, publisher, hash, silent capability and msstore' {
         $config = Get-SUDefaultConfig
         Initialize-MockState
-        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut "Installer Type: inno`nInstaller Type: wix`n")
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -InstallerType 'inno' -Hash ('a' * 64)))
         $pkg = New-DiscoveryPackage -Name 'Example' -Id 'Example.App' -Version '1.0' -Available '2.0'
         $info = Get-SUWingetPackageInfo -Package $pkg -Config $config
-        Assert-True ($info.Ok -and $info.Applicable -and $info.SilentSafe -and @($info.InstallerTypes).Count -eq 2) 'Safe installer types should be detected.'
+        Assert-True ($info.Ok -and $info.Applicable -and $info.SilentSafe -and @($info.InstallerTypes).Count -eq 1) 'Valid show output should be silent-safe.'
+        Assert-True ($info.IdVerified -and $info.PublisherVerified -and $info.SignatureVerified -and $info.SourceVerified) 'Valid show output should verify identity, publisher, signature and source.'
+        $callText = $global:SUWingetTestMock.Calls[0].Arguments -join ' '
+        Assert-True ($callText -match '--id Example\.App --exact --version 2\.0 --source winget --accept-source-agreements') "Show args missing exact identity/source: $callText"
+        Assert-True ($callText -match '--disable-interactivity' -and $callText -notmatch '(?i)install|--ignore-security-hash') 'Show must be read-only and never ignore hashes.'
 
         Initialize-MockState
-        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut "Installer Type: exe`n")
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -InstallerType 'exe'))
+        $configExe = Get-SUDefaultConfig
+        $info = Get-SUWingetPackageInfo -Package $pkg -Config $configExe
+        Assert-True ($info.Ok -and $info.Applicable -and -not $info.SilentSafe -and $info.SilentCapability -eq 'unverified_exe') 'Generic exe without silent evidence should be unverified, not guessed safe.'
+
+        $recordHash = 'fd96b506f92e06f5875734f7804ac8352058b892e547f6809f5c9946b83730b5'
+        $winrarPkg = New-DiscoveryPackage -Name 'WinRAR 7.23 (64-bit)' -Id 'RARLab.WinRAR' -Version '7.23.0' -Available '7.30.0'
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -Name 'WinRAR' -Id 'RARLab.WinRAR' -Version '7.30.0' -Publisher 'win.rar GmbH' -InstallerType 'exe' -Hash $recordHash -Extra '  Installer Url: https://www.rarlab.com/rar/winrar-x64-730.exe'))
+        $info = Get-SUWingetPackageInfo -Package $winrarPkg -Config $configExe
+        Assert-True ($info.Ok -and $info.SilentSafe -and $info.SilentCapability -eq 'verified_record') 'Reviewed WinRAR 7.30.0 manifest record should confirm silent capability.'
+        Assert-True ([string]$info.SilentEvidence -match 'github\.com/microsoft/winget-pkgs/.+RARLab\.WinRAR\.installer\.yaml') 'Known capability should expose its public manifest evidence link.'
+
+        $winrarUnknown = New-DiscoveryPackage -Name 'WinRAR 7.23 (64-bit)' -Id 'RARLab.WinRAR' -Version '7.23.0' -Available '7.31.0'
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -Name 'WinRAR' -Id 'RARLab.WinRAR' -Version '7.31.0' -Publisher 'win.rar GmbH' -InstallerType 'exe' -Hash $recordHash))
+        $info = Get-SUWingetPackageInfo -Package $winrarUnknown -Config $configExe
+        Assert-True ($info.Ok -and -not $info.SilentSafe -and $info.SilentCapability -eq 'unverified_exe') 'Unknown WinRAR version must not inherit silent approval.'
+
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -Name 'WinRAR' -Id 'RARLab.WinRAR' -Version '7.30.0' -Publisher 'win.rar GmbH' -InstallerType 'exe' -Hash ('b' * 64)))
+        $info = Get-SUWingetPackageInfo -Package $winrarPkg -Config $configExe
+        Assert-True ($info.Ok -and $info.SignatureVerified -and -not $info.SilentSafe -and $info.SilentCapability -eq 'unverified_exe') 'Mismatched hash must not inherit silent approval.'
+
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -Name 'WinRAR' -Id 'RARLab.WinRAR' -Version '7.30.0' -Publisher 'Other Publisher' -InstallerType 'exe' -Hash $recordHash))
+        $info = Get-SUWingetPackageInfo -Package $winrarPkg -Config $configExe
+        Assert-True ($info.Ok -and -not $info.SilentSafe -and $info.SilentCapability -eq 'unverified_exe') 'Mismatched publisher must not inherit silent approval.'
+
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -InstallerType 'exe' -Extra '  Silent Switches: /S'))
+        $info = Get-SUWingetPackageInfo -Package $pkg -Config $configExe
+        Assert-True ($info.Ok -and $info.SilentSafe -and $info.SilentCapability -eq 'manifest') 'Generic exe with explicit silent switches should be safe.'
+
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -InstallerType 'exe'))
+        $configExeAllowed = Get-SUDefaultConfig
+        $configExeAllowed.winget.allowedSilentInstallerTypes = @('exe')
+        $info = Get-SUWingetPackageInfo -Package $pkg -Config $configExeAllowed
+        Assert-True ($info.Ok -and $info.SilentSafe) 'Explicitly allowed exe type should be safe.'
+
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -InstallerType 'null'))
         $info = Get-SUWingetPackageInfo -Package $pkg -Config $config
-        Assert-True ($info.Ok -and -not $info.SilentSafe) 'Disallowed installer type should be marked unsafe.'
+        Assert-True ($info.Ok -and -not $info.SilentSafe) 'Null installer type must be unsafe.'
+
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -InstallerType 'msi' -Hash ''))
+        $info = Get-SUWingetPackageInfo -Package $pkg -Config $config
+        Assert-True (-not $info.Ok -and $info.Error -eq 'signature_unverified') "Missing installer hash must fail verification, got $($info.Error)"
+
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -Id 'Other.App' -InstallerType 'msi'))
+        $info = Get-SUWingetPackageInfo -Package $pkg -Config $config
+        Assert-True (-not $info.Ok -and $info.Error -eq 'id_mismatch') "ID mismatch must fail verification, got $($info.Error)"
+
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -Version '9.9' -InstallerType 'msi'))
+        $info = Get-SUWingetPackageInfo -Package $pkg -Config $config
+        Assert-True (-not $info.Ok -and $info.Error -eq 'version_mismatch') "Version mismatch must fail verification, got $($info.Error)"
+
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -Publisher '' -InstallerType 'msi'))
+        $info = Get-SUWingetPackageInfo -Package $pkg -Config $config
+        Assert-True (-not $info.Ok -and $info.Error -eq 'publisher_missing') "Missing publisher must fail verification, got $($info.Error)"
 
         Initialize-MockState
         Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut 'No applicable installer found.')
         $info = Get-SUWingetPackageInfo -Package $pkg -Config $config
-        Assert-True (-not $info.Applicable) 'No-applicable-installer output should be recognized.'
+        Assert-True (-not $info.Applicable -and $info.Ok) 'No-applicable-installer output should be recognized as applicable=false.'
 
+        $msConfig = Get-SUDefaultConfig
+        $msConfig.winget.sources = @('winget', 'msstore')
+        $msConfig.winget.excludedSources = @()
+        $msPkg = New-DiscoveryPackage -Name 'Feedback Hub' -Id '9NBLGGH4R32N' -Version 'Unknown' -Available 'Unknown' -Source 'msstore'
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -Name 'Feedback Hub' -Id '9NBLGGH4R32N' -Version 'Unknown' -Publisher 'Microsoft Corporation' -InstallerType 'msstore' -Hash '' -StoreId '9NBLGGH4R32N'))
+        $info = Get-SUWingetPackageInfo -Package $msPkg -Config $msConfig
+        Assert-True ($info.Ok -and $info.Applicable -and $info.SilentSafe -and $info.SignatureVerified -and $info.SilentCapability -eq 'store') 'Official msstore package should be verified and silent-safe.'
+        $callText = $global:SUWingetTestMock.Calls[0].Arguments -join ' '
+        Assert-True ($callText -match '--id 9NBLGGH4R32N --exact --source msstore') "msstore show args wrong: $callText"
+        Assert-True ($callText -notmatch '--version') 'Unknown store version must not be passed to winget show.'
+        Assert-True ($callText -notmatch '--accept-source-agreements') 'Non-winget show must not accept source agreements automatically.'
+
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdErr 'You must accept the source agreements before using this source. 0x8A15000B')
+        $info = Get-SUWingetPackageInfo -Package $msPkg -Config $msConfig
+        Assert-True (-not $info.Ok -and $info.Error -eq 'agreement_required') "Non-winget show agreement prompt must fail as agreement_required, got $($info.Error)"
+
+        Initialize-MockState
+        $genericPkg = New-DiscoveryPackage -Name 'Generic Tool' -Id 'Vendor.GenericTool' -Version '1.0' -Available '2.0'
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -Name 'Generic Tool' -Id 'Vendor.GenericTool' -Version '2.0' -Publisher 'Contoso' -InstallerType 'msi' -Extra '  Installer Url: https://example.invalid/arm64-compatible/tool-x64.exe'))
+        if (-not (Test-SUHostIsArm64)) {
+            $info = Get-SUWingetPackageInfo -Package $genericPkg -Config $config
+            Assert-True ($info.Ok -and $info.Applicable -and $info.SilentSafe) 'Installer URL substring containing arm64 must not trigger architecture rejection.'
+        }
+
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -Name 'Generic Tool' -Id 'Vendor.GenericTool' -Version '2.0' -Publisher 'Contoso' -InstallerType 'msi' -Extra '  Architecture: arm64'))
+        if (-not (Test-SUHostIsArm64)) {
+            $info = Get-SUWingetPackageInfo -Package $genericPkg -Config $config
+            Assert-True (-not $info.Ok -and $info.Error -eq 'architecture_mismatch') "Explicit arm64 architecture on non-ARM64 host must be rejected, got $($info.Error)"
+        }
+
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -Name 'Visual C++' -Id 'Vendor.Generic.arm64' -Version '2.0' -Publisher 'Contoso' -InstallerType 'msi' -Extra '  Installer Url: https://example.invalid/x64/notes.txt'))
+        if (-not (Test-SUHostIsArm64)) {
+            $armPkg = New-DiscoveryPackage -Name 'Generic ARM Package' -Id 'Vendor.Generic.arm64' -Version '1.0' -Available '2.0'
+            $info = Get-SUWingetPackageInfo -Package $armPkg -Config $config
+            Assert-True (-not $info.Ok -and $info.Error -eq 'architecture_mismatch') "ARM64 package ID on non-ARM64 host must be rejected, got $($info.Error)"
+        }
+
+        Assert-True ((Resolve-SUHostArchitecture -RuntimeArchitecture 'Arm64' -MachineArchitecture 'AMD64' -FallbackArchitecture 'AMD64') -eq 'ARM64') 'Runtime OS architecture must beat x64 emulated process variables.'
+        Assert-True ((Resolve-SUHostArchitecture -RuntimeArchitecture '' -MachineArchitecture 'ARM64' -FallbackArchitecture 'AMD64') -eq 'ARM64') 'Machine-level architecture must beat emulated process variables.'
+        Set-ModuleFunction 'Get-SUHostArchitecture' { return 'ARM64' }
+        try {
+            Initialize-MockState
+            Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -Name 'Visual C++' -Id 'Vendor.Generic.arm64' -Version '2.0' -Publisher 'Contoso' -InstallerType 'msi' -Extra '  Installer Url: https://example.invalid/arm64/notes.txt'))
+            $info = Get-SUWingetPackageInfo -Package ([pscustomobject]@{ Name = 'ARM Package'; Id = 'Vendor.Generic.arm64'; Version = '1.0'; Available = '2.0'; Source = 'winget' }) -Config $config
+            Assert-True ($info.Ok -and $info.Applicable -and $info.SilentSafe) 'ARM64 package must be allowed on an ARM64 machine even if the process architecture is x64 emulation.'
+        }
+        finally {
+            Set-ModuleFunction 'Get-SUHostArchitecture' $originalHostArchitecture
+        }
+
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -Name 'Feedback Hub' -Id '9NBLGGH4R32N' -Version 'Unknown' -Publisher 'Microsoft Corporation' -InstallerType 'msstore' -Hash '' -StoreId '9DIFFERENT'))
+        $info = Get-SUWingetPackageInfo -Package $msPkg -Config $msConfig
+        Assert-True (-not $info.Ok -and $info.Error -eq 'store_product_id_mismatch') "Store product ID mismatch must fail, got $($info.Error)"
+
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut (New-ShowText -Name 'Feedback Hub' -Id '9NBLGGH4R32N' -Version 'Unknown' -Publisher 'Microsoft Corporation' -InstallerType 'msstore' -Hash '' -StoreId '9NBLGGH4R32N'))
+        $info = Get-SUWingetPackageInfo -Package $msPkg -Config $config
+        Assert-True (-not $info.Ok -and $info.Error -eq 'source_not_allowed') "Disabled source must fail verification, got $($info.Error)"
+    }
+
+    Invoke-TestCase 'Upgrade plan handles machine authorization, publisher checks, msstore and old config' {
         Set-ModuleFunction 'Get-SUWingetUpgrades' $mockUpgrades
         Set-ModuleFunction 'Get-SUArpEntries' $mockArp
         Set-ModuleFunction 'Get-SUWingetPackageInfo' $mockPackageInfo
 
         Initialize-MockState
         $planConfig = Get-SUDefaultConfig
+        $planConfig.winget.excludedSources = @('msstore')
         $planConfig.winget | Add-Member -NotePropertyName includeIds -NotePropertyValue @('Allowed.*', 'Microsoft.*') -Force
         $packages = @(
             (New-DiscoveryPackage -Name 'Allowed App' -Id 'Allowed.App' -Version '1.0' -Available '2.0'),
@@ -400,6 +593,7 @@ try {
         $global:SUWingetTestMock.InfoById = @{
             'Allowed.Unsafe' = [pscustomobject]@{
                 Ok = $true; Applicable = $true; InstallerTypes = @('exe'); SilentSafe = $false; Error = $null; ProcessId = 1
+                Publisher = ''; SignatureVerified = $true; SilentCapability = 'unverified_exe'
             }
         }
         $plan = Get-SUUpgradePlan -Config $planConfig
@@ -417,6 +611,7 @@ try {
 
         Initialize-MockState
         $oldPlanConfig = Get-SUDefaultConfig
+        $oldPlanConfig.winget.excludedSources = @('msstore')
         $oldPlanConfig.winget.PSObject.Properties.Remove('onlyUserScope')
         $oldPlanConfig.winget.PSObject.Properties.Remove('skipUnknownScope')
         $oldPlanConfig.winget.PSObject.Properties.Remove('skipUnsafeInstaller')
@@ -449,6 +644,111 @@ try {
         Assert-True ($oldReasons['Unsafe.App'] -eq 'unsafe_interactive_installer') 'Old config must still skip unsafe installers.'
 
         Initialize-MockState
+        $noMachineAuth = Get-SUDefaultConfig
+        $noMachineAuth.winget.onlyUserScope = $false
+        $noMachineAuth.winget.skipUnknownScope = $false
+        $noMachineAuth.elevation.enabled = $false
+        $global:SUWingetTestMock.Discovery = [pscustomobject]@{
+            Ok = $true; ErrorCode = $null; ErrorText = $null; ExitCode = 0
+            Packages = @((New-DiscoveryPackage -Name 'Machine App' -Id 'Allowed.Machine' -Version '1.0' -Available '2.0'))
+        }
+        $global:SUWingetTestMock.Arp = @([pscustomobject]@{ DisplayName = 'Machine App'; DisplayVersion = '1.0'; Scope = 'Machine'; RegistryKey = 'm1' })
+        $plan = Get-SUUpgradePlan -Config $noMachineAuth
+        Assert-True (@($plan.Eligible).Count -eq 0) 'Machine scoped update must still require elevation authorization even when onlyUserScope=false.'
+        Assert-True (@($plan.Skipped)[0].ReasonCode -eq 'scope_machine') 'Unauthorized machine candidate must be reported as scope_machine.'
+
+        Initialize-MockState
+        $pubConfig = Get-SUDefaultConfig
+        $global:SUWingetTestMock.Discovery = [pscustomobject]@{
+            Ok = $true; ErrorCode = $null; ErrorText = $null; ExitCode = 0
+            Packages = @((New-DiscoveryPackage -Name 'Pub App' -Id 'Vendor.PubApp' -Version '1.0' -Available '2.0'))
+        }
+        $global:SUWingetTestMock.Arp = @([pscustomobject]@{ DisplayName = 'Pub App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u1'; Publisher = 'Real Vendor' })
+        $global:SUWingetTestMock.InfoById = @{
+            'Vendor.PubApp' = [pscustomobject]@{
+                Ok = $true; Applicable = $true; InstallerTypes = @('msi'); SilentSafe = $true; Error = $null; ProcessId = 1
+                Publisher = 'Impostor Vendor'; SignatureVerified = $true; SilentCapability = 'manifest'
+            }
+        }
+        $plan = Get-SUUpgradePlan -Config $pubConfig
+        Assert-True (@($plan.Eligible).Count -eq 0) 'Publisher mismatch against installed ARP must reject the candidate.'
+        Assert-True (@($plan.Skipped)[0].ReasonCode -eq 'inspection_failed' -and @($plan.Skipped)[0].ReasonDetail -eq 'publisher_mismatch') 'Publisher mismatch should be recorded as verification failure.'
+
+        Initialize-MockState
+        $pubScopeConfig = Get-SUDefaultConfig
+        $global:SUWingetTestMock.Discovery = [pscustomobject]@{
+            Ok = $true; ErrorCode = $null; ErrorText = $null; ExitCode = 0
+            Packages = @((New-DiscoveryPackage -Name 'Pub App' -Id 'Vendor.PubApp' -Version '1.0' -Available '2.0'))
+        }
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Pub App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u1'; Publisher = 'Real Vendor, Inc.' },
+            [pscustomobject]@{ DisplayName = 'Pub App'; DisplayVersion = '0.9'; Scope = 'Machine'; RegistryKey = 'm0'; Publisher = 'Residual Vendor' }
+        )
+        $global:SUWingetTestMock.InfoById = @{
+            'Vendor.PubApp' = [pscustomobject]@{
+                Ok = $true; Applicable = $true; InstallerTypes = @('msi'); SilentSafe = $true; Error = $null; ProcessId = 1
+                Publisher = 'Real Vendor Inc.'; SignatureVerified = $true; SilentCapability = 'manifest'
+            }
+        }
+        $plan = Get-SUUpgradePlan -Config $pubScopeConfig
+        Assert-True (@($plan.Eligible).Count -eq 1 -and @($plan.Eligible)[0].Id -eq 'Vendor.PubApp') 'Publisher comparison must ignore residual other-scope entries and normalize punctuation/whitespace.'
+        Assert-True (@($plan.All)[0].Scope -eq 'User') 'Installed version should select the matching scope before publisher comparison.'
+
+        Initialize-MockState
+        $global:SUWingetTestMock.Discovery = [pscustomobject]@{
+            Ok = $true; ErrorCode = $null; ErrorText = $null; ExitCode = 0
+            Packages = @((New-DiscoveryPackage -Name 'Pub App' -Id 'Vendor.PubApp' -Version '1.0' -Available '2.0'))
+        }
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Pub App'; DisplayVersion = '0.9'; Scope = 'User'; RegistryKey = 'u0'; Publisher = 'Residual Vendor' },
+            [pscustomobject]@{ DisplayName = 'Pub App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u1'; Publisher = 'Real Vendor, Inc.' }
+        )
+        $global:SUWingetTestMock.InfoById = @{
+            'Vendor.PubApp' = [pscustomobject]@{
+                Ok = $true; Applicable = $true; InstallerTypes = @('msi'); SilentSafe = $true; Error = $null; ProcessId = 1
+                Publisher = 'Real Vendor Inc'; SignatureVerified = $true; SilentCapability = 'manifest'
+            }
+        }
+        $plan = Get-SUUpgradePlan -Config $pubScopeConfig
+        Assert-True (@($plan.Eligible).Count -eq 1) 'Publisher comparison must use the installed version and not residual older ARP entries.'
+
+        Initialize-MockState
+        $global:SUWingetTestMock.Discovery = [pscustomobject]@{
+            Ok = $true; ErrorCode = $null; ErrorText = $null; ExitCode = 0
+            Packages = @((New-DiscoveryPackage -Name 'Pub App' -Id 'Vendor.PubApp' -Version '1.0' -Available '2.0'))
+        }
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Pub App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u1'; Publisher = 'Real Vendor, Inc.' }
+        )
+        $global:SUWingetTestMock.InfoById = @{
+            'Vendor.PubApp' = [pscustomobject]@{
+                Ok = $true; Applicable = $true; InstallerTypes = @('msi'); SilentSafe = $true; Error = $null; ProcessId = 1
+                Publisher = 'Different Vendor Inc.'; SignatureVerified = $true; SilentCapability = 'manifest'
+            }
+        }
+        $plan = Get-SUUpgradePlan -Config $pubScopeConfig
+        Assert-True (@($plan.Eligible).Count -eq 0 -and @($plan.Skipped)[0].ReasonDetail -eq 'publisher_mismatch') 'Clearly different vendors must still be rejected after normalization.'
+
+        Initialize-MockState
+        $msPlanConfig = Get-SUDefaultConfig
+        $msPlanConfig.winget.sources = @('winget', 'msstore')
+        $msPlanConfig.winget.excludedSources = @()
+        $global:SUWingetTestMock.Discovery = [pscustomobject]@{
+            Ok = $true; ErrorCode = $null; ErrorText = $null; ExitCode = 0
+            Packages = @((New-DiscoveryPackage -Name 'Feedback Hub' -Id '9NBLGGH4R32N' -Version 'Unknown' -Available 'Unknown' -Source 'msstore'))
+        }
+        $global:SUWingetTestMock.Arp = @()
+        $global:SUWingetTestMock.InfoById = @{
+            '9NBLGGH4R32N' = [pscustomobject]@{
+                Ok = $true; Applicable = $true; InstallerTypes = @('msstore'); SilentSafe = $true; Error = $null; ProcessId = 1
+                Publisher = 'Microsoft Corporation'; SignatureVerified = $true; SilentCapability = 'store'
+            }
+        }
+        $plan = Get-SUUpgradePlan -Config $msPlanConfig
+        Assert-True (@($plan.Eligible).Count -eq 1 -and @($plan.Eligible)[0].Id -eq '9NBLGGH4R32N') 'Enabled msstore package without ARP scope should stay eligible.'
+        Assert-True (-not (@($plan.Eligible)[0].RequiresElevation)) 'msstore package must not require machine elevation.'
+
+        Initialize-MockState
         $global:SUWingetTestMock.Discovery = [pscustomobject]@{
             Ok = $false; Packages = @(); ErrorCode = 'winget_discovery_failed'; ErrorText = 'mock failure'; ExitCode = $null
         }
@@ -458,7 +758,8 @@ try {
         $updateDef = [string](Get-Command Invoke-SUPackageUpdate).Definition
         Assert-True ($updateDef -match 'Get-SUPackageUpdateArguments') 'Update command must build scope-aware arguments.'
         $legacyArgs = @(Get-SUPackageUpdateArguments -Package ([pscustomobject]@{ Id = 'Legacy.App'; Name = 'Legacy'; Source = 'winget'; Scope = 'Machine'; FromVersion = '1'; ToVersion = '2' }) -Config (Get-SUDefaultConfig))
-        Assert-True (($legacyArgs -join ' ') -match '--scope user') 'Legacy config must keep --scope user.'
+        $legacyArgsText = $legacyArgs -join ' '
+        Assert-True ($legacyArgsText -notmatch '--scope') 'Legacy unauthorized machine update arguments must not force --scope user or machine.'
     }
 
     Invoke-TestCase 'Elevation mode allows machine scope while preserving unknown, filter and unsafe rules' {
@@ -486,6 +787,7 @@ try {
         $global:SUWingetTestMock.InfoById = @{
             'Allowed.Unsafe' = [pscustomobject]@{
                 Ok = $true; Applicable = $true; InstallerTypes = @('exe'); SilentSafe = $false; Error = $null; ProcessId = 1
+                Publisher = ''; SignatureVerified = $true; SilentCapability = 'unverified_exe'
             }
         }
 
@@ -517,7 +819,7 @@ try {
         Assert-True (@($planLegacy.Eligible | Where-Object { [string]$_.Id -eq 'Allowed.Machine' }).Count -eq 0) 'Legacy mode must not allow machine scope.'
     }
 
-    Invoke-TestCase 'Elevation mode selects winget scope arguments and scope-aware ARP verification' {
+    Invoke-TestCase 'Update arguments carry exact source/id and only pass confirmed scope' {
         Set-ModuleFunction 'Get-SUWingetUpgrades' $mockUpgrades
         Set-ModuleFunction 'Get-SUArpEntries' $mockArp
         Set-ModuleFunction 'Get-SUWingetPackageInfo' $mockPackageInfo
@@ -528,8 +830,8 @@ try {
         $admin = Get-SUDefaultConfig
         $admin.elevation.enabled = $true
         $cases = @(
-            @{ Name = 'legacy-machine'; Config = $legacy; Scope = 'Machine'; ExpectScope = @('--scope', 'user') },
-            @{ Name = 'legacy-unknown'; Config = $legacy; Scope = 'Unknown'; ExpectScope = @('--scope', 'user') },
+            @{ Name = 'legacy-machine'; Config = $legacy; Scope = 'Machine'; ExpectScope = @() },
+            @{ Name = 'legacy-unknown'; Config = $legacy; Scope = 'Unknown'; ExpectScope = @() },
             @{ Name = 'admin-machine'; Config = $admin; Scope = 'Machine'; ExpectScope = @('--scope', 'machine') },
             @{ Name = 'admin-user'; Config = $admin; Scope = 'User'; ExpectScope = @('--scope', 'user') },
             @{ Name = 'admin-unknown'; Config = $admin; Scope = 'Unknown'; ExpectScope = @() }
@@ -545,9 +847,43 @@ try {
                 Assert-True ($text -match ([regex]::Escape(($case.ExpectScope -join ' ')))) "$($case.Name) expected $($case.ExpectScope -join ' '), got $text"
             }
             else {
-                Assert-True ($text -notmatch '--scope') "admin-unknown must omit --scope, got $text"
+                Assert-True ($text -notmatch '--scope') "$($case.Name) must omit --scope rather than guessing, got $text"
             }
+            Assert-True ($text -match '--id Case\.App --exact --version 2\.0 --source winget') "$($case.Name) missing exact identity/source: $text"
+            Assert-True ($text -match '--accept-source-agreements') "$($case.Name) must keep winget source agreement flag: $text"
+            Assert-True ($text -match '--silent' -and $text -notmatch '(?i)ignore-security-hash|--override|--custom') "$($case.Name) must request silent mode without overriding switches or ignoring hashes: $text"
         }
+
+        $msArgsConfig = Get-SUDefaultConfig
+        $msArgsConfig.winget.sources = @('winget', 'msstore')
+        $msArgsConfig.winget.excludedSources = @()
+        $msArgs = @(Get-SUPackageUpdateArguments -Package ([pscustomobject]@{
+            Id = '9NBLGGH4R32N'; Name = 'Feedback Hub'; Source = 'msstore'; Scope = 'Machine'; FromVersion = 'Unknown'; ToVersion = 'Unknown'
+        }) -Config $msArgsConfig)
+        $msText = ConvertTo-SUArgumentString -Arguments $msArgs
+        Assert-True ($msText -match '--id 9NBLGGH4R32N --exact --source msstore') "msstore args missing identity/source: $msText"
+        Assert-True ($msText -notmatch '--scope' -and $msText -notmatch '--version') "msstore args must omit scope and Unknown version: $msText"
+        Assert-True ($msText -match '--silent') 'msstore args must keep silent request.'
+        Assert-True ($msText -notmatch '--accept-source-agreements') 'Non-winget upgrade must not accept source agreements automatically.'
+
+        Initialize-MockState
+        $injected = $false
+        try {
+            $null = Get-SUPackageUpdateArguments -Package ([pscustomobject]@{
+                Id = 'Vendor.App'; Name = 'Vendor App'; Source = 'private'; Scope = 'User'; FromVersion = '1.0'; ToVersion = '2.0'
+            }) -Config $admin
+        }
+        catch { $injected = $true }
+        Assert-True $injected 'Unconfigured custom source must not be injected into winget arguments.'
+        $injected = $false
+        try {
+            $null = Get-SUPackageUpdateArguments -Package ([pscustomobject]@{
+                Id = 'Vendor.App'; Name = 'Vendor App'; Source = '--source'; Scope = 'User'; FromVersion = '1.0'; ToVersion = '2.0'
+            }) -Config $admin
+        }
+        catch { $injected = $true }
+        Assert-True $injected 'Option-like source value must be rejected.'
+
         $quotedPackage = [pscustomobject]@{
             Id = 'Vendor App "x"'; Name = 'Vendor App'; Source = 'winget'; Scope = 'Machine'
             FromVersion = '1.0 build 2'; ToVersion = '2.0 build 3'
@@ -556,29 +892,37 @@ try {
         Assert-True ($quotedText -match '--id "Vendor App \\"x\\""') 'Package ID with quote must be quoted correctly.'
         Assert-True ($quotedText -match '--version "2\.0 build 3"') 'Package version with spaces must be quoted correctly.'
         Assert-True ($quotedText -match '--scope machine') 'Machine scope argument must be present with quoting test.'
+    }
+
+    Invoke-TestCase 'Update execution authorizes machine scope, verifies post-state and re-queries' {
+        Set-ModuleFunction 'Get-SUWingetUpgrades' $mockUpgrades
+        Set-ModuleFunction 'Get-SUArpEntries' $mockArp
+        Set-ModuleFunction 'Get-SUWingetPackageInfo' $mockPackageInfo
+        Set-ModuleFunction 'Get-SUWingetExecutable' $mockExecutable
+        Set-ModuleFunction 'Start-SUWingetProcess' $mockStartWingetProcess
+
+        $legacy = Get-SUDefaultConfig
+        $admin = Get-SUDefaultConfig
+        $admin.elevation.enabled = $true
 
         $packageMachine = [pscustomobject]@{
             Id = 'Scope.App'; Name = 'Scope App'; Source = 'winget'; Scope = 'Machine'
             FromVersion = '1.0'; ToVersion = '2.0'
         }
         Initialize-MockState
-        $global:SUWingetTestMock.UpdateCalls = New-Object 'System.Collections.Generic.List[object]'
         $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
-        $global:SUWingetTestMock.UpdateStdErr = ''
         $global:SUWingetTestMock.UpdateExitCode = 0
         $global:SUWingetTestMock.Arp = @(
             [pscustomobject]@{ DisplayName = 'Scope App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u1' },
             [pscustomobject]@{ DisplayName = 'Scope App'; DisplayVersion = '2.0'; Scope = 'Machine'; RegistryKey = 'm1' }
         )
         $result = Invoke-SUPackageUpdate -Package $packageMachine -Config $admin
-        Assert-True ($result.Status -eq 'success' -and $result.AfterVersion -eq '2.0') "Machine update should verify machine ARP and succeed, got status=$($result.Status) error=$($result.ErrorCode) text=$($result.ErrorText) after=$($result.AfterVersion)"
+        Assert-True ($result.Status -eq 'success' -and $result.AfterVersion -eq '2.0') "Machine update should verify machine ARP and succeed, got status=$($result.Status) error=$($result.ErrorCode) after=$($result.AfterVersion)"
         Assert-True ($global:SUWingetTestMock.UpdateCalls.Count -eq 1) 'Machine update should start winget once.'
         Assert-True ($global:SUWingetTestMock.UpdateCalls[0].ArgumentList -match '--scope machine') 'Machine update must pass --scope machine.'
 
         Initialize-MockState
-        $global:SUWingetTestMock.UpdateCalls = New-Object 'System.Collections.Generic.List[object]'
         $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
-        $global:SUWingetTestMock.UpdateStdErr = ''
         $global:SUWingetTestMock.UpdateExitCode = 0
         $global:SUWingetTestMock.Arp = @(
             [pscustomobject]@{ DisplayName = 'Scope App'; DisplayVersion = '2.0'; Scope = 'User'; RegistryKey = 'u1' }
@@ -588,13 +932,11 @@ try {
             FromVersion = '1.0'; ToVersion = '2.0'
         }
         $userResult = Invoke-SUPackageUpdate -Package $packageUser -Config $admin
-        Assert-True ($userResult.Status -eq 'success') 'User update should verify user ARP.'
+        Assert-True ($userResult.Status -eq 'success' -and $userResult.AfterVersion -eq '2.0') 'User update should verify user ARP.'
         Assert-True ($global:SUWingetTestMock.UpdateCalls[0].ArgumentList -match '--scope user') 'User update in elevation mode must pass --scope user.'
 
         Initialize-MockState
-        $global:SUWingetTestMock.UpdateCalls = New-Object 'System.Collections.Generic.List[object]'
         $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
-        $global:SUWingetTestMock.UpdateStdErr = ''
         $global:SUWingetTestMock.UpdateExitCode = 0
         $global:SUWingetTestMock.Arp = @(
             [pscustomobject]@{ DisplayName = 'Scope App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u1' },
@@ -609,20 +951,166 @@ try {
         Assert-True ($global:SUWingetTestMock.UpdateCalls[0].ArgumentList -notmatch '--scope') 'Unknown scope update must not pass --scope.'
 
         Initialize-MockState
-        $global:SUWingetTestMock.UpdateCalls = New-Object 'System.Collections.Generic.List[object]'
         $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
-        $global:SUWingetTestMock.UpdateStdErr = ''
         $global:SUWingetTestMock.UpdateExitCode = 0
         $global:SUWingetTestMock.Arp = @(
             [pscustomobject]@{ DisplayName = 'Scope App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u1' },
             [pscustomobject]@{ DisplayName = 'Scope App'; DisplayVersion = '2.0'; Scope = 'Machine'; RegistryKey = 'm1' }
         )
-        $legacyResult = Invoke-SUPackageUpdate -Package $packageMachine -Config $legacy
-        Assert-True ($legacyResult.Status -eq 'failed' -and $legacyResult.ErrorCode -eq 'version_not_changed') 'Legacy mode must keep user-scope ARP verification and --scope user.'
-        Assert-True ($global:SUWingetTestMock.UpdateCalls[0].ArgumentList -match '--scope user') 'Legacy mode must always pass --scope user.'
+        $legacyMachine = Invoke-SUPackageUpdate -Package $packageMachine -Config $legacy
+        Assert-True ($legacyMachine.Status -eq 'failed' -and $legacyMachine.ErrorCode -eq 'scope_machine') "Unauthorized machine update must be refused, got status=$($legacyMachine.Status) error=$($legacyMachine.ErrorCode)"
+        Assert-True ($global:SUWingetTestMock.UpdateCalls.Count -eq 0) 'Unauthorized machine update must not start winget.'
+
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Scope App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u1' }
+        )
+        $legacyUser = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+            Id = 'Scope.App'; Name = 'Scope App'; Source = 'winget'; Scope = 'User'
+            FromVersion = '1.0'; ToVersion = '2.0'
+        }) -Config $legacy
+        Assert-True ($legacyUser.Status -eq 'failed' -and $legacyUser.ErrorCode -eq 'version_not_changed') 'Unchanged user ARP version must still fail post-check.'
+        Assert-True ($global:SUWingetTestMock.UpdateCalls[0].ArgumentList -match '--scope user') 'Confirmed legacy user scope must pass --scope user.'
+
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'lolPing 0.6.1'; DisplayVersion = '0.6.1'; Scope = 'Machine'; RegistryKey = 'lolping' },
+            [pscustomobject]@{ DisplayName = 'WinRAR 7.30 (64-bit)'; DisplayVersion = '7.30.0'; Scope = 'Machine'; RegistryKey = 'WinRAR archiver' }
+        )
+        $lolResult = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+            Id = 'darrenprx.lolPing'; Name = 'lolPing 0.5.1'; Source = 'winget'; Scope = 'Machine'
+            FromVersion = '0.5.1'; ToVersion = '0.6.1'
+        }) -Config $admin
+        Assert-True ($lolResult.Status -eq 'success' -and $lolResult.AfterVersion -eq '0.6.1') "Versioned display name changed by update should verify, got status=$($lolResult.Status) after=$($lolResult.AfterVersion)"
+        $winrarResult = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+            Id = 'RARLab.WinRAR'; Name = 'WinRAR 7.23 (64-bit)'; Source = 'winget'; Scope = 'Machine'
+            FromVersion = '7.23.0'; ToVersion = '7.30.0'
+        }) -Config $admin
+        Assert-True ($winrarResult.Status -eq 'success' -and $winrarResult.AfterVersion -eq '7.30.0') "WinRAR display name version change should verify, got status=$($winrarResult.Status) after=$($winrarResult.AfterVersion)"
+
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @()
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut "Name Id Version Available`n-----------------------`nFoo App Foo.App 1.0 2.0`nBar App Bar.App 2.0`n")
+        $fallbackResult = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+            Id = 'Bar.App'; Name = 'Bar App'; Source = 'winget'; Scope = 'User'
+            FromVersion = '1.0'; ToVersion = '2.0'
+        }) -Config $legacy
+        Assert-True ($fallbackResult.Status -eq 'success' -and $fallbackResult.AfterVersion -eq '2.0') "Missing ARP row should be re-queried via winget list, got status=$($fallbackResult.Status) error=$($fallbackResult.ErrorCode) after=$($fallbackResult.AfterVersion)"
+        Assert-True ($global:SUWingetTestMock.Calls.Count -eq 1) 'Post-check should use one read-only winget list query.'
+        $listArgs = $global:SUWingetTestMock.Calls[0].Arguments -join ' '
+        Assert-True ($listArgs -match '^list --id Bar\.App --exact --source winget --accept-source-agreements' -and $listArgs -notmatch '(?i)install|upgrade|--silent') "Post-check query must be read-only list for exact ID: $listArgs"
+
+        $msConfig = Get-SUDefaultConfig
+        $msConfig.winget.sources = @('winget', 'msstore')
+        $msConfig.winget.excludedSources = @()
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @()
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut 'No installed package found matching input criteria.')
+        $msResult = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+            Id = '9NBLGGH4R32N'; Name = 'Feedback Hub'; Source = 'msstore'; Scope = 'Unknown'
+            FromVersion = 'Unknown'; ToVersion = 'Unknown'
+        }) -Config $msConfig
+        Assert-True ($msResult.Status -eq 'success' -and $msResult.Verification -eq 'winget_output') "msstore update with no ARP version should verify from winget output, got status=$($msResult.Status) error=$($msResult.ErrorCode)"
+        Assert-True ($global:SUWingetTestMock.UpdateCalls[0].ArgumentList -match '--source msstore' -and $global:SUWingetTestMock.UpdateCalls[0].ArgumentList -notmatch '--scope') 'msstore update must target source msstore without guessing scope.'
+
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = 'Done'
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @()
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut 'Name Id Version Available`n-----------------------')
+        $unverified = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+            Id = 'Ghost.App'; Name = 'Ghost App'; Source = 'winget'; Scope = 'User'
+            FromVersion = '1.0'; ToVersion = '2.0'
+        }) -Config $legacy
+        Assert-True ($unverified.Status -eq 'failed' -and $unverified.ErrorCode -eq 'version_unverified') "Unverifiable post-state without success text should fail, got $($unverified.ErrorCode)"
+
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @()
+        $excludedResult = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+            Id = 'Microsoft.VCRedist.2015+.arm64'; Name = 'VCRedist'; Source = 'winget'; Scope = 'User'
+            FromVersion = '1.0'; ToVersion = '2.0'
+        }) -Config $legacy
+        Assert-True ($excludedResult.Status -eq 'failed' -and $excludedResult.ErrorCode -eq 'excluded_id') "Excluded package must be refused at execution, got $($excludedResult.ErrorCode)"
+        Assert-True ($global:SUWingetTestMock.UpdateCalls.Count -eq 0) 'Excluded package must not start winget.'
+
+        Initialize-MockState
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Scope App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u1' },
+            [pscustomobject]@{ DisplayName = 'Scope App'; DisplayVersion = '2.0'; Scope = 'Machine'; RegistryKey = 'm1' }
+        )
         Assert-True ((Get-SUInstalledVersionForPackage -Package $packageMachine -Config $admin) -eq '2.0') 'Admin machine ARP lookup must select machine version.'
         Assert-True ((Get-SUInstalledVersionForPackage -Package $packageUnknown -Config $admin) -eq '2.0') 'Admin unknown ARP lookup must merge scopes.'
-        Assert-True ((Get-SUInstalledVersionForPackage -Package $packageMachine -Config $legacy) -eq '1.0') 'Legacy ARP lookup must only use user scope.'
+    }
+
+    Invoke-TestCase 'Post-update winget list parser handles 3/4/5 columns, msstore and localization' {
+        Set-ModuleFunction 'Invoke-SUProcessCapture' $mockCapture
+        Set-ModuleFunction 'Get-SUWingetExecutable' $mockExecutable
+        $listConfig = Get-SUDefaultConfig
+        $listConfig.winget.sources = @('winget', 'msstore')
+        $listConfig.winget.excludedSources = @()
+
+        $fiveColumns = @(
+            'Name                Id              Version   Available  Source',
+            '-----------------------------------------------------------------------',
+            'WinRAR 7.30 (64-bit) RARLab.WinRAR   7.30.0    7.31.0     winget',
+            'Store App Name      9NBLGGH4R32N    1.2.3.4   1.2.4.5    msstore',
+            'Other App           Foo.App.Extra   9.9.9     10.0.0     winget'
+        ) -join "`n"
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut $fiveColumns)
+        $msPackage = [pscustomobject]@{ Id = '9NBLGGH4R32N'; Name = 'Store App Name'; Source = 'msstore' }
+        $version = Get-SUWingetListInstalledVersion -Package $msPackage -Config $listConfig
+        Assert-True ($version -eq '1.2.3.4') "Five-column msstore row with non-empty Available should parse exact ID, got '$version'."
+        $listArgs = $global:SUWingetTestMock.Calls[0].Arguments -join ' '
+        Assert-True ($listArgs -match '^list --id 9NBLGGH4R32N --exact --source msstore' -and $listArgs -notmatch '--accept-source-agreements') "msstore list must stay read-only and not accept source agreements: $listArgs"
+
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut $fiveColumns)
+        $partialPackage = [pscustomobject]@{ Id = 'Foo.App'; Name = 'Other App'; Source = 'winget' }
+        $version = Get-SUWingetListInstalledVersion -Package $partialPackage -Config $listConfig
+        Assert-True ($null -eq $version) "Partial ID must not match Foo.App.Extra, got '$version'."
+
+        $fourColumns = @(
+            'Name       Id       Version  Available',
+            '----------------------------------------',
+            'Bar.App    Bar.App  2.0      3.0',
+            'Bar App    Bar.App  2.1      3.1'
+        ) -join "`n"
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut $fourColumns)
+        $barPackage = [pscustomobject]@{ Id = 'Bar.App'; Name = 'Bar App'; Source = 'winget' }
+        $version = Get-SUWingetListInstalledVersion -Package $barPackage -Config $listConfig
+        Assert-True ($version -eq '2.1') "Four-column rows with non-empty Available and ID-like names should parse exact ID, got '$version'."
+
+        $cjkHeader = Convert-EscapedText '\u540D\u79F0    ID    \u7248\u672C    \u53EF\u7528    \u6E90'
+        $cjkApp = Convert-EscapedText '\u5E94\u7528\u4E00'
+        $cjkUnknown = Convert-EscapedText '\u672A\u77E5'
+        $localized = @(
+            $cjkHeader,
+            '--------------------------------------------------------------',
+            "$cjkApp    9NCBCSZSJRSB    3.0    4.0    msstore",
+            "Other App    9NKSQGP7F2NH    $cjkUnknown    4.0    msstore"
+        ) -join "`n"
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut $localized)
+        $version = Get-SUWingetListInstalledVersion -Package ([pscustomobject]@{ Id = '9NCBCSZSJRSB'; Name = $cjkApp; Source = 'msstore' }) -Config $listConfig
+        Assert-True ($version -eq '3.0') "Localized five-column row should parse exact multi-language ID, got '$version'."
+        Assert-True ($null -eq (Get-SUWingetListInstalledVersion -Package ([pscustomobject]@{ Id = '9NKSQGP7F2NH'; Name = 'Other App'; Source = 'msstore' }) -Config $listConfig)) 'Localized Unknown version should produce no version.'
+
+        Initialize-MockState
+        Add-MockResponse (New-CaptureResult -ExitCode 0 -StdOut "Name     Id              Version`nSingle App    Vendor.Single    1.5")
+        $version = Get-SUWingetListInstalledVersion -Package ([pscustomobject]@{ Id = 'Vendor.Single'; Name = 'Single App'; Source = 'winget' }) -Config $listConfig
+        Assert-True ($version -eq '1.5') "Three-column row without Available should parse version, got '$version'."
     }
 
     Invoke-TestCase 'Argument quoting and process capture timeout/error paths' {
@@ -697,6 +1185,7 @@ finally {
     Set-ModuleFunction 'Get-SUWingetUpgrades' $originalUpgrades
     Set-ModuleFunction 'Get-SUArpEntries' $originalArp
     Set-ModuleFunction 'Get-SUWingetPackageInfo' $originalPackageInfo
+    Set-ModuleFunction 'Get-SUHostArchitecture' $originalHostArchitecture
     & $script:Module { Remove-Item -Path 'function:Start-SUWingetProcess' -ErrorAction SilentlyContinue }
     Remove-Variable -Name SUWingetTestMock -Scope Global -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $tempRoot) {

@@ -7,8 +7,12 @@ Import-Module -Name $modulePath -Force
 Initialize-SUEnvironment -RootPath $projectRoot
 $script:Module = Get-Module SilentUpdate
 
-$manifest = Import-PowerShellDataFile -LiteralPath $modulePath
-$expectedVersion = [string]$manifest.ModuleVersion
+# Safety net: this suite must never register or modify a real scheduled task.
+& $script:Module { param($n, $b) Set-Item -Path ("function:script:" + $n) -Value $b } 'Register-ScheduledTask' {
+    throw 'Unexpected real Register-ScheduledTask call during isolated Test-Upgrade.'
+}
+
+$expectedVersion = [string]$script:Module.Version
 
 $tempBase = Join-Path ([IO.Path]::GetTempPath()) ("SilentUpdateUpgradeTests-$PID-" + [Guid]::NewGuid().ToString('N'))
 [void](New-Item -ItemType Directory -Path $tempBase -Force)
@@ -474,9 +478,6 @@ try {
         if (Test-Path -LiteralPath $runtime7) {
             try { $null = Invoke-IsolatedUninstall -RuntimeRoot $runtime7 } catch { }
         }
-        Get-ScheduledTask -TaskName $taskName7 -ErrorAction SilentlyContinue | ForEach-Object {
-            try { Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false -ErrorAction SilentlyContinue } catch { }
-        }
     }
     Write-Host '[PASS] elevation install guard rejects non-admin Highest registration before modifying target'
 
@@ -503,7 +504,9 @@ try {
         Assert-True ($null -eq (Get-ScheduledTask -TaskName $taskName8 -ErrorAction SilentlyContinue)) 'Failed registration left a scheduled task behind.'
     }
     finally {
-        & $script:Module { param($n) Remove-Item -Path ("function:script:" + $n) -ErrorAction SilentlyContinue } 'Register-ScheduledTask'
+        & $script:Module { param($n, $b) Set-Item -Path ("function:script:" + $n) -Value $b } 'Register-ScheduledTask' {
+            throw 'Unexpected real Register-ScheduledTask call during isolated Test-Upgrade.'
+        }
         Initialize-SUEnvironment -RootPath $projectRoot
     }
     Write-Host '[PASS] scheduled task registration failure rolls back fresh half-install'
@@ -518,6 +521,7 @@ try {
     Write-Host 'All isolated upgrade/install/uninstall tests passed.'
 }
 finally {
+    try { & $script:Module { param($n) Remove-Item -Path ("function:script:" + $n) -ErrorAction SilentlyContinue } 'Register-ScheduledTask' } catch { }
     Remove-TestJunctions
     if (Test-Path -LiteralPath $tempBase) {
         $resolvedTemp = [IO.Path]::GetFullPath($tempBase)

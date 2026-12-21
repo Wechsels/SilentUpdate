@@ -23,9 +23,9 @@ Requires Windows 10 or 11, .NET Framework 4.8, Windows PowerShell 5.1 and a rece
 2. Double-click the icon or run the EXE again. Choose **检查更新** to preview eligible and skipped packages. A preview leaves the queue unchanged.
 3. Set days, hours and batch size under **运行计划**. Adjust load limits and conflicting processes under **安全条件**. Choose **保存设置** to apply changes on the next monitoring cycle.
 
-**Admin mode.** Turn on **以管理员权限运行更新** under **运行计划** and save. Windows asks for a single UAC confirmation, then the background task runs with highest privileges so it can update both current-user and machine-wide apps. Turning admin mode off and saving asks for authorization again. The default remains least privilege.
+**Admin mode and startup.** Under **运行计划**, **登录后自动启动** (on by default, saved in `tray.json`) and **以管理员权限运行更新** (off by default, saved in `config.json`) are separate settings. Turning admin mode on or off, or changing launch at sign-in while admin mode is on, requests Windows UAC; cancelling or failing keeps the previous settings. Admin mode runs the background task as `Highest` for confirmed machine-wide apps; the default remains least privilege. If an older version already had admin mode enabled, startup will not elevate automatically after upgrading: open the window and click **授权修复后台** to request UAC explicitly and complete the background upgrade or repair; cancelling leaves the old state and you can retry. SilentUpdate does not store credentials or install an elevated service; UAC prompts, policy restrictions and standard-user limits remain under Windows control.
 
-**Upgrading from 1.x or 2.0?** Exit the old tray app and let any active installer finish, then run the new EXE to upgrade in place. Your configuration, history and pending queue carry over.
+**Upgrading from 2.1.0 or earlier?** Exit the old tray app and let any active installer finish, then run the new EXE to upgrade in place. Your configuration, history, pending queue and tray settings (including launch at sign-in) carry over; the backend is replaced and the scheduled task is re-registered for 2.2.0. If admin mode is on, the old admin backend is not elevated automatically: click **授权修复后台** in the window to trigger UAC explicitly, or run the new EXE from an elevated terminal; cancelling keeps the previous state and allows retry.
 
 ## Choose when and what to update
 
@@ -33,16 +33,27 @@ Requires Windows 10 or 11, .NET Framework 4.8, Windows PowerShell 5.1 and a rece
 | --- | --- |
 | Run on weeknights | Select Monday–Friday and `22:00`–`07:00`. The start day owns an overnight window, so Friday’s window ends Saturday morning. |
 | Limit updates to a few apps | In **更新策略 → 仅更新这些 ID**, enter one WinGet ID per line. `*` matches multiple IDs. Leave blank for all eligible apps. Exclusions take priority. |
+| Manually update selected items | On the queue page, tick eligible rows under **待处理** or **检查结果** (or use **全选可更新**), then choose **升级选中项**; from the CLI pass repeated `--id` options with `--json` (up to 200 unique IDs). Selected items still obey permission and scope, source, policy and silent-install protections; unselected items stay in the queue. |
 | Update machine-wide apps | Turn on **以管理员权限运行更新** under **运行计划** and save. Confirm the Windows UAC prompt. Unknown scopes are skipped by default. |
 | Pause automatic updates | Choose 1, 4 or 24 hours, or pause until resumed. Exiting the tray leaves the background monitor running. |
 | Run maintenance now | **立即维护** processes queued work or a due discovery. It skips idle, pause and time restrictions while retaining resource and conflict checks. |
 | Investigate a failure | In **历史与日志**, filter by name, ID or outcome. Double-click a row for details or export the filtered history as JSON. |
 
-Defaults use the `winget` source and, with admin mode off, update only apps confirmed for the current user scope with `--scope user`. Admin mode allows confirmed machine-scope apps with `--scope machine`; source, exclusion, allowlist and silent-install rules still apply, and unknown scopes are skipped by default. Drivers and selected system components are skipped. WinGet accepts package and source agreements during installation. SilentUpdate never requests a reboot or forcibly ends an installer. Third-party installers control their own behavior.
+Defaults use the `winget` source (`winget.sources: ["winget"]`, `winget.excludedSources: []`). With admin mode off, SilentUpdate updates only apps confirmed for the current user scope with `--scope user`; admin mode allows confirmed machine-scope apps with `--scope machine`. Source, exclusion, allowlist and silent-install rules still apply, and unknown scopes are skipped by default. Drivers and selected system components are skipped. After installation, SilentUpdate verifies the installed version through ARP and, when needed, `winget list` (including versioned display names such as WinRAR 7.30); an unchanged or downgraded version is reported as failure (`version_not_changed` / `version_mismatch`), and output-only success is accepted only with an explicit WinGet success message (`version_unverified` otherwise). SilentUpdate never requests a reboot or forcibly ends an installer. Third-party installers control their own behavior. Generic `.exe` installers without declared silent switches are skipped; the only reviewed `.exe` silent-capability exception is `winget` source `RARLab.WinRAR` 7.30.0, publisher `win.rar GmbH`, for the English x64 installer SHA-256 `fd96b506f92e06f5875734f7804ac8352058b892e547f6809f5c9946b83730b5`. Other versions, publishers, installer types or hashes are not approved, and no upgrade switch or hash bypass is injected.
+
+**Sources and `msstore`.** Each enabled source is queried separately; an error, timeout, unrecognized output or unaccepted agreement on one source does not block discovery from the others, and discovery fails only when all enabled sources fail. If one source fails, **检查结果** keeps the successful sources' results with a partial-source warning, and JSON exposes `PartialDiscovery` and `FailedSources`; candidates and selections from a failed source or IDs that are ambiguous across sources are not trusted or installed and are reported in `Skipped` with reason codes such as `source_unverified` or `ambiguous_source`. Upgrades do not rewrite `config.json`, so older configs may still exclude `msstore` in `excludedSources`. To enable `msstore`, remove it from `excludedSources`, add it to `sources` (or use **更新策略 → Microsoft Store (msstore) → 一键准备 msstore**), and accept its source agreement in WinGet first; `excludedSources` still takes priority. SilentUpdate accepts package agreements during installation, but only the `winget` source's source agreement is accepted automatically; non-`winget` sources report `agreement_required` until accepted by the user. Support boundary: `winget` is the default fully supported source; `msstore` is optional and must be enabled manually, and only Store items that WinGet reports as updatable are considered. `msstore` items are verified by Store installer type and product ID without ARP scope inference or `--scope`, and still obey source, exclusion, allowlist and silent-install checks. Other custom or private sources are not specifically adapted; they must already be configured in WinGet, and whether they work depends on WinGet and its manifests.
 
 ## Command line
 
-Open a new terminal after deployment. `status`, `check`, `queue`, `history`, `logs` and `config` accept `--json`. Read-only commands never prompt for UAC. When admin mode is on, `silentupdate update` and `silentupdate uninstall` request UAC automatically when needed.
+Open a new terminal after deployment. `status`, `check`, `queue`, `history`, `logs`, `config` and `update` accept `--json`. Read-only commands never prompt for UAC. When admin mode is on, `silentupdate update` and `silentupdate uninstall` request UAC automatically when needed.
+
+To update selected queue items manually, pass one or more WinGet IDs with repeated `--id` options (case-insensitive, duplicates ignored, at most 200) and request JSON output; plain `silentupdate update [--json]` still processes the queue as before:
+
+```powershell
+silentupdate update --id <ID> [--id <ID> ...] --json
+```
+
+Selected updates still require the same permission and scope, source, policy and silent-install protections as other maintenance. Unknown, ineligible, ambiguous or source-unverified selections are reported in `Skipped` without installing; a partial item failure returns `outcome: partial_success` with exit code 1 and keeps failed and unselected items in the queue. JSON includes counts, `RequestedIds`, `SelectedIds`, `Duplicates`, `Skipped`, `Results`, `PartialDiscovery`, `FailedSources` and `Success`.
 
 ```powershell
 silentupdate status
@@ -68,6 +79,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build\Build-Release.ps
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Release-Tests.ps1 -SkipLiveBackend
 ```
 
-Artifacts land in `dist\`. Tests use isolated directories and temporary scheduled tasks.
+Artifacts land in `dist\`. Tests use isolated directories and temporary scheduled tasks. Direct self-test runs require an isolated root, for example `SilentUpdate.exe --self-test <report> --test-root <dir>`; the test scripts pass it automatically.
 
 [Architecture & configuration (中文)](docs/ARCHITECTURE.md) · [Testing](docs/TEST_REPORT.md) · [Report an issue](https://github.com/Wechsels/SilentUpdate/issues) · [MIT license](LICENSE)

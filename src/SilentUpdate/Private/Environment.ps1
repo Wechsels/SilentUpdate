@@ -168,7 +168,28 @@ function Read-SUJsonFile {
         }
         throw "JSON file not found: $Path"
     }
-    $text = [IO.File]::ReadAllText($Path, (New-Object Text.UTF8Encoding($false)))
+    $text = $null
+    $attempt = 0
+    while ($true) {
+        $stream = $null
+        $reader = $null
+        try {
+            $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+            $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+            $reader = New-Object IO.StreamReader($stream, (New-Object Text.UTF8Encoding($false)), $true)
+            $text = $reader.ReadToEnd()
+            break
+        }
+        catch [IO.IOException] {
+            $attempt++
+            if ($attempt -ge 5) { throw }
+            Start-Sleep -Milliseconds 30
+        }
+        finally {
+            if ($null -ne $reader) { $reader.Dispose() }
+            elseif ($null -ne $stream) { $stream.Dispose() }
+        }
+    }
     if ([string]::IsNullOrWhiteSpace($text)) {
         throw "JSON file is empty: $Path"
     }
@@ -189,19 +210,24 @@ function Write-SUJsonAtomic {
     $json = $Object | ConvertTo-Json -Depth $Depth
     $encoding = New-Object Text.UTF8Encoding($false)
     $temp = "$Path.tmp.$PID.$([Guid]::NewGuid().ToString('N'))"
+    $attempt = 0
     try {
         [IO.File]::WriteAllText($temp, $json, $encoding)
-        if (Test-Path -LiteralPath $Path) {
+        while ($true) {
             try {
-                [IO.File]::Replace($temp, $Path, $null)
+                if (Test-Path -LiteralPath $Path) {
+                    [IO.File]::Replace($temp, $Path, [NullString]::Value)
+                }
+                else {
+                    [IO.File]::Move($temp, $Path)
+                }
+                break
             }
-            catch {
-                [IO.File]::Copy($temp, $Path, $true)
-                [IO.File]::Delete($temp)
+            catch [IO.IOException] {
+                $attempt++
+                if ($attempt -ge 12) { throw }
+                Start-Sleep -Milliseconds 30
             }
-        }
-        else {
-            [IO.File]::Move($temp, $Path)
         }
     }
     finally {

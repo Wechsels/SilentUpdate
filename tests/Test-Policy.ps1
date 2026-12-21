@@ -935,6 +935,303 @@ try {
         Assert-True ([math]::Abs(($actual - $expected).TotalSeconds) -lt 1) 'Exhausted retry should cool down until next local day 00:05 based on supplied now.'
         Assert-True ([bool]$updated.ExhaustedToday -eq $true) 'Exhausted flag should be true.'
     }
+
+    Invoke-PolicyTest 'Resource probes skip disabled counters and treat empty disk counters as probe failure' {
+        $root = New-PolicyRoot 'probe-isolation'
+        $config = Read-SUConfig
+        $config.safety.cpu.enabled = $true
+        $config.safety.cpu.thresholdPercent = 30
+        $config.safety.cpu.sampleCount = 1
+        $config.safety.cpu.sampleIntervalMilliseconds = 1
+        $config.safety.disk.enabled = $false
+        $config.safety.disk.sampleCount = 1
+        $config.safety.disk.sampleIntervalMilliseconds = 1
+
+        $cimMock = {
+            [CmdletBinding()]
+            param([string]$ClassName, [string]$Filter, [string]$Namespace)
+            $state = $global:SUPolicyCimMock
+            if ($ClassName -eq 'Win32_PerfRawData_PerfOS_Processor') {
+                $state.CpuCalls = [int]$state.CpuCalls + 1
+                if ([bool]$state.CpuThrows) { throw 'simulated CPU counter failure' }
+                $index = [int]$state.CpuIndex
+                $state.CpuIndex = $index + 1
+                $sample = $state.CpuSamples[$index]
+                return [pscustomobject]@{
+                    PercentProcessorTime = [double]$sample.Proc
+                    Timestamp_Sys100NS   = [double]$sample.T
+                }
+            }
+            if ($ClassName -eq 'Win32_PerfRawData_PerfDisk_PhysicalDisk') {
+                $state.DiskCalls = [int]$state.DiskCalls + 1
+                if ([bool]$state.DiskThrows) { throw 'simulated disk counter failure' }
+                return @($state.DiskRows)
+            }
+            throw "Unexpected CIM class in probe test: $ClassName"
+        }
+        & $script:Module { param($n, $b) Set-Item -Path ("function:script:" + $n) -Value $b } 'Get-CimInstance' $cimMock
+        try {
+            # CPU enabled, disk disabled: disk WMI failure must not affect the CPU sample.
+            $global:SUPolicyCimMock = @{
+                CpuCalls = 0; DiskCalls = 0; CpuIndex = 0; CpuThrows = $false; DiskThrows = $true
+                CpuSamples = @(
+                    [pscustomobject]@{ T = 1000000; Proc = 0 },
+                    [pscustomobject]@{ T = 2000000; Proc = 800000 }
+                )
+                DiskRows = @()
+            }
+            $cpuOnly = Get-SUResourceAverages -Config $config
+            Assert-True ([bool]$cpuOnly.Ok) 'CPU-only probe should succeed even when the disabled disk counter fails.'
+            Assert-True ($null -ne $cpuOnly.CpuAverage -and [math]::Abs([double]$cpuOnly.CpuAverage - 20.0) -lt 0.01) 'CPU usage should be 20% from idle-counter delta.'
+            Assert-True ([int]$global:SUPolicyCimMock.DiskCalls -eq 0) 'Disabled disk probe must not query disk counters.'
+
+            # CPU disabled, disk enabled with an empty disk list: must report unavailable, not 0% busy.
+            $config.safety.cpu.enabled = $false
+            $config.safety.disk.enabled = $true
+            $global:SUPolicyCimMock = @{
+                CpuCalls = 0; DiskCalls = 0; CpuIndex = 0; CpuThrows = $false; DiskThrows = $false
+                CpuSamples = @(
+                    [pscustomobject]@{ T = 1000000; Proc = 0 },
+                    [pscustomobject]@{ T = 2000000; Proc = 800000 }
+                )
+                DiskRows = @()
+            }
+            $diskEmpty = Get-SUResourceAverages -Config $config
+            Assert-True ([bool]$diskEmpty.Ok) 'Empty disk counter enumeration should not throw.'
+            Assert-True ($null -eq $diskEmpty.CpuAverage) 'Disabled CPU probe must not return an average.'
+            Assert-True ($null -eq $diskEmpty.DiskAverage -and @($diskEmpty.DiskSamples).Count -eq 0) 'Empty disk counters must yield no disk average instead of 0%.'
+            Assert-True ([int]$global:SUPolicyCimMock.CpuCalls -eq 0) 'Disabled CPU probe must not query CPU counters.'
+
+            $snapshot = [pscustomobject]@{
+                IdleSeconds = 3600; AcPowerOk = $true; CpuAveragePercent = $null; MemoryAvailableMB = 8192
+                DiskAveragePercent = $diskEmpty.DiskAverage; NetworkOk = $true
+                ComputeProcesses = @(); TransferProcesses = @(); ConflictProcesses = @(); Errors = @()
+            }
+            $decision = Get-SUSafetyDecision -Snapshot $snapshot -Config $config -RequireIdle:$false
+            Assert-True (-not [bool]$decision.Ok -and (@($decision.Reasons) -contains 'disk_probe_failed')) 'Missing disk counters must block with disk_probe_failed.'
+
+            # Both disabled: no CIM queries at all.
+            $config.safety.cpu.enabled = $false
+            $config.safety.disk.enabled = $false
+            $global:SUPolicyCimMock = @{
+                CpuCalls = 0; DiskCalls = 0; CpuIndex = 0; CpuThrows = $true; DiskThrows = $true
+                CpuSamples = @(); DiskRows = @()
+            }
+            $disabled = Get-SUResourceAverages -Config $config
+            Assert-True ([bool]$disabled.Ok -and $null -eq $disabled.CpuAverage -and $null -eq $disabled.DiskAverage) 'Disabled probes should return an empty successful result.'
+            Assert-True ([int]$global:SUPolicyCimMock.CpuCalls -eq 0 -and [int]$global:SUPolicyCimMock.DiskCalls -eq 0) 'Disabled probes must not query performance counters.'
+        }
+        finally {
+            & $script:Module { Remove-Item -Path 'function:script:Get-CimInstance' -ErrorAction SilentlyContinue }
+        }
+    }
+
+    Invoke-PolicyTest 'State repair normalizes scalar and empty collections and nested monitor' {
+        $root = New-PolicyRoot 'state-shape'
+        $statePath = Join-Path $root 'state.json'
+        $utf8 = New-Object Text.UTF8Encoding($false)
+        $rawJson = '{"schemaVersion":1,"phase":"paused","lastPauseReasons":"user_active","lastSkipped":null,"queue":{"Id":"One","Name":"One","Status":"pending","AttemptsToday":0},"monitor":null}'
+        [IO.File]::WriteAllText($statePath, $rawJson, $utf8)
+
+        $state = Read-SUState
+        Assert-True ($state.lastPauseReasons -is [array] -and @($state.lastPauseReasons).Count -eq 1 -and [string]$state.lastPauseReasons[0] -eq 'user_active') 'Scalar lastPauseReasons must be repaired to an array.'
+        Assert-True ($state.queue -is [array] -and @($state.queue).Count -eq 1 -and [string]$state.queue[0].Id -eq 'One') 'Single-object queue must be repaired to an array.'
+        Assert-True ($state.lastSkipped -is [array] -and @($state.lastSkipped).Count -eq 0) 'Null lastSkipped must be repaired to an empty array.'
+        Assert-True ($null -ne $state.monitor -and $state.monitor -is [pscustomobject] -and [bool]$state.monitor.running -eq $false) 'Null monitor must be repaired to the default monitor shape.'
+
+        $updated = Update-SUState -Mutate { param($s) $s.phase = 'repaired' }
+        Assert-True ([string]$updated.phase -eq 'repaired' -and @($updated.queue).Count -eq 1) 'Repaired state should remain writable.'
+        $written = [IO.File]::ReadAllText($statePath, $utf8) | ConvertFrom-Json
+        Assert-True ($written.lastPauseReasons -is [array] -and @($written.lastPauseReasons).Count -eq 1) 'Persisted lastPauseReasons must stay an array.'
+        Assert-True ($written.queue -is [array] -and @($written.queue).Count -eq 1 -and [string]$written.queue[0].Id -eq 'One') 'Persisted queue must stay an array.'
+        Assert-True ($written.lastSkipped -is [array]) 'Persisted lastSkipped must stay an array.'
+        Assert-True ($null -ne $written.monitor -and [bool]$written.monitor.running -eq $false) 'Persisted monitor shape must be complete.'
+    }
+
+    Invoke-PolicyTest 'Unreadable or corrupt state and control files are not overwritten with defaults' {
+        $root = New-PolicyRoot 'state-no-clobber'
+        $utf8 = New-Object Text.UTF8Encoding($false)
+        $state = Read-SUState
+        $state.phase = 'keep'
+        $state.lastFullRunDate = '2026-01-01'
+        $state.queue = @((New-PolicyQueueItem 'Keep.State'))
+        Write-SUState -State $state
+        $statePath = Join-Path $root 'state.json'
+
+        $global:SUPolicyReleaseStream = [IO.File]::Open($statePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        $stateThrew = $false
+        try {
+            $null = Update-SUState -Mutate {
+                param($s)
+                $global:SUPolicyReleaseStream.Dispose()
+                $global:SUPolicyReleaseStream = $null
+                $s.phase = 'clobbered'
+            }
+        }
+        catch { $stateThrew = $true }
+        finally {
+            if ($null -ne $global:SUPolicyReleaseStream) {
+                $global:SUPolicyReleaseStream.Dispose()
+                $global:SUPolicyReleaseStream = $null
+            }
+        }
+        Assert-True $stateThrew 'Update-SUState must fail while state.json cannot be read instead of writing defaults.'
+        $afterState = Read-SUState
+        Assert-True ([string]$afterState.phase -eq 'keep' -and [string]$afterState.lastFullRunDate -eq '2026-01-01' -and @($afterState.queue).Count -eq 1 -and [string]$afterState.queue[0].Id -eq 'Keep.State') 'Existing state must survive an unreadable read.'
+
+        $null = Update-SUControl -Mutate {
+            param($c)
+            $c.manualPaused = $true
+            $c.stopRequested = $true
+            $c.pauseReason = 'keep-control'
+        }
+        $controlPath = Join-Path $root 'control.json'
+        $global:SUPolicyReleaseStream = [IO.File]::Open($controlPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        $controlThrew = $false
+        try {
+            $null = Update-SUControl -Mutate {
+                param($c)
+                $global:SUPolicyReleaseStream.Dispose()
+                $global:SUPolicyReleaseStream = $null
+                $c.pauseReason = 'clobbered'
+            }
+        }
+        catch { $controlThrew = $true }
+        finally {
+            if ($null -ne $global:SUPolicyReleaseStream) {
+                $global:SUPolicyReleaseStream.Dispose()
+                $global:SUPolicyReleaseStream = $null
+            }
+        }
+        Assert-True $controlThrew 'Update-SUControl must fail while control.json cannot be read instead of writing defaults.'
+        $afterControl = Read-SUControl
+        Assert-True ([bool]$afterControl.manualPaused -and [bool]$afterControl.stopRequested -and [string]$afterControl.pauseReason -eq 'keep-control') 'Existing control flags must survive an unreadable read.'
+
+        [IO.File]::WriteAllText($statePath, '{bad', $utf8)
+        $corruptThrew = $false
+        try { $null = Update-SUState -Mutate { param($s) $s.phase = 'corrupt-write' } } catch { $corruptThrew = $true }
+        Assert-True $corruptThrew 'Update-SUState must refuse to overwrite a corrupt state file.'
+        Assert-True ([IO.File]::ReadAllText($statePath, $utf8) -eq '{bad') 'Corrupt state file bytes must be preserved for diagnosis.'
+        Assert-True ([string](Read-SUState).phase -eq 'starting') 'Read-SUState without -Strict should still fall back for status display.'
+    }
+
+    Invoke-PolicyTest 'Atomic state writes retry past short-lived external readers' {
+        $root = New-PolicyRoot 'state-reader-retry'
+        $statePath = Join-Path $root 'state.json'
+        $ready = Join-Path $root 'reader.ready'
+        $escapedPath = $statePath.Replace("'", "''")
+        $escapedReady = $ready.Replace("'", "''")
+        $command = "`$fs=[IO.File]::Open('$escapedPath',[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read); [IO.File]::WriteAllText('$escapedReady','1'); Start-Sleep -Milliseconds 150; `$fs.Dispose()"
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        $powerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $child = Start-Process -FilePath $powerShellExe -WindowStyle Hidden -PassThru -ArgumentList @(
+            '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded
+        )
+        try {
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            while (-not (Test-Path -LiteralPath $ready) -and $watch.Elapsed.TotalSeconds -lt 10) {
+                if ($child.HasExited) { throw "Reader helper exited early with code $($child.ExitCode)." }
+                Start-Sleep -Milliseconds 20
+            }
+            Assert-True (Test-Path -LiteralPath $ready) 'Reader helper did not open state.json in time.'
+            $updated = Update-SUState -Mutate { param($s) $s.phase = 'after-reader' }
+            Assert-True ([string]$updated.phase -eq 'after-reader') 'State update should complete after the reader releases its handle.'
+        }
+        finally {
+            try { if (-not $child.HasExited) { [void]$child.WaitForExit(5000) } } catch { }
+            if ($null -ne $child -and -not $child.HasExited) {
+                try { Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue } catch { }
+            }
+        }
+        Assert-True ([string](Read-SUState).phase -eq 'after-reader') 'Persisted state should contain the retried update.'
+    }
+
+    Invoke-PolicyTest 'Atomic JSON replace works with a deletion-sharing reader instead of falling back to copy' {
+        $root = New-PolicyRoot 'atomic-replace'
+        $path = Join-Path $root 'atomic-probe.json'
+        $old = [pscustomobject]@{ marker = 'old'; payload = ('o' * 4096) }
+        $new = [pscustomobject]@{ marker = 'new'; payload = ('n' * 8192) }
+        Write-SUJsonAtomic -Path $path -Object $old -Depth 4
+
+        $share = [IO.FileShare]::Read -bor [IO.FileShare]::Delete
+        $holder = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+        try {
+            Write-SUJsonAtomic -Path $path -Object $new -Depth 4
+            $stream = New-Object IO.MemoryStream
+            try {
+                $holder.CopyTo($stream)
+                $heldText = [Text.Encoding]::UTF8.GetString($stream.ToArray())
+            }
+            finally { $stream.Dispose() }
+            $held = $heldText | ConvertFrom-Json
+            Assert-True ([string]$held.marker -eq 'old' -and $held.payload.Length -eq $old.payload.Length) 'A reader opened before Replace must keep the complete old JSON.'
+        }
+        finally { $holder.Dispose() }
+
+        $current = Read-SUJsonFile -Path $path
+        Assert-True ([string]$current.marker -eq 'new' -and $current.payload.Length -eq $new.payload.Length) 'New readers must see the complete new JSON.'
+        Assert-True (@(Get-ChildItem -LiteralPath $root -Filter 'atomic-probe.json.tmp.*' -Force -ErrorAction SilentlyContinue).Count -eq 0) 'Atomic replace must clean up its temp file.'
+    }
+
+    Invoke-PolicyTest 'Concurrent slow reader observes only complete JSON during atomic writes' {
+        $root = New-PolicyRoot 'atomic-concurrent'
+        $path = Join-Path $root 'concurrent-probe.json'
+        $ready = Join-Path $root 'reader.ready'
+        $release = Join-Path $root 'reader.release'
+        $result = Join-Path $root 'reader.result'
+        $old = [pscustomobject]@{ marker = 'old'; payload = ('a' * 20000) }
+        $new = [pscustomobject]@{ marker = 'new'; payload = ('b' * 30000) }
+        Write-SUJsonAtomic -Path $path -Object $old -Depth 4
+        $oldBytes = [IO.File]::ReadAllBytes($path)
+
+        $template = @'
+$fs=[IO.File]::Open('{PATH}',[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+$buf=New-Object byte[] 32
+$n=$fs.Read($buf,0,32)
+[IO.File]::WriteAllText('{READY}','1')
+while (-not (Test-Path -LiteralPath '{RELEASE}')) { Start-Sleep -Milliseconds 10 }
+$ms=New-Object IO.MemoryStream
+$ms.Write($buf,0,$n)
+$fs.CopyTo($ms)
+[IO.File]::WriteAllBytes('{RESULT}',$ms.ToArray())
+$ms.Dispose()
+$fs.Dispose()
+'@
+        $command = $template.Replace('{PATH}', $path.Replace("'", "''")).Replace('{READY}', $ready.Replace("'", "''")).Replace('{RELEASE}', $release.Replace("'", "''")).Replace('{RESULT}', $result.Replace("'", "''"))
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        $powerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $child = Start-Process -FilePath $powerShellExe -WindowStyle Hidden -PassThru -ArgumentList @(
+            '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded
+        )
+        try {
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            while (-not (Test-Path -LiteralPath $ready) -and $watch.Elapsed.TotalSeconds -lt 10) {
+                if ($child.HasExited) { throw "Slow reader helper exited early with code $($child.ExitCode)." }
+                Start-Sleep -Milliseconds 20
+            }
+            Assert-True (Test-Path -LiteralPath $ready) 'Slow reader helper did not open the JSON file in time.'
+            try {
+                Write-SUJsonAtomic -Path $path -Object $new -Depth 4
+            }
+            finally {
+                [IO.File]::WriteAllText($release, '1')
+            }
+            [void]$child.WaitForExit(10000)
+            if (-not $child.HasExited) { throw 'Slow reader helper did not finish in time.' }
+            Assert-True ($child.ExitCode -eq 0 -and (Test-Path -LiteralPath $result)) 'Slow reader helper failed to capture its read.'
+        }
+        finally {
+            if (-not (Test-Path -LiteralPath $release)) { [IO.File]::WriteAllText($release, '1') }
+            if ($null -ne $child -and -not $child.HasExited) {
+                try { [void]$child.WaitForExit(5000) } catch { }
+                if (-not $child.HasExited) { try { Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue } catch { } }
+            }
+        }
+        $readBytes = [IO.File]::ReadAllBytes($result)
+        Assert-True ($readBytes.Length -eq $oldBytes.Length -and [Convert]::ToBase64String($readBytes) -eq [Convert]::ToBase64String($oldBytes)) 'A reader that opened before the replace must still see the complete old JSON, never a mixed or truncated file.'
+        $current = Read-SUJsonFile -Path $path
+        Assert-True ([string]$current.marker -eq 'new' -and $current.payload.Length -eq $new.payload.Length) 'Subsequent readers must see the complete new JSON.'
+    }
 }
 finally {
     try { Restore-PolicyModuleMocks } catch { }

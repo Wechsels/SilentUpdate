@@ -8,21 +8,37 @@ namespace SilentUpdateTray
     // Render at window resolution, with the moon anchored to the right of the actions.
     internal sealed class NightSky : Canvas
     {
+        public NightSky()
+        {
+            Theme.RegisterCustomPaint(this);
+        }
+
         protected override void OnPaintBackground(PaintEventArgs e)
         {
             if (Width < 2 || Height < 2) return;
-            var g = e.Graphics;
-            var saved = g.Save();
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Color.White);
-            using (var path = Theme.Round(ClientRectangle, Theme.P(15)))
-            using (var sky = new LinearGradientBrush(ClientRectangle, Color.FromArgb(33, 59, 158), Color.FromArgb(59, 109, 229), 9f))
+            Graphics g = e.Graphics;
+            GraphicsState saved = g.Save();
+            try
             {
-                g.FillPath(sky, path);
-                g.SetClip(path);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Theme.Background);
+                using (var path = Theme.Round(ClientRectangle, Theme.P(15)))
+                using (var sky = new LinearGradientBrush(ClientRectangle, Color.FromArgb(33, 59, 158), Color.FromArgb(59, 109, 229), 9f))
+                {
+                    g.FillPath(sky, path);
+                    g.SetClip(path);
+                }
+                float scaleX = Math.Max(0.01f, (Width - Theme.P(362)) / 414f);
+                float scaleY = Math.Max(0.01f, Height / 195f);
+                g.TranslateTransform(Width, 0);
+                g.ScaleTransform(Math.Min(scaleX, scaleY), scaleY);
+                DrawScene(g);
             }
-            g.TranslateTransform(Width, 0);
-            g.ScaleTransform(Math.Min((Width - Theme.P(362)) / 414f, Height / 195f), Height / 195f);
+            finally { g.Restore(saved); }
+        }
+
+        private static void DrawScene(Graphics g)
+        {
             var random = new Random(42);
             using (var halo = new GraphicsPath())
             {
@@ -89,7 +105,6 @@ namespace SilentUpdateTray
             Pine(g, -55, 184, 61, 0x102664);
             Pine(g, -7, 182, 62, 0x102664);
             Pine(g, -78, 190, 36, 0x102664);
-            g.Restore(saved);
         }
 
         private static void Ridge(Graphics g, int rgb, params int[] xy)

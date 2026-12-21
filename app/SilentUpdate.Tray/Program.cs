@@ -29,6 +29,11 @@ namespace SilentUpdateTray
             {
                 return SelfTest.Run(AppEnvironment.SelfTestReport);
             }
+            int uiQaIndex = Array.IndexOf(args, "--ui-qa");
+            if (uiQaIndex >= 0 && uiQaIndex + 1 < args.Length)
+            {
+                return SelfTest.RunUiQa(args[uiQaIndex + 1], Array.IndexOf(args, "--check-window-paint") >= 0);
+            }
             if (!string.IsNullOrEmpty(AppEnvironment.UiSmokeDirectory))
             {
                 return SelfTest.RunUiSmoke(AppEnvironment.UiSmokeDirectory, Array.IndexOf(args, "--check-window-paint") >= 0);
@@ -37,6 +42,9 @@ namespace SilentUpdateTray
             string mutexName = "Local\\SilentUpdate.Tray.Instance." + AppEnvironment.InstanceScope;
             string showName = "Local\\SilentUpdate.Tray.Show." + AppEnvironment.InstanceScope;
             string exitName = "Local\\SilentUpdate.Tray.Exit." + AppEnvironment.InstanceScope;
+            int signalProbeIndex = Array.IndexOf(args, "--signal-probe");
+            string signalProbeDirectory = AppEnvironment.TestMode && signalProbeIndex >= 0 && signalProbeIndex + 1 < args.Length
+                ? args[signalProbeIndex + 1] : null;
             bool createdNew;
             using (Mutex instance = new Mutex(true, mutexName, out createdNew))
             {
@@ -44,9 +52,19 @@ namespace SilentUpdateTray
                 {
                     try
                     {
-                        using (EventWaitHandle signal = EventWaitHandle.OpenExisting(AppEnvironment.RequestExit ? exitName : showName))
+                        if (AppEnvironment.RequestExit)
                         {
-                            signal.Set();
+                            using (EventWaitHandle signal = EventWaitHandle.OpenExisting(exitName))
+                            {
+                                signal.Set();
+                            }
+                        }
+                        else if (!AppEnvironment.RequestTray || AppEnvironment.RequestShow)
+                        {
+                            using (EventWaitHandle signal = EventWaitHandle.OpenExisting(showName))
+                            {
+                                signal.Set();
+                            }
                         }
                     }
                     catch { }
@@ -54,6 +72,8 @@ namespace SilentUpdateTray
                 }
                 try
                 {
+                    if (!string.IsNullOrEmpty(signalProbeDirectory))
+                        return SelfTest.RunTraySignalProbe(signalProbeDirectory, showName, exitName);
                     if (AppEnvironment.RequestExit) return 0;
                     BackendService backend = new BackendService();
                     TraySettings settings = TraySettings.Load();

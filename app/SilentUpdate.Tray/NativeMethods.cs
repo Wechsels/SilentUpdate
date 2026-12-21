@@ -52,6 +52,147 @@ namespace SilentUpdateTray
         [DllImport("kernel32.dll")]
         private static extern IntPtr LocalFree(IntPtr handle);
 
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        private static extern int SetWindowTheme(IntPtr hwnd, string subAppName, string subIdList);
+
+        [DllImport("uxtheme.dll", EntryPoint = "#132")]
+        private static extern bool ShouldSystemUseDarkModeNative();
+
+        [DllImport("uxtheme.dll", EntryPoint = "#133")]
+        private static extern bool AllowDarkModeForWindowNative(IntPtr hwnd, bool allow);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindow(IntPtr hwnd);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct RTL_OSVERSIONINFOW
+        {
+            public uint dwOSVersionInfoSize;
+            public uint dwMajorVersion;
+            public uint dwMinorVersion;
+            public uint dwBuildNumber;
+            public uint dwPlatformId;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+            public string szCSDVersion;
+        }
+
+        [DllImport("ntdll.dll")]
+        private static extern int RtlGetVersion(ref RTL_OSVERSIONINFOW version);
+
+        private static int windowsBuild;
+
+        private static int WindowsBuild()
+        {
+            if (windowsBuild > 0) return windowsBuild;
+            try
+            {
+                RTL_OSVERSIONINFOW info = new RTL_OSVERSIONINFOW();
+                info.dwOSVersionInfoSize = (uint)Marshal.SizeOf(typeof(RTL_OSVERSIONINFOW));
+                if (RtlGetVersion(ref info) == 0 && info.dwBuildNumber > 0)
+                {
+                    windowsBuild = (int)info.dwBuildNumber;
+                    return windowsBuild;
+                }
+            }
+            catch
+            {
+            }
+            try
+            {
+                windowsBuild = Environment.OSVersion.Version.Build;
+                return windowsBuild;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        private static bool IsWindowsAtLeast(int build)
+        {
+            return WindowsBuild() >= build;
+        }
+
+        // Reads the Windows app theme preference (Settings > Personalization > Colors).
+        public static bool IsSystemDarkTheme()
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+                {
+                    if (key != null)
+                    {
+                        object value = key.GetValue("AppsUseLightTheme");
+                        if (value is int) return (int)value == 0;
+                        if (value is long) return (long)value == 0;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            try
+            {
+                if (IsWindowsAtLeast(18362)) return ShouldSystemUseDarkModeNative();
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        // Applies dark/light DWM title bar attributes. Colors are COLORREF values; pass
+        // highContrast=true to reset custom colors and let Windows high contrast take over.
+        public static void ApplyTitleBar(IntPtr handle, bool dark, int captionRgb, int textRgb, int borderRgb, bool highContrast)
+        {
+            if (handle == IntPtr.Zero || !IsWindow(handle)) return;
+            try
+            {
+                int flag = dark ? 1 : 0;
+                int hr = DwmSetWindowAttribute(handle, 20, ref flag, sizeof(int));
+                if (hr != 0) DwmSetWindowAttribute(handle, 19, ref flag, sizeof(int));
+                if (IsWindowsAtLeast(22000))
+                {
+                    int defaultColor = unchecked((int)0xFFFFFFFF);
+                    int caption = highContrast ? defaultColor : captionRgb;
+                    int text = highContrast ? defaultColor : textRgb;
+                    int border = highContrast ? defaultColor : borderRgb;
+                    DwmSetWindowAttribute(handle, 35, ref caption, sizeof(int));
+                    DwmSetWindowAttribute(handle, 36, ref text, sizeof(int));
+                    DwmSetWindowAttribute(handle, 34, ref border, sizeof(int));
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        // Uses the Explorer dark/light visual style for native controls and their scrollbars.
+        public static void ApplyControlTheme(IntPtr handle, bool dark, bool highContrast)
+        {
+            if (handle == IntPtr.Zero) return;
+            try
+            {
+                if (highContrast)
+                {
+                    SetWindowTheme(handle, null, null);
+                    return;
+                }
+                if (IsWindowsAtLeast(17763))
+                {
+                    try { AllowDarkModeForWindowNative(handle, dark); } catch { }
+                }
+                SetWindowTheme(handle, dark ? "DarkMode_Explorer" : "Explorer", null);
+            }
+            catch
+            {
+            }
+        }
+
         public static void HideWindow(IntPtr handle)
         {
             if (handle != IntPtr.Zero) ShowWindow(handle, 0);

@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param()
 
 $ErrorActionPreference = 'Stop'
@@ -143,6 +143,10 @@ try {
     $stringPath = Join-Path $candidateDir 'string root.json'
     $emptyObjectPath = Join-Path $candidateDir 'empty object.json'
     $wrongTypePath = Join-Path $candidateDir 'wrong type.json'
+    $msstorePath = Join-Path $candidateDir 'msstore enabled.json'
+    $legacySourcesPath = Join-Path $candidateDir 'legacy sources only.json'
+    $badSourcesPath = Join-Path $candidateDir 'blank source.json'
+    $badExcludedPath = Join-Path $candidateDir 'bad excluded sources.json'
     Write-Utf8File -Path $validPath -Text $defaultJson
     Write-Utf8File -Path $partialPath -Text '{"monitor":{"intervalSeconds":120},"safety":{"cpu":{"thresholdPercent":50}}}'
     Write-Utf8File -Path $emptyObjectPath -Text '{}'
@@ -154,6 +158,10 @@ try {
     Write-Utf8File -Path $nullPath -Text 'null'
     Write-Utf8File -Path $stringPath -Text '"hello"'
     Write-Utf8File -Path $wrongTypePath -Text '{"schemaVersion":1,"monitor":{"intervalSeconds":"not-a-number"}}'
+    Write-Utf8File -Path $msstorePath -Text '{"winget":{"sources":["winget","msstore"],"excludedSources":[]}}'
+    Write-Utf8File -Path $legacySourcesPath -Text '{"winget":{"sources":["winget","msstore"]}}'
+    Write-Utf8File -Path $badSourcesPath -Text '{"winget":{"sources":["winget"," "]}}'
+    Write-Utf8File -Path $badExcludedPath -Text '{"winget":{"excludedSources":"msstore"}}'
     $validHash = Get-FileHashHex -Path $validPath
     $invalidHash = Get-FileHashHex -Path $invalidPath
 
@@ -174,6 +182,31 @@ try {
     Assert-True ($result.ExitCode -eq 0) "Empty object should merge all defaults and validate. Exit=$($result.ExitCode) Err=$($result.StdErr)"
     Assert-AsciiOnly -Text ($result.StdOut + $result.StdErr) -Label 'empty object output'
     Write-Host '[PASS] empty object is merged with all defaults'
+
+    $result = Invoke-ValidationScript -ScriptPath $deployedScript -CandidatePath $msstorePath
+    Assert-True ($result.ExitCode -eq 0) "Enabling msstore should validate. Exit=$($result.ExitCode) Err=$($result.StdErr)"
+    Assert-AsciiOnly -Text ($result.StdOut + $result.StdErr) -Label 'msstore output'
+    Assert-PathIndependent -Text ($result.StdOut + $result.StdErr) -Label 'msstore output'
+    Write-Host '[PASS] explicit msstore source configuration validates'
+
+    $result = Invoke-ValidationScript -ScriptPath $deployedScript -CandidatePath $legacySourcesPath
+    Assert-True ($result.ExitCode -eq 0) "Legacy sources-only configuration should validate. Exit=$($result.ExitCode) Err=$($result.StdErr)"
+    Assert-AsciiOnly -Text ($result.StdOut + $result.StdErr) -Label 'legacy sources output'
+    Write-Host '[PASS] legacy sources-only configuration validates after default merge'
+
+    $result = Invoke-ValidationScript -ScriptPath $deployedScript -CandidatePath $badSourcesPath
+    Assert-True ($result.ExitCode -ne 0) 'Blank source entry must fail validation.'
+    Assert-True ($result.StdErr -match 'winget\.sources\[1\] must not be empty') 'Blank source error should name the field.'
+    Assert-AsciiOnly -Text ($result.StdOut + $result.StdErr) -Label 'blank source output'
+    Assert-PathIndependent -Text ($result.StdOut + $result.StdErr) -Label 'blank source output'
+    Write-Host '[PASS] blank winget source entries fail with field-specific errors'
+
+    $result = Invoke-ValidationScript -ScriptPath $deployedScript -CandidatePath $badExcludedPath
+    Assert-True ($result.ExitCode -ne 0) 'Non-array excludedSources must fail validation.'
+    Assert-True ($result.StdErr -match 'winget\.excludedSources has an invalid value or data type') 'Bad excludedSources error should name the field.'
+    Assert-AsciiOnly -Text ($result.StdOut + $result.StdErr) -Label 'bad excluded sources output'
+    Assert-PathIndependent -Text ($result.StdOut + $result.StdErr) -Label 'bad excluded sources output'
+    Write-Host '[PASS] non-array winget excludedSources fails with field-specific errors'
 
     $result = Invoke-ValidationScript -ScriptPath $deployedScript -CandidatePath $invalidPath
     Assert-True ($result.ExitCode -ne 0) 'Invalid configuration must return a non-zero exit code.'
@@ -300,6 +333,32 @@ try {
     Assert-NoValidatorTempFiles
     Assert-True ((Get-FileHashHex -Path $sentinelPath) -eq $sentinelHash) 'ConfigValidator modified official config.json.'
     Write-Host '[PASS] ConfigValidator accepts valid candidate and cleans temp file'
+
+    $candidate = ConvertTo-CandidateDictionary -Json '{"winget":{"sources":["winget","msstore"],"excludedSources":[]}}'
+    [void]$validateMethod.Invoke($null, [object[]]@($info, $candidate))
+    Assert-NoValidatorTempFiles
+    Assert-True ((Get-FileHashHex -Path $sentinelPath) -eq $sentinelHash) 'ConfigValidator modified official config.json for msstore candidate.'
+    Write-Host '[PASS] ConfigValidator accepts msstore source candidate read-only'
+
+    $candidate = ConvertTo-CandidateDictionary -Json '{"winget":{"sources":["winget",""]}}'
+    $threw = $false
+    $failureMessage = ''
+    try {
+        [void]$validateMethod.Invoke($null, [object[]]@($info, $candidate))
+    }
+    catch {
+        $threw = $true
+        $inner = Get-InnerException -Exception $_.Exception
+        Assert-True ($inner -is [System.InvalidOperationException]) "Expected InvalidOperationException, got $($inner.GetType().FullName)"
+        $failureMessage = [string]$inner.Message
+    }
+    Assert-True $threw 'ConfigValidator did not reject an empty winget source entry.'
+    Assert-True ($failureMessage -match 'winget\.sources\[1\] must not be empty') 'ConfigValidator should expose the winget source detail.'
+    Assert-AsciiOnly -Text $failureMessage -Label 'ConfigValidator source exception'
+    Assert-PathIndependent -Text $failureMessage -Label 'ConfigValidator source exception'
+    Assert-NoValidatorTempFiles
+    Assert-True ((Get-FileHashHex -Path $sentinelPath) -eq $sentinelHash) 'ConfigValidator modified official config.json for invalid source candidate.'
+    Write-Host '[PASS] ConfigValidator rejects invalid winget source candidate read-only'
 
     $candidate = ConvertTo-CandidateDictionary -Json '{"schemaVersion":1,"monitor":{"intervalSeconds":0}}'
     $threw = $false

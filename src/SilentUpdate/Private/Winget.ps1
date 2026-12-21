@@ -1,4 +1,4 @@
-function Read-SUTextFileAuto {
+﻿function Read-SUTextFileAuto {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return '' }
     try {
@@ -160,6 +160,89 @@ function Test-SUConfigPropertyExists {
     return ($null -ne $Object.PSObject.Properties[$Name])
 }
 
+function Get-SUWingetCharWidth {
+    param([char]$Char)
+    $code = [int]$Char
+    if ($code -lt 0x20 -or ($code -ge 0x7F -and $code -lt 0xA0)) { return 0 }
+    if (($code -ge 0x1100 -and $code -le 0x115F) -or
+        ($code -ge 0x2E80 -and $code -le 0xA4CF -and $code -ne 0x303F) -or
+        ($code -ge 0xAC00 -and $code -le 0xD7A3) -or
+        ($code -ge 0xF900 -and $code -le 0xFAFF) -or
+        ($code -ge 0xFE30 -and $code -le 0xFE4F) -or
+        ($code -ge 0xFF00 -and $code -le 0xFF60) -or
+        ($code -ge 0xFFE0 -and $code -le 0xFFE6)) { return 2 }
+    return 1
+}
+
+function Get-SUWingetDisplayColumn {
+    param([AllowEmptyString()][string]$Line, [int]$Index)
+    if ([string]::IsNullOrEmpty($Line) -or $Index -le 0) { return 0 }
+    $limit = [Math]::Min($Index, $Line.Length)
+    $column = 0
+    for ($i = 0; $i -lt $limit; $i++) { $column += Get-SUWingetCharWidth -Char $Line[$i] }
+    return $column
+}
+
+function Get-SUWingetDisplaySlice {
+    param(
+        [AllowEmptyString()][string]$Line,
+        [int]$StartColumn,
+        [int]$EndColumn
+    )
+    if ([string]::IsNullOrEmpty($Line)) { return '' }
+    $builder = New-Object System.Text.StringBuilder
+    $column = 0
+    foreach ($ch in $Line.ToCharArray()) {
+        $width = Get-SUWingetCharWidth -Char $ch
+        if ($width -le 0) {
+            if ($column -ge $StartColumn -and $column -lt $EndColumn) { [void]$builder.Append($ch) }
+            continue
+        }
+        if ($column -ge $EndColumn) { break }
+        if ($column -ge $StartColumn -and ($column + $width) -le $EndColumn) {
+            [void]$builder.Append($ch)
+        }
+        $column += $width
+    }
+    return $builder.ToString().Trim()
+}
+
+function Test-SUWingetDisplayBoundary {
+    param([AllowEmptyString()][string]$Line, [int]$Column)
+    if ([string]::IsNullOrEmpty($Line) -or $Column -lt 0) { return $false }
+    $column = 0
+    $previousWasSpace = $true
+    foreach ($ch in $Line.ToCharArray()) {
+        $width = Get-SUWingetCharWidth -Char $ch
+        if ($width -le 0) { continue }
+        if ($column -eq $Column) {
+            if (-not $previousWasSpace) { return $false }
+            return (-not [char]::IsWhiteSpace($ch))
+        }
+        if ($column -lt $Column -and ($column + $width) -gt $Column) { return $false }
+        if (($column + $width) -le $Column) { $previousWasSpace = [char]::IsWhiteSpace($ch) }
+        $column += $width
+        if ($column -gt $Column) { return $false }
+    }
+    return $false
+}
+
+function Test-SUWingetPackageId {
+    param([AllowEmptyString()][string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+    $text = $Value.Trim()
+    if ($text -notmatch '^[A-Za-z0-9][A-Za-z0-9_.+\-]*$') { return $false }
+    if ($text -notmatch '[A-Za-z]') { return $false }
+    if ($text.Contains('.')) {
+        if ($text.StartsWith('.') -or $text.EndsWith('.') -or $text.Contains('..')) { return $false }
+        return $true
+    }
+    if ($text -match '^[A-Za-z0-9]{12}$') {
+        return [bool]($text -cmatch '[0-9A-Z]')
+    }
+    return $false
+}
+
 function ConvertFrom-SUWingetUpgradeOutput {
     param([AllowEmptyString()][string]$Text)
 
@@ -179,31 +262,132 @@ function ConvertFrom-SUWingetUpgradeOutput {
     $lines = $normalized -split "[\r\n]+"
 
     $inTable = $false
+    $hasSourceColumn = $false
+    $headerColumns = $null
     $headerPattern = '^(?i)(?:Name|\u540D\u79F0|\u540D\u7A31)\s+(?:Id|ID)\s+(?:Version|\u7248\u672C)\s+(?:Available|\u53EF\u7528(?:\u7248\u672C|\u66F4\u65B0)?)(?:\s+(?:Source|\u6E90|\u4F86\u6E90|\u6765\u6E90))?\s*$'
-    $idPart = '[A-Za-z0-9][A-Za-z0-9_.+\-]*(?:\.[A-Za-z0-9_.+\-]+)+'
-    $rowPattern = '^(?<name>.+?)\s+(?<id>' + $idPart + ')\s+(?<version>\S+)\s+(?<available>\S+)(?:\s+(?<source>\S+))?\s*$'
+    $sourceHeaderPattern = '(?i)\s+(?:Source|\u6E90|\u4F86\u6E90|\u6765\u6E90)\s*$'
+    $summaryPattern = '^\d+\s+(?:upgrades?\s+available|\u4E2A\u5347\u7EA7\u53EF\u7528)[\.\u3002]?$'
+    $footerPattern = '(?i)(?:^\d+\s+packages?\b|^\d+\s+upgrades?\s+available\b|version number (?:that )?cannot be determined|cannot be determined|^the following (?:packages?|applications?)\b|^no installed package\b)'
+    $fieldPattern = '^(?:(?:<=|>=|<|>|=|~)\s+)?\S+$'
+    $comparatorPattern = '^(?:<=|>=|<|>|=|~)$'
+    $sourcePattern = '^\S+$'
+
     foreach ($rawLine in $lines) {
         $line = $rawLine.Trim()
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         $headerCandidate = $line -replace '^[\-\|/\\\s]+', ''
         if ($headerCandidate -match $headerPattern) {
             $inTable = $true
+            $hasSourceColumn = [bool]($headerCandidate -match $sourceHeaderPattern)
+            $headerMatches = [regex]::Matches($headerCandidate, '\S+')
+            if (($hasSourceColumn -and $headerMatches.Count -ge 5) -or (-not $hasSourceColumn -and $headerMatches.Count -ge 4)) {
+                $starts = New-Object 'System.Collections.Generic.List[int]'
+                foreach ($match in $headerMatches) {
+                    $starts.Add((Get-SUWingetDisplayColumn -Line $headerCandidate -Index $match.Index))
+                }
+                $headerColumns = @($starts.ToArray())
+            }
+            else {
+                $headerColumns = $null
+            }
             continue
         }
         if (-not $inTable) { continue }
         if ($line -match '^[\-\u2500\u2501=_]{3,}$') { continue }
-        if ($line -match '(?i)^\d+\s+upgrades?\s+available\.?$') { continue }
-        if ($line -match $rowPattern) {
-            $sourceValue = $null
-            if ($Matches['source']) { $sourceValue = $Matches['source'].Trim() }
-            $packages.Add([pscustomobject]@{
-                Name      = $Matches['name'].Trim()
-                Id        = $Matches['id'].Trim()
-                Version   = $Matches['version'].Trim()
-                Available = $Matches['available'].Trim()
-                Source    = $sourceValue
-            })
+        if ($line -match $summaryPattern -or $line -match $footerPattern) {
+            $inTable = $false
+            continue
         }
+
+        $parsedPackage = $null
+        if ($null -ne $headerColumns -and $headerColumns.Count -ge 4) {
+            $idStart = [int]$headerColumns[1]
+            $versionStart = [int]$headerColumns[2]
+            $availableStart = [int]$headerColumns[3]
+            $sourceStart = if ($hasSourceColumn -and $headerColumns.Count -ge 5) { [int]$headerColumns[4] } else { -1 }
+            $aligned = (Test-SUWingetDisplayBoundary -Line $line -Column $idStart) -and
+                (Test-SUWingetDisplayBoundary -Line $line -Column $versionStart) -and
+                (Test-SUWingetDisplayBoundary -Line $line -Column $availableStart)
+            if ($aligned -and $hasSourceColumn) {
+                $aligned = ($sourceStart -ge 0) -and (Test-SUWingetDisplayBoundary -Line $line -Column $sourceStart)
+            }
+            if ($aligned) {
+                $nameText = Get-SUWingetDisplaySlice -Line $line -StartColumn 0 -EndColumn $idStart
+                $idText = Get-SUWingetDisplaySlice -Line $line -StartColumn $idStart -EndColumn $versionStart
+                $versionText = Get-SUWingetDisplaySlice -Line $line -StartColumn $versionStart -EndColumn $availableStart
+                $sourceTextValue = $null
+                if ($hasSourceColumn) {
+                    $availableText = Get-SUWingetDisplaySlice -Line $line -StartColumn $availableStart -EndColumn $sourceStart
+                    $sourceTextValue = Get-SUWingetDisplaySlice -Line $line -StartColumn $sourceStart -EndColumn ([int]::MaxValue)
+                    if ([string]::IsNullOrWhiteSpace($sourceTextValue)) { $sourceTextValue = $null }
+                }
+                else {
+                    $availableText = Get-SUWingetDisplaySlice -Line $line -StartColumn $availableStart -EndColumn ([int]::MaxValue)
+                }
+                $fieldsValid = (-not [string]::IsNullOrWhiteSpace($nameText)) -and
+                    (Test-SUWingetPackageId -Value $idText) -and
+                    ($versionText -match $fieldPattern) -and
+                    ($availableText -match $fieldPattern) -and
+                    ($null -eq $sourceTextValue -or $sourceTextValue -match $sourcePattern)
+                if ($fieldsValid) {
+                    $parsedPackage = [pscustomobject]@{
+                        Name      = $nameText
+                        Id        = $idText
+                        Version   = $versionText
+                        Available = $availableText
+                        Source    = $sourceTextValue
+                    }
+                }
+            }
+        }
+
+        if ($null -eq $parsedPackage) {
+            $tokens = @($line -split '\s+')
+            $modes = if ($hasSourceColumn) { @('source', 'nosource') } else { @('nosource') }
+            foreach ($mode in $modes) {
+                if ($null -ne $parsedPackage) { break }
+                $working = $tokens
+                $sourceTextValue = $null
+                if ($mode -eq 'source') {
+                    if ($working.Count -lt 5) { continue }
+                    $sourceTextValue = [string]$working[$working.Count - 1]
+                    if ($sourceTextValue -notmatch $sourcePattern) { continue }
+                    $working = @($working[0..($working.Count - 2)])
+                }
+                if ($working.Count -lt 4) { continue }
+                for ($availableCount = 1; $availableCount -le 2; $availableCount++) {
+                    if ($null -ne $parsedPackage) { break }
+                    if ($working.Count -lt ($availableCount + 3)) { continue }
+                    $availableStartToken = $working.Count - $availableCount
+                    if ($availableCount -eq 2 -and $working[$availableStartToken] -notmatch $comparatorPattern) { continue }
+                    $availableText = (@($working[$availableStartToken..($working.Count - 1)]) -join ' ')
+                    if ($availableText -notmatch $fieldPattern) { continue }
+                    for ($versionCount = 1; $versionCount -le 2; $versionCount++) {
+                        if ($working.Count -lt ($availableCount + $versionCount + 2)) { continue }
+                        $versionStartToken = $availableStartToken - $versionCount
+                        if ($versionCount -eq 2 -and $working[$versionStartToken] -notmatch $comparatorPattern) { continue }
+                        $idTokenIndex = $versionStartToken - 1
+                        if ($idTokenIndex -lt 1) { continue }
+                        $idText = [string]$working[$idTokenIndex]
+                        if (-not (Test-SUWingetPackageId -Value $idText)) { continue }
+                        $versionText = (@($working[$versionStartToken..($availableStartToken - 1)]) -join ' ')
+                        if ($versionText -notmatch $fieldPattern) { continue }
+                        $nameText = (@($working[0..($idTokenIndex - 1)]) -join ' ')
+                        if ([string]::IsNullOrWhiteSpace($nameText)) { continue }
+                        $parsedPackage = [pscustomobject]@{
+                            Name      = $nameText
+                            Id        = $idText
+                            Version   = $versionText
+                            Available = $availableText
+                            Source    = $sourceTextValue
+                        }
+                        break
+                    }
+                }
+            }
+        }
+
+        if ($null -ne $parsedPackage) { $packages.Add($parsedPackage) }
     }
     return @($packages.ToArray())
 }
@@ -211,10 +395,16 @@ function ConvertFrom-SUWingetUpgradeOutput {
 function Test-SUWingetNoUpdatesOutput {
     param([string]$Text)
     if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
-    $english = $Text -match '(?i)(no installed package|no applicable update|no applicable installer|no available upgrades?|no upgrades? (?:are )?available|no updates? (?:are )?available|no new (?:upgrades?|updates?)|no packages? (?:found|available)|no update found|nothing to update|already up[ -]?to[ -]?date)'
+    $english = $Text -match '(?i)(no installed package|no applicable update|no applicable installer|no newer (?:package )?versions?|no available upgrades?|no upgrades? (?:are )?available|no updates? (?:are )?available|no new (?:upgrades?|updates?)|no packages? (?:found|available|matching)|no update found|nothing to update|already up[ -]?to[ -]?date)'
     if ($english) { return $true }
-    $chinese = $Text -match '(\u627E\u4E0D\u5230\u4E0E\u8F93\u5165\u6761\u4EF6\u5339\u914D|\u672A\u627E\u5230\u4E0E\u8F93\u5165\u6761\u4EF6\u5339\u914D|\u6CA1\u6709\u53EF\u7528\u7684\u5347\u7EA7|\u6CA1\u6709\u53EF\u7528\u5347\u7EA7|\u6CA1\u6709\u53EF\u7528\u7684\u66F4\u65B0|\u6CA1\u6709\u53EF\u7528\u66F4\u65B0|\u672A\u627E\u5230\u53EF\u7528\u7684?(?:\u5347\u7EA7|\u66F4\u65B0)|\u65E0\u9700\u66F4\u65B0|\u6CA1\u6709\u627E\u5230(?:\u5DF2\u5B89\u88C5|\u4E0E\u8F93\u5165\u6761\u4EF6\u5339\u914D))'
+    $chinese = $Text -match '(\u627E\u4E0D\u5230\u4E0E\u8F93\u5165\u6761\u4EF6\u5339\u914D|\u672A\u627E\u5230\u4E0E\u8F93\u5165\u6761\u4EF6\u5339\u914D|\u6CA1\u6709\u53EF\u7528\u7684\u5347\u7EA7|\u6CA1\u6709\u53EF\u7528\u5347\u7EA7|\u6CA1\u6709\u53EF\u7528\u7684\u66F4\u65B0|\u6CA1\u6709\u53EF\u7528\u66F4\u65B0|\u672A\u627E\u5230\u53EF\u7528\u7684?(?:\u5347\u7EA7|\u66F4\u65B0)|\u65E0\u9700\u66F4\u65B0|\u6CA1\u6709\u627E\u5230(?:\u5DF2\u5B89\u88C5|\u4E0E\u8F93\u5165\u6761\u4EF6\u5339\u914D)|\u5DF2\u662F\u6700\u65B0(?:\u7248\u672C)?|\u65E0\u53EF\u7528\u66F4\u65B0)'
     return [bool]$chinese
+}
+
+function Test-SUWingetSourceAgreementRequired {
+    param([AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $false }
+    return [bool]($Text -match '(?i)(requires? (?:that )?you .*accept|must accept .*agreement|need to .*accept .*agreement|view and accept .*agreement|source agreements? (?:have|were|are) not (?:been )?(?:accepted|agreed)|agreements? .* not .* (?:accepted|agreed)|agreements? have not been accepted|0x8A150046|-1978335162)')
 }
 
 function Get-SUWingetUpgrades {
@@ -238,94 +428,141 @@ function Get-SUWingetUpgrades {
 
     $wingetConfig = Get-SUConfigPropertyValue -Object $Config -Name 'winget'
     if (-not (Test-SUConfigPropertyExists -Object $wingetConfig -Name 'sources')) {
-        $configuredSources = @('winget')
+        $rawSources = @('winget')
     }
     else {
-        $configuredSources = @(Get-SUConfigPropertyValue -Object $wingetConfig -Name 'sources' | Where-Object {
-            $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_)
-        } | ForEach-Object { ([string]$_).Trim() })
+        $rawSources = @(Get-SUConfigPropertyValue -Object $wingetConfig -Name 'sources')
     }
-    if (-not (Test-SUConfigPropertyExists -Object $wingetConfig -Name 'excludedSources')) {
-        $excludedSources = @('msstore')
+    $configuredSources = New-Object 'System.Collections.Generic.List[string]'
+    $seenSources = @{}
+    foreach ($rawSource in $rawSources) {
+        if ($null -eq $rawSource) { continue }
+        $sourceName = ([string]$rawSource).Trim()
+        if ([string]::IsNullOrWhiteSpace($sourceName)) { continue }
+        $sourceKey = $sourceName.ToLowerInvariant()
+        if ($seenSources.ContainsKey($sourceKey)) { continue }
+        $seenSources[$sourceKey] = $true
+        $configuredSources.Add($sourceName)
     }
-    else {
-        $excludedSources = @(Get-SUConfigPropertyValue -Object $wingetConfig -Name 'excludedSources' | Where-Object {
-            $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_)
-        } | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() })
+
+    $excludedKeys = @{}
+    if (Test-SUConfigPropertyExists -Object $wingetConfig -Name 'excludedSources') {
+        foreach ($rawExcluded in @(Get-SUConfigPropertyValue -Object $wingetConfig -Name 'excludedSources')) {
+            if ($null -eq $rawExcluded) { continue }
+            $excludedName = ([string]$rawExcluded).Trim().ToLowerInvariant()
+            if ([string]::IsNullOrWhiteSpace($excludedName)) { continue }
+            $excludedKeys[$excludedName] = $true
+        }
     }
-    $sources = @($configuredSources | Where-Object { $excludedSources -notcontains ([string]$_).ToLowerInvariant() })
+
+    $sources = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($sourceName in $configuredSources) {
+        if ($excludedKeys.ContainsKey($sourceName.ToLowerInvariant())) { continue }
+        $sources.Add($sourceName)
+    }
     if ($sources.Count -eq 0) {
         return [pscustomobject]@{ Ok = $false; Packages = @(); ErrorCode = 'no_enabled_sources'; ErrorText = 'No winget source is enabled.'; ExitCode = $null }
     }
-    $timeoutSeconds = [int](Get-SUConfigPropertyValue -Object $wingetConfig -Name 'discoveryTimeoutSeconds' -Default 180)
+
+    $timeoutSeconds = 180
+    $timeoutValue = Get-SUConfigPropertyValue -Object $wingetConfig -Name 'discoveryTimeoutSeconds' -Default 180
+    if ($null -ne $timeoutValue) {
+        try { $timeoutSeconds = [int]$timeoutValue } catch { $timeoutSeconds = 180 }
+    }
     if ($timeoutSeconds -lt 1) { $timeoutSeconds = 180 }
 
     $all = New-Object 'System.Collections.Generic.List[object]'
     $errors = New-Object 'System.Collections.Generic.List[string]'
+    $successfulSources = 0
+    $anyTimeout = $false
+    $timedOutProcessId = $null
     foreach ($source in $sources) {
-        $args = @(
-            'upgrade', '--include-unknown', '--source', [string]$source,
-            '--accept-source-agreements', '--disable-interactivity', '--output-locale', 'en-US'
-        )
+        $sourceText = [string]$source
+        $sourceArgs = @('upgrade', '--include-unknown', '--source', $sourceText)
+        if ($sourceText.Equals('winget', [StringComparison]::OrdinalIgnoreCase)) {
+            $sourceArgs += '--accept-source-agreements'
+        }
+        $sourceArgs += @('--disable-interactivity', '--output-locale', 'en-US')
         $capture = $null
         try {
-            $capture = Invoke-SUProcessCapture -FilePath $winget -Arguments $args -TimeoutSeconds $timeoutSeconds
+            $capture = Invoke-SUProcessCapture -FilePath $winget -Arguments $sourceArgs -TimeoutSeconds $timeoutSeconds
         }
         catch {
-            $errors.Add("${source}:exception:$($_.Exception.Message)")
+            $errors.Add("${sourceText}:exception:$($_.Exception.Message)")
             continue
         }
         if ($null -eq $capture) {
-            $errors.Add("${source}:no_capture")
+            $errors.Add("${sourceText}:no_capture")
             continue
         }
-        if ($capture.TimedOut) {
-            return [pscustomobject]@{
-                Ok        = $false
-                Packages  = @($all.ToArray())
-                ErrorCode = 'winget_discovery_timeout'
-                ErrorText = 'winget discovery timed out.'
-                ExitCode  = $null
-                ProcessId = $capture.ProcessId
+        if ([bool](Get-SUConfigPropertyValue -Object $capture -Name 'TimedOut' -Default $false)) {
+            $anyTimeout = $true
+            if ($null -eq $timedOutProcessId) {
+                $timedOutProcessId = Get-SUConfigPropertyValue -Object $capture -Name 'ProcessId' -Default $null
             }
+            $errors.Add("${sourceText}:timeout")
+            continue
         }
-        $parsed = @(ConvertFrom-SUWingetUpgradeOutput -Text ([string]$capture.StdOut))
-        $exitCode = $capture.ExitCode
+        $stdoutText = [string](Get-SUConfigPropertyValue -Object $capture -Name 'StdOut' -Default '')
+        $combinedText = [string](Get-SUConfigPropertyValue -Object $capture -Name 'Combined' -Default '')
+        if ([string]::IsNullOrWhiteSpace($combinedText)) {
+            $stdoutForCheck = $stdoutText
+            $stderrForCheck = [string](Get-SUConfigPropertyValue -Object $capture -Name 'StdErr' -Default '')
+            $combinedText = ($stdoutForCheck + "`n" + $stderrForCheck).Trim()
+        }
+        $parsed = @(ConvertFrom-SUWingetUpgradeOutput -Text $stdoutText)
+        $exitCode = Get-SUConfigPropertyValue -Object $capture -Name 'ExitCode' -Default $null
         if ($exitCode -eq 0) {
             if ($parsed.Count -gt 0) {
                 foreach ($package in $parsed) {
-                    $package.Source = [string]$source
+                    $package.Source = $sourceText
                     $all.Add($package)
                 }
+                $successfulSources++
                 continue
             }
-            if (Test-SUWingetNoUpdatesOutput -Text ([string]$capture.Combined)) { continue }
-            $errors.Add("${source}:unrecognized_output")
+            if (Test-SUWingetNoUpdatesOutput -Text $combinedText) {
+                $successfulSources++
+                continue
+            }
+            $errors.Add("${sourceText}:unrecognized_output")
             continue
         }
-        if ($null -ne $exitCode -and $parsed.Count -eq 0 -and (Test-SUWingetNoUpdatesOutput -Text ([string]$capture.Combined))) { continue }
-        $detail = if ($null -eq $exitCode) { 'failed' } else { [string]$exitCode }
-        if ($capture.PSObject.Properties['Error'] -and -not [string]::IsNullOrWhiteSpace([string]$capture.Error)) {
-            $detail = "${detail} ($($capture.Error))"
+        if ($null -ne $exitCode -and $parsed.Count -eq 0 -and (Test-SUWingetNoUpdatesOutput -Text $combinedText)) {
+            $successfulSources++
+            continue
         }
-        $errors.Add("${source}:$detail")
+        if (Test-SUWingetSourceAgreementRequired -Text $combinedText) {
+            $errors.Add("${sourceText}:agreement_required")
+            continue
+        }
+        $detail = if ($null -eq $exitCode) { 'failed' } else { [string]$exitCode }
+        $captureError = [string](Get-SUConfigPropertyValue -Object $capture -Name 'Error' -Default '')
+        if (-not [string]::IsNullOrWhiteSpace($captureError)) {
+            $detail = "${detail} ($captureError)"
+        }
+        $errors.Add("${sourceText}:$detail")
     }
 
-    if ($errors.Count -gt 0 -and $all.Count -eq 0) {
+    $errorText = if ($errors.Count -gt 0) { $errors -join '; ' } else { $null }
+    if ($successfulSources -eq 0) {
+        $errorCode = if ($anyTimeout) { 'winget_discovery_timeout' } else { 'winget_discovery_failed' }
         return [pscustomobject]@{
             Ok        = $false
             Packages  = @()
-            ErrorCode = 'winget_discovery_failed'
-            ErrorText = ($errors -join '; ')
+            ErrorCode = $errorCode
+            ErrorText = if ($null -ne $errorText) { $errorText } else { 'winget discovery failed.' }
             ExitCode  = $null
+            ProcessId = $timedOutProcessId
         }
     }
     return [pscustomobject]@{
         Ok        = $true
         Packages  = @($all.ToArray())
         ErrorCode = $null
-        ErrorText = if ($errors.Count -gt 0) { $errors -join '; ' } else { $null }
+        ErrorText = $errorText
         ExitCode  = 0
+        ProcessId = $timedOutProcessId
     }
 }
 
@@ -334,26 +571,370 @@ function Get-SUArpEntries {
 
     $paths = @()
     if ($Scopes -contains 'User') {
-        $paths += [pscustomobject]@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'; Scope = 'User' }
+        $paths += [pscustomobject]@{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'; Scope = 'User'; Hive = 'HKCU'; SubKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall' }
+        $paths += [pscustomobject]@{ Path = 'HKCU:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'; Scope = 'User'; Hive = 'HKCU'; SubKey = 'Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall' }
     }
     if ($Scopes -contains 'Machine') {
-        $paths += [pscustomobject]@{ Path = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'; Scope = 'Machine' }
-        $paths += [pscustomobject]@{ Path = 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'; Scope = 'Machine' }
+        $paths += [pscustomobject]@{ Path = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'; Scope = 'Machine'; Hive = 'HKLM'; SubKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall' }
+        $paths += [pscustomobject]@{ Path = 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'; Scope = 'Machine'; Hive = 'HKLM'; SubKey = 'Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall' }
     }
     $entries = New-Object 'System.Collections.Generic.List[object]'
+    $seen = @{}
     foreach ($spec in $paths) {
-        foreach ($item in (Get-ItemProperty -Path $spec.Path -ErrorAction SilentlyContinue)) {
-            if (-not [string]::IsNullOrWhiteSpace([string]$item.DisplayName)) {
-                $entries.Add([pscustomobject]@{
-                    DisplayName    = ([string]$item.DisplayName).Trim()
-                    DisplayVersion = if ($null -ne $item.DisplayVersion) { ([string]$item.DisplayVersion).Trim() } else { '' }
-                    Scope          = $spec.Scope
-                    RegistryKey    = $item.PSChildName
-                })
+        $items = @()
+        try {
+            $items = @(Get-ItemProperty -Path $spec.Path -ErrorAction SilentlyContinue)
+        }
+        catch {
+            $items = @()
+        }
+        foreach ($item in $items) {
+            if ($null -eq $item) { continue }
+            $displayName = ''
+            if ($null -ne $item.PSObject.Properties['DisplayName'] -and $null -ne $item.DisplayName) {
+                $displayName = ([string]$item.DisplayName).Trim()
             }
+            if ([string]::IsNullOrWhiteSpace($displayName)) { continue }
+            $registryKey = ''
+            if ($null -ne $item.PSObject.Properties['PSChildName'] -and $null -ne $item.PSChildName) {
+                $registryKey = ([string]$item.PSChildName).Trim()
+            }
+            $registryPath = $spec.Hive + ':\' + $spec.SubKey + '\' + $registryKey
+            $dedupeKey = $spec.Scope + '|' + $registryPath
+            if ($seen.ContainsKey($dedupeKey)) { continue }
+            $seen[$dedupeKey] = $true
+            $entries.Add([pscustomobject]@{
+                DisplayName     = $displayName
+                DisplayVersion  = if ($null -ne $item.PSObject.Properties['DisplayVersion'] -and $null -ne $item.DisplayVersion) { ([string]$item.DisplayVersion).Trim() } else { '' }
+                Scope           = $spec.Scope
+                RegistryKey     = $registryKey
+                RegistryPath    = $registryPath
+                Publisher       = if ($null -ne $item.PSObject.Properties['Publisher'] -and $null -ne $item.Publisher) { ([string]$item.Publisher).Trim() } else { '' }
+                InstallLocation = if ($null -ne $item.PSObject.Properties['InstallLocation'] -and $null -ne $item.InstallLocation) { ([string]$item.InstallLocation).Trim() } else { '' }
+                DisplayIcon     = if ($null -ne $item.PSObject.Properties['DisplayIcon'] -and $null -ne $item.DisplayIcon) { ([string]$item.DisplayIcon).Trim() } else { '' }
+                UninstallString = if ($null -ne $item.PSObject.Properties['UninstallString'] -and $null -ne $item.UninstallString) { ([string]$item.UninstallString).Trim() } else { '' }
+                WindowsInstaller = if ($null -ne $item.PSObject.Properties['WindowsInstaller']) { $item.WindowsInstaller } else { $null }
+                SystemComponent = if ($null -ne $item.PSObject.Properties['SystemComponent']) { $item.SystemComponent } else { $null }
+                ParentKeyName   = if ($null -ne $item.PSObject.Properties['ParentKeyName'] -and $null -ne $item.ParentKeyName) { ([string]$item.ParentKeyName).Trim() } else { '' }
+                ReleaseType     = if ($null -ne $item.PSObject.Properties['ReleaseType'] -and $null -ne $item.ReleaseType) { ([string]$item.ReleaseType).Trim() } else { '' }
+            })
         }
     }
     return @($entries.ToArray())
+}
+
+function Test-SUIsMsstoreSource {
+    param([AllowEmptyString()][string]$Source)
+    return (([string]$Source).Trim().Equals('msstore', [StringComparison]::OrdinalIgnoreCase))
+}
+
+function Test-SUIsWingetSource {
+    param([AllowEmptyString()][string]$Source)
+    return (([string]$Source).Trim().Equals('winget', [StringComparison]::OrdinalIgnoreCase))
+}
+
+function Test-SUSourceNameSafe {
+    param([AllowEmptyString()][string]$Source)
+    $text = ([string]$Source).Trim()
+    if ([string]::IsNullOrWhiteSpace($text)) { return $false }
+    if ($text.StartsWith('-')) { return $false }
+    return (-not ($text -match '[\s\x00-\x1F\x7F"]'))
+}
+
+function Test-SUPackageIdSafe {
+    param([AllowEmptyString()][string]$Id)
+    $text = ([string]$Id).Trim()
+    if ([string]::IsNullOrWhiteSpace($text)) { return $false }
+    if ($text.StartsWith('-')) { return $false }
+    return (-not ($text -match '[\x00-\x1F\x7F]'))
+}
+
+function ConvertTo-SUNormalizedArchitecture {
+    param([AllowEmptyString()][string]$Architecture)
+    $text = ([string]$Architecture).Trim().ToUpperInvariant()
+    if ($text -eq 'ARM64' -or $text -eq 'ARM64BIT') { return 'ARM64' }
+    if ($text -eq 'X64' -or $text -eq 'AMD64' -or $text -eq 'X86_64') { return 'X64' }
+    if ($text -eq 'X86' -or $text -eq 'I386' -or $text -eq 'I686') { return 'X86' }
+    if ($text -eq 'ARM' -or $text -eq 'ARM32') { return 'ARM32' }
+    return $text
+}
+
+function Resolve-SUHostArchitecture {
+    param(
+        [AllowEmptyString()][string]$RuntimeArchitecture,
+        [AllowEmptyString()][string]$MachineArchitecture,
+        [AllowEmptyString()][string]$FallbackArchitecture
+    )
+    if (-not [string]::IsNullOrWhiteSpace($RuntimeArchitecture)) { return (ConvertTo-SUNormalizedArchitecture -Architecture $RuntimeArchitecture) }
+    if (-not [string]::IsNullOrWhiteSpace($MachineArchitecture)) { return (ConvertTo-SUNormalizedArchitecture -Architecture $MachineArchitecture) }
+    return (ConvertTo-SUNormalizedArchitecture -Architecture $FallbackArchitecture)
+}
+
+function Get-SUHostArchitecture {
+    # Prefer the OS architecture reported by the runtime. On ARM64 Windows
+    # this stays Arm64 even when the current process is an x64 emulated process.
+    $runtimeArchitecture = ''
+    try {
+        $runtimeArchitecture = [string][System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+    }
+    catch {
+        $runtimeArchitecture = ''
+    }
+    if (-not [string]::IsNullOrWhiteSpace($runtimeArchitecture)) {
+        $resolved = ConvertTo-SUNormalizedArchitecture -Architecture $runtimeArchitecture
+        if (-not [string]::IsNullOrWhiteSpace($resolved)) { return $resolved }
+    }
+
+    # Fall back to the machine-level environment value, then the native
+    # 64-bit registry view. Never trust only the process architecture variables.
+    $machineArchitecture = ''
+    try {
+        $machineArchitecture = [string][Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE', 'Machine')
+    }
+    catch {
+        $machineArchitecture = ''
+    }
+    if ([string]::IsNullOrWhiteSpace($machineArchitecture)) {
+        try {
+            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+            $environmentKey = $baseKey.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment')
+            if ($null -ne $environmentKey) {
+                $machineArchitecture = [string]$environmentKey.GetValue('PROCESSOR_ARCHITECTURE')
+                $environmentKey.Close()
+            }
+            $baseKey.Close()
+        }
+        catch {
+            $machineArchitecture = ''
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($machineArchitecture)) {
+        $resolved = ConvertTo-SUNormalizedArchitecture -Architecture $machineArchitecture
+        if (-not [string]::IsNullOrWhiteSpace($resolved)) { return $resolved }
+    }
+
+    $fallback = ''
+    if ($null -ne $env:PROCESSOR_ARCHITECTURE) { $fallback += [string]$env:PROCESSOR_ARCHITECTURE }
+    if ($null -ne $env:PROCESSOR_ARCHITEW6432) { $fallback += '|' + [string]$env:PROCESSOR_ARCHITEW6432 }
+    if ($fallback -match '(?i)ARM64') { return 'ARM64' }
+    if ($fallback -match '(?i)AMD64') { return 'X64' }
+    if ($fallback -match '(?i)X86') { return 'X86' }
+    return (Resolve-SUHostArchitecture -RuntimeArchitecture '' -MachineArchitecture '' -FallbackArchitecture $fallback)
+}
+
+function Test-SUHostIsArm64 {
+    return ((Get-SUHostArchitecture) -eq 'ARM64')
+}
+
+function ConvertTo-SUNormalizedPublisher {
+    param([AllowEmptyString()][string]$Publisher)
+    if ([string]::IsNullOrWhiteSpace($Publisher)) { return '' }
+    $text = $Publisher.Trim()
+    try { $text = $text.Normalize([Text.NormalizationForm]::FormKC) } catch { }
+    $text = $text -replace "['\u2018\u2019]", ''
+    $text = $text -replace '[-/\u2010-\u2015\u2212]', ' '
+    $text = $text -replace '[\.\,\;\:\!\?\(\)\[\]\{\}\"\u201C\u201D\u3001\u3002\uFF0C\uFF1B\uFF1A\uFF08\uFF09]', ''
+    $text = $text -replace '\s+', ' '
+    $text = $text.Trim()
+    return $text.ToLowerInvariant()
+}
+
+function Get-SUKnownSilentCapabilityRecord {
+    param(
+        [AllowEmptyString()][string]$Source,
+        [AllowEmptyString()][string]$PackageId,
+        [AllowEmptyString()][string]$Version,
+        [AllowEmptyString()][string]$Publisher,
+        [string[]]$InstallerTypes,
+        [string[]]$Hashes
+    )
+
+    # Strictly bound public whitelist records. A record only confirms that the
+    # upstream WinGet manifest declares a silent installer mode and that the
+    # exact version, publisher and installer hash match the reviewed manifest.
+    # The installer is still run by WinGet with --silent; no switch override,
+    # download or hash bypass is used here.
+    $records = @(
+        [pscustomobject]@{
+            Source        = 'winget'
+            Id            = 'RARLab.WinRAR'
+            Version       = '7.30.0'
+            Publisher     = 'win.rar GmbH'
+            InstallerType = 'exe'
+            Hashes        = @('fd96b506f92e06f5875734f7804ac8352058b892e547f6809f5c9946b83730b5')
+            SilentSwitch  = '-s1'
+            Evidence      = 'https://github.com/microsoft/winget-pkgs/blob/master/manifests/r/RARLab/WinRAR/7.30.0/RARLab.WinRAR.installer.yaml'
+        }
+    )
+    $sourceText = ([string]$Source).Trim()
+    $idText = ([string]$PackageId).Trim()
+    $versionText = ([string]$Version).Trim()
+    $publisherText = ([string]$Publisher).Trim()
+    $types = @($InstallerTypes | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() })
+    $hashes = @($Hashes | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() })
+    if ($types.Count -eq 0 -or $hashes.Count -eq 0) { return $null }
+    foreach ($record in $records) {
+        if (-not (Test-SUIsWingetSource -Source $sourceText)) { continue }
+        if (-not $sourceText.Equals($record.Source, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not $idText.Equals($record.Id, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not $versionText.Equals($record.Version, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not $publisherText.Equals($record.Publisher, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        $typesMatch = $true
+        foreach ($type in $types) {
+            if (-not $type.Equals($record.InstallerType, [StringComparison]::OrdinalIgnoreCase)) { $typesMatch = $false; break }
+        }
+        if (-not $typesMatch) { continue }
+        $recordHashes = @($record.Hashes | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() })
+        $hashesMatch = $true
+        foreach ($hash in $hashes) {
+            if ($recordHashes -notcontains $hash) { $hashesMatch = $false; break }
+        }
+        if (-not $hashesMatch) { continue }
+        return $record
+    }
+    return $null
+}
+
+function Get-SUReasonTextSafe {
+    param([string]$Code)
+    if ([string]::IsNullOrWhiteSpace($Code)) { return '' }
+    $text = Get-SUText ("reason." + $Code)
+    if ([string]::IsNullOrWhiteSpace($text)) { return $Code }
+    return $text
+}
+
+function ConvertTo-SUOptionalText {
+    param([object]$Value)
+    if ($null -eq $Value) { return '' }
+    return ([string]$Value).Trim()
+}
+
+function ConvertTo-SUVersionParts {
+    param([AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $trimmed = $Text.Trim()
+    if ($trimmed -match '(?i)^(unknown|n/?a|none|unknown version|\u672A\u77E5)$') { return $null }
+    $match = [regex]::Match($trimmed, '\d+(?:\.\d+){0,7}')
+    if (-not $match.Success) { return $null }
+    try {
+        $parts = @()
+        foreach ($piece in $match.Value.Split('.')) {
+            $number = [long]0
+            if (-not [long]::TryParse($piece, [ref]$number)) { return $null }
+            $parts += $number
+        }
+        return [long[]]$parts
+    }
+    catch {
+        return $null
+    }
+}
+
+function Compare-SUVersionText {
+    param([AllowEmptyString()][string]$Left, [AllowEmptyString()][string]$Right)
+    $leftRaw = ConvertTo-SUVersionParts -Text $Left
+    $rightRaw = ConvertTo-SUVersionParts -Text $Right
+    if ($null -eq $leftRaw -or $null -eq $rightRaw) { return $null }
+    $leftParts = @($leftRaw)
+    $rightParts = @($rightRaw)
+    $count = [Math]::Max($leftParts.Count, $rightParts.Count)
+    for ($i = 0; $i -lt $count; $i++) {
+        $a = [long]0
+        $b = [long]0
+        if ($i -lt $leftParts.Count) { $a = [long]$leftParts[$i] }
+        if ($i -lt $rightParts.Count) { $b = [long]$rightParts[$i] }
+        if ($a -lt $b) { return -1 }
+        if ($a -gt $b) { return 1 }
+    }
+    return 0
+}
+
+function ConvertTo-SUNormalizedDisplayName {
+    param([AllowEmptyString()][string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return '' }
+    $text = $Name.Trim()
+    $text = $text -replace '(?i)\bv\d+(?:\.\d+){1,4}\b', ' '
+    $text = $text -replace '(?i)(?<=[\s\(\[])\d+(?:\.\d+){1,4}(?=[\s\)\]]|$)', ' '
+    $text = $text -replace '(?i)^\d+(?:\.\d+){1,4}(?=\s|$)', ' '
+    $text = $text -replace '\s+', ' '
+    $text = $text.Trim()
+    return $text.ToLowerInvariant()
+}
+
+function Find-SUMatchingArpEntries {
+    param(
+        [AllowEmptyString()][string]$DisplayName,
+        [AllowEmptyString()][string]$Version,
+        [object[]]$ArpEntries,
+        [AllowEmptyString()][string]$Publisher,
+        [AllowEmptyString()][string]$Scope,
+        [switch]$ExactVersionOnly
+    )
+
+    $targetName = ([string]$DisplayName).Trim()
+    if ([string]::IsNullOrWhiteSpace($targetName)) { return @() }
+    $valid = @()
+    foreach ($entry in @($ArpEntries)) {
+        if ($null -eq $entry) { continue }
+        if ($null -eq $entry.PSObject.Properties['DisplayName']) { continue }
+        $entryName = ConvertTo-SUOptionalText $entry.DisplayName
+        if ([string]::IsNullOrWhiteSpace($entryName)) { continue }
+        $valid += $entry
+    }
+    if ($valid.Count -eq 0) { return @() }
+
+    $exact = @($valid | Where-Object { (ConvertTo-SUOptionalText $_.DisplayName).Equals($targetName, [StringComparison]::OrdinalIgnoreCase) })
+    $matches = @()
+    if ($exact.Count -gt 0) {
+        $matches = $exact
+    }
+    else {
+        $normalizedTarget = ConvertTo-SUNormalizedDisplayName -Name $targetName
+        if (-not [string]::IsNullOrWhiteSpace($normalizedTarget)) {
+            $matches = @($valid | Where-Object {
+                (ConvertTo-SUNormalizedDisplayName -Name (ConvertTo-SUOptionalText $_.DisplayName)).Equals($normalizedTarget, [StringComparison]::OrdinalIgnoreCase)
+            })
+        }
+    }
+    if ($matches.Count -eq 0) { return @() }
+
+    $scopeText = ([string]$Scope).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($scopeText)) {
+        $matches = @($matches | Where-Object {
+            if ($null -eq $_.PSObject.Properties['Scope']) { return $false }
+            (ConvertTo-SUOptionalText $_.Scope).Equals($scopeText, [StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($matches.Count -eq 0) { return @() }
+    }
+
+    $publisherText = ([string]$Publisher).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($publisherText)) {
+        $publisherMatches = @($matches | Where-Object {
+            $entryPublisher = ''
+            if ($null -ne $_.PSObject.Properties['Publisher']) { $entryPublisher = ConvertTo-SUOptionalText $_.Publisher }
+            (-not [string]::IsNullOrWhiteSpace($entryPublisher)) -and $entryPublisher.Equals($publisherText, [StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($publisherMatches.Count -gt 0) { $matches = $publisherMatches }
+    }
+
+    $versionText = ([string]$Version).Trim()
+    if (-not [string]::IsNullOrWhiteSpace($versionText) -and -not $versionText.Equals('Unknown', [StringComparison]::OrdinalIgnoreCase)) {
+        $versionMatches = @($matches | Where-Object {
+            $entryVersion = ''
+            if ($null -ne $_.PSObject.Properties['DisplayVersion']) { $entryVersion = ConvertTo-SUOptionalText $_.DisplayVersion }
+            if ([string]::IsNullOrWhiteSpace($entryVersion)) { return $false }
+            if ($entryVersion.Equals($versionText, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+            $comparison = Compare-SUVersionText -Left $entryVersion -Right $versionText
+            return ($null -ne $comparison -and $comparison -eq 0)
+        })
+        if ($versionMatches.Count -gt 0) {
+            $matches = $versionMatches
+        }
+        elseif ($ExactVersionOnly) {
+            return @()
+        }
+    }
+    return @($matches)
 }
 
 function Resolve-SUPackageScope {
@@ -362,15 +943,77 @@ function Resolve-SUPackageScope {
         [object[]]$ArpEntries
     )
 
-    $name = ([string]$Package.Name).Trim()
-    $matches = @($ArpEntries | Where-Object { $_.DisplayName.Trim().Equals($name, [StringComparison]::OrdinalIgnoreCase) })
+    $name = ''
+    if ($null -ne $Package.PSObject.Properties['Name'] -and $null -ne $Package.Name) { $name = ([string]$Package.Name).Trim() }
+    if ([string]::IsNullOrWhiteSpace($name)) { return 'Unknown' }
+    $version = ''
+    if ($null -ne $Package.PSObject.Properties['Version'] -and $null -ne $Package.Version) { $version = ([string]$Package.Version).Trim() }
+    $publisher = ''
+    if ($null -ne $Package.PSObject.Properties['Publisher'] -and $null -ne $Package.Publisher) { $publisher = ([string]$Package.Publisher).Trim() }
+
+    $matches = @(Find-SUMatchingArpEntries -DisplayName $name -Version $version -ArpEntries $ArpEntries -Publisher $publisher)
     if ($matches.Count -eq 0) { return 'Unknown' }
 
-    $versionMatches = @($matches | Where-Object { $_.DisplayVersion -and $_.DisplayVersion.Equals(([string]$Package.Version).Trim(), [StringComparison]::OrdinalIgnoreCase) })
-    $candidate = if ($versionMatches.Count -gt 0) { $versionMatches } else { $matches }
-    $scopes = @($candidate | ForEach-Object { $_.Scope } | Sort-Object -Unique)
+    $nonSystem = @($matches | Where-Object {
+        $isSystem = $false
+        if ($null -ne $_.PSObject.Properties['SystemComponent'] -and $null -ne $_.SystemComponent) {
+            $isSystem = ([string]$_.SystemComponent -eq '1')
+        }
+        if (-not $isSystem) {
+            if ($null -ne $_.PSObject.Properties['ParentKeyName'] -and -not [string]::IsNullOrWhiteSpace((ConvertTo-SUOptionalText $_.ParentKeyName))) {
+                $isSystem = $true
+            }
+        }
+        return (-not $isSystem)
+    })
+    if ($nonSystem.Count -gt 0) { $matches = $nonSystem }
+
+    $scopes = @($matches | ForEach-Object {
+        if ($null -ne $_.PSObject.Properties['Scope'] -and $null -ne $_.Scope) { ConvertTo-SUOptionalText $_.Scope } else { '' }
+    } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object -Unique)
     if ($scopes.Count -eq 1) { return [string]$scopes[0] }
     return 'Unknown'
+}
+
+function Remove-SUAnsiText {
+    param([AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    $value = $Text
+    $value = $value -replace '\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)', ''
+    $value = $value -replace '\x1B\[[0-9;?]*[ -/]*[@-~]', ''
+    $value = $value -replace '\x1B[@-_]', ''
+    return $value
+}
+
+function Test-SUSourceConfigured {
+    param(
+        [object]$Config,
+        [AllowEmptyString()][string]$Source
+    )
+    $sourceText = ([string]$Source).Trim()
+    if ([string]::IsNullOrWhiteSpace($sourceText)) { return $false }
+    $winget = Get-SUConfigPropertyValue -Object $Config -Name 'winget'
+    if ($null -eq $winget) { return $true }
+    if (Test-SUConfigPropertyExists -Object $winget -Name 'excludedSources') {
+        $excluded = @(Get-SUConfigPropertyValue -Object $winget -Name 'excludedSources' | Where-Object {
+            $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_)
+        } | ForEach-Object { ([string]$_).Trim() })
+        foreach ($item in $excluded) {
+            if ($item.Equals($sourceText, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        }
+    }
+    if (Test-SUConfigPropertyExists -Object $winget -Name 'sources') {
+        $sources = @(Get-SUConfigPropertyValue -Object $winget -Name 'sources' | Where-Object {
+            $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_)
+        } | ForEach-Object { ([string]$_).Trim() })
+        if ($sources.Count -eq 0) { return $false }
+        $found = $false
+        foreach ($item in $sources) {
+            if ($item.Equals($sourceText, [StringComparison]::OrdinalIgnoreCase)) { $found = $true; break }
+        }
+        if (-not $found) { return $false }
+    }
+    return $true
 }
 
 function Get-SUWingetPackageInfo {
@@ -379,24 +1022,63 @@ function Get-SUWingetPackageInfo {
         [Parameter(Mandatory = $true)][object]$Config
     )
 
+    $newResult = {
+        param([bool]$Ok, [bool]$Applicable, [string[]]$Types, [bool]$SilentSafe, [string]$Error, [object]$ProcessId,
+              [bool]$SourceVerified, [bool]$IdVerified, [bool]$VersionVerified, [string]$Publisher,
+              [bool]$PublisherVerified, [bool]$SignatureVerified, [string[]]$Hashes, [string]$StoreProductId,
+              [string]$SilentCapability)
+        return [pscustomobject]@{
+            Ok                = $Ok
+            Applicable        = $Applicable
+            InstallerTypes    = @($Types)
+            SilentSafe        = $SilentSafe
+            Error             = $Error
+            ProcessId         = $ProcessId
+            SourceVerified    = $SourceVerified
+            IdVerified        = $IdVerified
+            VersionVerified   = $VersionVerified
+            Publisher         = $Publisher
+            PublisherVerified = $PublisherVerified
+            SignatureVerified = $SignatureVerified
+            InstallerHashes   = @($Hashes)
+            StoreProductId    = $StoreProductId
+            SilentCapability  = $SilentCapability
+            SilentEvidence    = ''
+        }
+    }
+
     try {
         $winget = Get-SUWingetExecutable
     }
     catch {
-        return [pscustomobject]@{
-            Ok             = $false
-            Applicable     = $false
-            InstallerTypes = @()
-            SilentSafe     = $false
-            Error          = $_.Exception.Message
-            ProcessId      = $null
-        }
+        return (& $newResult $false $false @() $false $_.Exception.Message $null $false $false $false '' $false $false @() '' 'unknown')
     }
-    $args = @(
-        'show', '--id', [string]$Package.Id, '--exact', '--version', [string]$Package.Available,
-        '--source', [string]$Package.Source, '--accept-source-agreements',
-        '--disable-interactivity', '--output-locale', 'en-US'
-    )
+
+    $packageId = ConvertTo-SUOptionalText $Package.Id
+    $packageVersion = ''
+    if ($null -ne $Package.PSObject.Properties['Version'] -and $null -ne $Package.Version) { $packageVersion = ConvertTo-SUOptionalText $Package.Version }
+    if ($null -ne $Package.PSObject.Properties['Available'] -and $null -ne $Package.Available) { $packageVersion = ConvertTo-SUOptionalText $Package.Available }
+    $sourceText = ''
+    if ($null -ne $Package.PSObject.Properties['Source'] -and $null -ne $Package.Source) { $sourceText = ConvertTo-SUOptionalText $Package.Source }
+    if ([string]::IsNullOrWhiteSpace($packageId) -or [string]::IsNullOrWhiteSpace($sourceText)) {
+        return (& $newResult $false $false @() $false 'identity_missing' $null $false $false $false '' $false $false @() '' 'unknown')
+    }
+    if (-not (Test-SUPackageIdSafe -Id $packageId) -or -not (Test-SUSourceNameSafe -Source $sourceText)) {
+        return (& $newResult $false $false @() $false 'identity_missing' $null $false $false $false '' $false $false @() '' 'unknown')
+    }
+    if (-not (Test-SUSourceConfigured -Config $Config -Source $sourceText)) {
+        return (& $newResult $false $false @() $false 'source_not_allowed' $null $false $false $false '' $false $false @() '' 'unknown')
+    }
+
+    $args = @('show', '--id', $packageId, '--exact')
+    if (-not [string]::IsNullOrWhiteSpace($packageVersion) -and -not $packageVersion.Equals('Unknown', [StringComparison]::OrdinalIgnoreCase)) {
+        $args += @('--version', $packageVersion)
+    }
+    $args += @('--source', $sourceText)
+    if (Test-SUIsWingetSource -Source $sourceText) {
+        $args += '--accept-source-agreements'
+    }
+    $args += @('--disable-interactivity', '--output-locale', 'en-US')
     $capture = $null
     $showTimeout = [int](Get-SUConfigPropertyValue -Object (Get-SUConfigPropertyValue -Object $Config -Name 'winget') -Name 'discoveryTimeoutSeconds' -Default 180)
     if ($showTimeout -lt 1) { $showTimeout = 180 }
@@ -404,58 +1086,227 @@ function Get-SUWingetPackageInfo {
         $capture = Invoke-SUProcessCapture -FilePath $winget -Arguments $args -TimeoutSeconds $showTimeout
     }
     catch {
-        return [pscustomobject]@{
-            Ok             = $false
-            Applicable     = $false
-            InstallerTypes = @()
-            SilentSafe     = $false
-            Error          = $_.Exception.Message
-            ProcessId      = $null
-        }
+        return (& $newResult $false $false @() $false $_.Exception.Message $null $false $false $false '' $false $false @() '' 'unknown')
     }
-    if ($capture.TimedOut) {
-        return [pscustomobject]@{
-            Ok             = $false
-            Applicable     = $false
-            InstallerTypes = @()
-            SilentSafe     = $false
-            Error          = 'winget_show_timeout'
-            ProcessId      = $capture.ProcessId
-        }
+    if ($null -eq $capture) {
+        return (& $newResult $false $false @() $false 'winget_show_no_result' $null $false $false $false '' $false $false @() '' 'unknown')
     }
+    if ($null -ne $capture.PSObject.Properties['TimedOut'] -and [bool]$capture.TimedOut) {
+        $processId = $null
+        if ($null -ne $capture.PSObject.Properties['ProcessId']) { $processId = $capture.ProcessId }
+        return (& $newResult $false $false @() $false 'winget_show_timeout' $processId $false $false $false '' $false $false @() '' 'unknown')
+    }
+
+    $stdoutText = ''
+    if ($null -ne $capture.PSObject.Properties['StdOut'] -and $null -ne $capture.StdOut) { $stdoutText = [string]$capture.StdOut }
+    $stderrText = ''
+    if ($null -ne $capture.PSObject.Properties['StdErr'] -and $null -ne $capture.StdErr) { $stderrText = [string]$capture.StdErr }
+    $combinedText = ''
+    if ($null -ne $capture.PSObject.Properties['Combined'] -and $null -ne $capture.Combined) { $combinedText = [string]$capture.Combined }
+    if ([string]::IsNullOrWhiteSpace($combinedText)) { $combinedText = ($stdoutText + "`n" + $stderrText).Trim() }
+    $normalizedStdout = Remove-SUAnsiText -Text $stdoutText
+    $normalizedCombined = Remove-SUAnsiText -Text $combinedText
+
     $types = New-Object 'System.Collections.Generic.List[string]'
-    $normalizedStdout = [string]$capture.StdOut
-    $normalizedStdout = $normalizedStdout -replace '\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)', ''
-    $normalizedStdout = $normalizedStdout -replace '\x1B\[[0-9;?]*[ -/]*[@-~]', ''
-    $normalizedStdout = $normalizedStdout -replace '\x1B[@-_]', ''
+    $hashes = New-Object 'System.Collections.Generic.List[string]'
+    $storeIds = New-Object 'System.Collections.Generic.List[string]'
+    $foundIds = New-Object 'System.Collections.Generic.List[string]'
+    $versions = New-Object 'System.Collections.Generic.List[string]'
+    $publishers = New-Object 'System.Collections.Generic.List[string]'
+    $architectures = New-Object 'System.Collections.Generic.List[string]'
+    $silentSwitchesDetected = $false
+
     foreach ($line in ($normalizedStdout -split "[\r\n]+")) {
-        if ($line -match '^\s*(?:Installer Type|\u5B89\u88C5\u7A0B\u5E8F\u7C7B\u578B)\s*[:\uFF1A]\s*(.+?)\s*$') {
-            $type = $Matches[1].Trim().ToLowerInvariant()
-            if (-not [string]::IsNullOrWhiteSpace($type) -and -not $types.Contains($type)) {
-                $types.Add($type)
+        if ($line -match '^\s*(?:Found|\u5DF2\u627E\u5230|\u627E\u5230)\s+(?<name>.+?)\s+\[(?<id>[^\[\]]+)\]\s*$') {
+            $found = $Matches['id'].Trim()
+            if (-not [string]::IsNullOrWhiteSpace($found) -and -not $foundIds.Contains($found)) { $foundIds.Add($found) }
+            continue
+        }
+        if ($line -match '^\s*(?:Version|\u7248\u672C)\s*[:\uFF1A]\s*(?<value>.*?)\s*$') {
+            $value = $Matches['value'].Trim()
+            if (-not [string]::IsNullOrWhiteSpace($value) -and -not $versions.Contains($value)) { $versions.Add($value) }
+            continue
+        }
+        if ($line -match '^\s*(?:Publisher|\u53D1\u5E03\u8005)\s*[:\uFF1A]\s*(?<value>.*?)\s*$') {
+            $value = $Matches['value'].Trim()
+            if (-not [string]::IsNullOrWhiteSpace($value) -and -not $publishers.Contains($value)) { $publishers.Add($value) }
+            continue
+        }
+        if ($line -match '^\s*(?:Installer Type|\u5B89\u88C5\u7A0B\u5E8F\u7C7B\u578B)\s*[:\uFF1A]\s*(?<value>.+?)\s*$') {
+            $type = $Matches['value'].Trim().ToLowerInvariant()
+            if (-not [string]::IsNullOrWhiteSpace($type) -and -not $types.Contains($type)) { $types.Add($type) }
+            continue
+        }
+        if ($line -match '^\s*Installer\s+SHA256\s*[:\uFF1A]\s*(?<value>.+?)\s*$') {
+            $hashText = ($Matches['value'] -replace '\s+', '').ToLowerInvariant()
+            if (-not [string]::IsNullOrWhiteSpace($hashText) -and -not $hashes.Contains($hashText)) { $hashes.Add($hashText) }
+            continue
+        }
+        if ($line -match '^\s*Store\s+Product\s+Id\s*[:\uFF1A]\s*(?<value>.+?)\s*$') {
+            $storeId = $Matches['value'].Trim()
+            if (-not [string]::IsNullOrWhiteSpace($storeId) -and -not $storeIds.Contains($storeId)) { $storeIds.Add($storeId) }
+            continue
+        }
+        if ($line -match '^\s*(?:Architecture|\u67B6\u6784)\s*[:\uFF1A]\s*(?<value>.+?)\s*$') {
+            $archValue = $Matches['value'].Trim().ToLowerInvariant()
+            if (-not [string]::IsNullOrWhiteSpace($archValue) -and -not $architectures.Contains($archValue)) { $architectures.Add($archValue) }
+            continue
+        }
+        if ($line -match '^\s*(?:Installer\s+Switches|Silent\s+Switches?|Silent)\s*[:\uFF1A=]\s*(?<value>.+?)\s*$') {
+            $switchValue = $Matches['value'].Trim()
+            if (-not [string]::IsNullOrWhiteSpace($switchValue) -and $switchValue -notmatch '^(?i)(none|n/a|null|-)$') {
+                $silentSwitchesDetected = $true
+            }
+            continue
+        }
+    }
+
+    if (Test-SUWingetSourceAgreementRequired -Text $normalizedCombined) {
+        $agreementPublisher = ''
+        if ($publishers.Count -gt 0) { $agreementPublisher = $publishers[0] }
+        return (& $newResult $false $false @($types.ToArray()) $false 'agreement_required' $capture.ProcessId $true $false $false $agreementPublisher $false $false @($hashes.ToArray()) '' 'unknown')
+    }
+
+    $notApplicablePattern = '(?i)(No applicable (installer|update) found|No applicable installer|\u627E\u4E0D\u5230\u9002\u7528\u7684\u5B89\u88C5\u7A0B\u5E8F|\u627E\u4E0D\u5230\u53EF\u7528\u7684\u5B89\u88C5\u7A0B\u5E8F|\u6CA1\u6709\u9002\u7528\u4E8E\u6B64\u7535\u8111\u7684\u5B89\u88C5\u7A0B\u5E8F)'
+    $applicable = -not ($normalizedCombined -match $notApplicablePattern)
+    if (-not $applicable) {
+        $exit = $null
+        if ($null -ne $capture.PSObject.Properties['ExitCode']) { $exit = $capture.ExitCode }
+        $ok = ($exit -eq 0 -or $null -eq $exit -or [string]::IsNullOrWhiteSpace($combinedText) -or ($normalizedCombined -match $notApplicablePattern))
+        $notApplicablePublisher = ''
+        if ($publishers.Count -gt 0) { $notApplicablePublisher = $publishers[0] }
+        $notApplicableStoreId = ''
+        if ($storeIds.Count -gt 0) { $notApplicableStoreId = $storeIds[0] }
+        return (& $newResult $ok $false @($types.ToArray()) $false $null $capture.ProcessId $true $true $false $notApplicablePublisher $false $false @($hashes.ToArray()) $notApplicableStoreId 'not_applicable')
+    }
+
+    if (-not (Test-SUHostIsArm64)) {
+        $armCandidate = ($packageId -match '(?i)\.(arm64|aarch64|arm)$')
+        if (-not $armCandidate) {
+            foreach ($archValue in $architectures) {
+                if ($archValue -match '(?i)^(arm64|aarch64|arm)$') { $armCandidate = $true; break }
             }
         }
+        if ($armCandidate) {
+            $armPublisher = ''
+            if ($publishers.Count -gt 0) { $armPublisher = $publishers[0] }
+            $armStoreId = ''
+            if ($storeIds.Count -gt 0) { $armStoreId = $storeIds[0] }
+            return (& $newResult $false $true @($types.ToArray()) $false 'architecture_mismatch' $capture.ProcessId $true $true $false $armPublisher $false $false @($hashes.ToArray()) $armStoreId 'unknown')
+        }
     }
-    $applicable = -not ($capture.Combined -match '(?i)(No applicable installer found|\u627E\u4E0D\u5230\u9002\u7528\u7684\u5B89\u88C5\u7A0B\u5E8F|\u627E\u4E0D\u5230\u53EF\u7528\u7684\u5B89\u88C5\u7A0B\u5E8F|\u6CA1\u6709\u9002\u7528\u4E8E\u6B64\u7535\u8111\u7684\u5B89\u88C5\u7A0B\u5E8F)')
-    $allowed = @($Config.winget.allowedSilentInstallerTypes | ForEach-Object { ([string]$_).ToLowerInvariant() })
-    $silentSafe = $false
-    if ($applicable -and $types.Count -gt 0) {
+
+    $sourceIsMsstore = Test-SUIsMsstoreSource -Source $sourceText
+    $idVerified = $false
+    if ($foundIds.Count -gt 0) {
+        $allFoundMatch = $true
+        foreach ($foundId in $foundIds) {
+            if (-not $foundId.Equals($packageId, [StringComparison]::OrdinalIgnoreCase)) { $allFoundMatch = $false; break }
+        }
+        $idVerified = $allFoundMatch
+    }
+    if (-not $idVerified) {
+        return (& $newResult $false $true @($types.ToArray()) $false 'id_mismatch' $capture.ProcessId $true $false $false '' $false $false @($hashes.ToArray()) '' 'unknown')
+    }
+
+    $shownPublisher = if ($publishers.Count -gt 0) { $publishers[0] } else { '' }
+    $publisherVerified = -not [string]::IsNullOrWhiteSpace($shownPublisher)
+    if (-not $publisherVerified) {
+        return (& $newResult $false $true @($types.ToArray()) $false 'publisher_missing' $capture.ProcessId $true $true $false '' $false $false @($hashes.ToArray()) '' 'unknown')
+    }
+
+    $versionVerified = $false
+    if ($versions.Count -gt 0) {
+        $shownVersion = $versions[0]
+        if ([string]::IsNullOrWhiteSpace($packageVersion) -or $packageVersion.Equals('Unknown', [StringComparison]::OrdinalIgnoreCase)) {
+            $versionVerified = $true
+        }
+        elseif ($shownVersion.Equals($packageVersion, [StringComparison]::OrdinalIgnoreCase)) {
+            $versionVerified = $true
+        }
+        else {
+            $comparison = Compare-SUVersionText -Left $shownVersion -Right $packageVersion
+            if ($null -ne $comparison -and $comparison -eq 0) { $versionVerified = $true }
+        }
+        if (-not $versionVerified) {
+            return (& $newResult $false $true @($types.ToArray()) $false 'version_mismatch' $capture.ProcessId $true $true $false $shownPublisher $true $false @($hashes.ToArray()) '' 'unknown')
+        }
+    }
+    else {
+        $versionVerified = $false
+    }
+
+    $storeProductId = if ($storeIds.Count -gt 0) { $storeIds[0] } else { '' }
+    $storeIdVerified = $true
+    if ($storeIds.Count -gt 0) {
+        foreach ($storeId in $storeIds) {
+            if (-not $storeId.Equals($packageId, [StringComparison]::OrdinalIgnoreCase)) { $storeIdVerified = $false; break }
+        }
+    }
+    if (-not $storeIdVerified) {
+        return (& $newResult $false $true @($types.ToArray()) $false 'store_product_id_mismatch' $capture.ProcessId $true $true $versionVerified $shownPublisher $true $false @($hashes.ToArray()) $storeProductId 'unknown')
+    }
+
+    if ($sourceIsMsstore) {
+        $isStoreType = ($types -contains 'msstore') -or ($storeIds.Count -gt 0)
+        $signatureVerified = ($isStoreType -and $idVerified -and $storeIdVerified)
+        $silentSafe = $signatureVerified
+        $capability = if ($silentSafe) { 'store' } else { 'unknown' }
+        $errorText = if ($silentSafe) { $null } else { 'store_signature_unverified' }
+        return (& $newResult ([bool]($signatureVerified -and $silentSafe)) $true @($types.ToArray()) $silentSafe $errorText $capture.ProcessId $true $idVerified $versionVerified $shownPublisher $publisherVerified $signatureVerified @($hashes.ToArray()) $storeProductId $capability)
+    }
+
+    if ($types.Count -eq 0) {
+        return (& $newResult $false $true @() $false 'installer_type_missing' $capture.ProcessId $true $true $versionVerified $shownPublisher $publisherVerified $false @($hashes.ToArray()) $storeProductId 'unknown')
+    }
+
+    $hashValid = ($hashes.Count -gt 0)
+    $parsedHashes = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($hashText in $hashes) {
+        if ($hashText -match '^[0-9a-f]{64}$') { $parsedHashes.Add($hashText) } else { $hashValid = $false }
+    }
+    if (-not $hashValid -or $parsedHashes.Count -eq 0) {
+        return (& $newResult $false $true @($types.ToArray()) $false 'signature_unverified' $capture.ProcessId $true $true $versionVerified $shownPublisher $publisherVerified $false @($hashes.ToArray()) $storeProductId 'unknown')
+    }
+
+    $wingetConfig = Get-SUConfigPropertyValue -Object $Config -Name 'winget'
+    $allowedRaw = $null
+    if ($null -ne $wingetConfig -and $null -ne $wingetConfig.PSObject.Properties['allowedSilentInstallerTypes']) {
+        $allowedRaw = @($wingetConfig.allowedSilentInstallerTypes)
+    }
+    else {
+        $allowedRaw = @('msi', 'wix', 'burn', 'inno', 'nullsoft', 'nsis', 'msix', 'msixbundle', 'appx', 'portable')
+    }
+    $allowed = @($allowedRaw | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() })
+    $silentSafe = $true
+    $capability = 'manifest'
+    $capabilityEvidence = ''
+    $knownRecord = Get-SUKnownSilentCapabilityRecord -Source $sourceText -PackageId $packageId -Version $packageVersion -Publisher $shownPublisher -InstallerTypes @($types.ToArray()) -Hashes @($parsedHashes.ToArray())
+    if ($null -ne $knownRecord) {
         $silentSafe = $true
+        $capability = 'verified_record'
+        if ($null -ne $knownRecord.PSObject.Properties['Evidence']) { $capabilityEvidence = [string]$knownRecord.Evidence }
+    }
+    else {
         foreach ($type in $types) {
-            if ($type -eq 'null' -or $allowed -notcontains $type) {
+            if ([string]::IsNullOrWhiteSpace($type) -or $type -eq 'null' -or $type -eq 'unknown') {
                 $silentSafe = $false
+                $capability = 'unsupported'
                 break
             }
+            if ($allowed -contains $type) { continue }
+            if ($type -eq 'exe' -and $silentSwitchesDetected) { continue }
+            $silentSafe = $false
+            $capability = if ($type -eq 'exe') { 'unverified_exe' } else { 'unsupported' }
+            break
         }
     }
-    return [pscustomobject]@{
-        Ok             = ($capture.ExitCode -eq 0 -or -not $applicable)
-        Applicable     = $applicable
-        InstallerTypes = @($types.ToArray())
-        SilentSafe     = $silentSafe
-        Error          = if ($capture.ExitCode -eq 0) { $null } else { "exit:$($capture.ExitCode)" }
-        ProcessId      = $capture.ProcessId
+    $signatureVerified = ($hashValid -and $parsedHashes.Count -gt 0)
+    $result = & $newResult $true $true @($types.ToArray()) $silentSafe $null $capture.ProcessId $true $idVerified $versionVerified $shownPublisher $publisherVerified $signatureVerified @($parsedHashes.ToArray()) $storeProductId $capability
+    if (-not [string]::IsNullOrWhiteSpace($capabilityEvidence)) {
+        $result | Add-Member -NotePropertyName 'SilentEvidence' -NotePropertyValue $capabilityEvidence -Force
     }
+    return $result
 }
 
 function Test-SUExclusion {
@@ -567,30 +1418,43 @@ function Get-SUUpgradePlan {
 
     foreach ($package in @($discovery.Packages)) {
         $item = [pscustomobject]@{
-            Name           = $package.Name
-            Id             = $package.Id
-            Source         = $package.Source
-            Version        = $package.Version
-            Available      = $package.Available
-            Scope          = 'Unknown'
-            InstallerTypes = @()
-            SilentSafe     = $false
-            Eligible       = $false
-            Status         = 'skipped'
-            ReasonCode     = $null
-            Reason         = $null
+            Name               = $package.Name
+            Id                 = $package.Id
+            Source             = $package.Source
+            Version            = $package.Version
+            Available          = $package.Available
+            Scope              = 'Unknown'
+            InstallerTypes     = @()
+            SilentSafe         = $false
+            Publisher          = $null
+            SignatureVerified  = $false
+            Verified           = $false
+            RequiresElevation  = $false
+            ReasonDetail       = $null
+            SilentEvidence     = $null
+            Eligible           = $false
+            Status             = 'skipped'
+            ReasonCode         = $null
+            Reason             = $null
         }
 
         $filterReason = Test-SUPackageFilter -Config $Config -Id $item.Id -Name $item.Name -Source $item.Source
         if ($filterReason) {
             $item.ReasonCode = $filterReason
-            $item.Reason = Get-SUText "reason.$filterReason"
+            $item.Reason = Get-SUReasonTextSafe -Code $filterReason
             $all.Add($item)
             $skipped.Add($item)
             continue
         }
 
-        $item.Scope = Resolve-SUPackageScope -Package $item -ArpEntries $arp
+        $isMsstore = Test-SUIsMsstoreSource -Source ([string]$item.Source)
+        if ($isMsstore) {
+            $item.Scope = 'Unknown'
+        }
+        else {
+            $item.Scope = Resolve-SUPackageScope -Package $item -ArpEntries $arp
+        }
+
         $onlyUserScopeValue = Get-SUConfigPropertyValue -Object $Config.winget -Name 'onlyUserScope' -Default $true
         $skipUnknownScopeValue = Get-SUConfigPropertyValue -Object $Config.winget -Name 'skipUnknownScope' -Default $true
         $skipUnsafeInstallerValue = Get-SUConfigPropertyValue -Object $Config.winget -Name 'skipUnsafeInstaller' -Default $true
@@ -598,45 +1462,85 @@ function Get-SUUpgradePlan {
         $skipUnknownScope = if ($null -eq $skipUnknownScopeValue) { $true } else { [bool]$skipUnknownScopeValue }
         $skipUnsafeInstaller = if ($null -eq $skipUnsafeInstallerValue) { $true } else { [bool]$skipUnsafeInstallerValue }
         $elevationEnabled = Test-SUAdminModeEnabled -Config $Config
-        if ($onlyUserScope -and -not $elevationEnabled -and $item.Scope -ne 'User') {
-            if ($item.Scope -eq 'Machine') {
-                $item.ReasonCode = 'scope_machine'
-            }
-            else {
-                $item.ReasonCode = 'scope_unknown'
-            }
-            $item.Reason = Get-SUText "reason.$($item.ReasonCode)"
-            $all.Add($item)
-            $skipped.Add($item)
-            continue
-        }
 
-        if ($item.Scope -eq 'Unknown' -and $skipUnknownScope) {
-            $item.ReasonCode = 'scope_unknown'
-            $item.Reason = Get-SUText "reason.$($item.ReasonCode)"
-            $all.Add($item)
-            $skipped.Add($item)
-            continue
+        if (-not $isMsstore) {
+            if ($item.Scope -eq 'Machine' -and -not $elevationEnabled) {
+                $item.ReasonCode = 'scope_machine'
+                $item.Reason = Get-SUReasonTextSafe -Code $item.ReasonCode
+                $all.Add($item)
+                $skipped.Add($item)
+                continue
+            }
+            if ($item.Scope -eq 'Unknown') {
+                if ($skipUnknownScope -or ($onlyUserScope -and -not $elevationEnabled)) {
+                    $item.ReasonCode = 'scope_unknown'
+                    $item.Reason = Get-SUReasonTextSafe -Code $item.ReasonCode
+                    $all.Add($item)
+                    $skipped.Add($item)
+                    continue
+                }
+            }
         }
 
         $info = Get-SUWingetPackageInfo -Package $item -Config $Config
         $item.InstallerTypes = @($info.InstallerTypes)
         $item.SilentSafe = [bool]$info.SilentSafe
+        if ($null -ne $info.PSObject.Properties['Publisher']) { $item.Publisher = $info.Publisher }
+        if ($null -ne $info.PSObject.Properties['SignatureVerified']) { $item.SignatureVerified = [bool]$info.SignatureVerified }
+        if ($null -ne $info.PSObject.Properties['SilentEvidence'] -and -not [string]::IsNullOrWhiteSpace([string]$info.SilentEvidence)) { $item.SilentEvidence = [string]$info.SilentEvidence }
         if (-not $info.Ok -or -not $info.Applicable) {
             $item.ReasonCode = if (-not $info.Ok) { 'inspection_failed' } else { 'no_applicable_installer' }
-            $item.Reason = Get-SUText "reason.$($item.ReasonCode)"
-            $all.Add($item)
-            $skipped.Add($item)
-            continue
-        }
-        if ($skipUnsafeInstaller -and -not $info.SilentSafe) {
-            $item.ReasonCode = 'unsafe_interactive_installer'
-            $item.Reason = Get-SUText "reason.$($item.ReasonCode)"
+            $item.Reason = Get-SUReasonTextSafe -Code $item.ReasonCode
+            if ($null -ne $info.Error -and -not [string]::IsNullOrWhiteSpace([string]$info.Error)) { $item.ReasonDetail = [string]$info.Error }
             $all.Add($item)
             $skipped.Add($item)
             continue
         }
 
+        if (-not $isMsstore -and $item.Publisher -and -not [string]::IsNullOrWhiteSpace([string]$item.Publisher)) {
+            $publisherScope = ''
+            if ($item.Scope -eq 'User' -or $item.Scope -eq 'Machine') { $publisherScope = [string]$item.Scope }
+            $publisherVersion = ''
+            if ($null -ne $item.Version -and -not [string]::IsNullOrWhiteSpace([string]$item.Version) -and -not ([string]$item.Version).Trim().Equals('Unknown', [StringComparison]::OrdinalIgnoreCase)) {
+                $publisherVersion = ([string]$item.Version).Trim()
+            }
+            $matchedArp = @(Find-SUMatchingArpEntries -DisplayName ([string]$item.Name) -Version $publisherVersion -ArpEntries $arp -Publisher '' -Scope $publisherScope -ExactVersionOnly)
+            $arpPublishers = @($matchedArp | Where-Object {
+                $null -ne $_.PSObject.Properties['Publisher'] -and -not [string]::IsNullOrWhiteSpace((ConvertTo-SUOptionalText $_.Publisher))
+            } | ForEach-Object { ConvertTo-SUOptionalText $_.Publisher } | Select-Object -Unique)
+            if ($arpPublishers.Count -gt 0) {
+                $normalizedPublisher = ConvertTo-SUNormalizedPublisher -Publisher ([string]$item.Publisher)
+                $publisherMatched = $false
+                if (-not [string]::IsNullOrWhiteSpace($normalizedPublisher)) {
+                    foreach ($arpPublisher in $arpPublishers) {
+                        if ((ConvertTo-SUNormalizedPublisher -Publisher $arpPublisher).Equals($normalizedPublisher, [StringComparison]::OrdinalIgnoreCase)) {
+                            $publisherMatched = $true
+                            break
+                        }
+                    }
+                }
+                if (-not $publisherMatched) {
+                    $item.ReasonCode = 'inspection_failed'
+                    $item.Reason = Get-SUReasonTextSafe -Code $item.ReasonCode
+                    $item.ReasonDetail = 'publisher_mismatch'
+                    $all.Add($item)
+                    $skipped.Add($item)
+                    continue
+                }
+            }
+        }
+
+        if ($skipUnsafeInstaller -and -not $info.SilentSafe) {
+            $item.ReasonCode = 'unsafe_interactive_installer'
+            $item.Reason = Get-SUReasonTextSafe -Code $item.ReasonCode
+            if ($null -ne $info.PSObject.Properties['SilentCapability']) { $item.ReasonDetail = [string]$info.SilentCapability }
+            $all.Add($item)
+            $skipped.Add($item)
+            continue
+        }
+
+        $item.RequiresElevation = (-not $isMsstore -and $item.Scope -eq 'Machine')
+        $item.Verified = $true
         $item.Eligible = $true
         $item.Status = 'eligible'
         $all.Add($item)
@@ -658,18 +1562,31 @@ function Get-SUHighestVersionText {
     $best = $null
     $bestParsed = $null
     foreach ($text in @($Versions | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)) {
-        $parsed = $null
-        try { $parsed = [version]($text -replace '[^0-9\.].*$', '') } catch { }
+        $parsed = ConvertTo-SUVersionParts -Text $text
+        if ($null -eq $parsed) { continue }
+        $parts = @($parsed)
+        $isGreater = $false
         if ($null -eq $best) {
+            $isGreater = $true
+        }
+        elseif ($null -ne $bestParsed) {
+            $bestParts = @($bestParsed)
+            $count = [Math]::Max($parts.Count, $bestParts.Count)
+            for ($i = 0; $i -lt $count; $i++) {
+                $a = [long]0
+                $b = [long]0
+                if ($i -lt $parts.Count) { $a = [long]$parts[$i] }
+                if ($i -lt $bestParts.Count) { $b = [long]$bestParts[$i] }
+                if ($a -gt $b) { $isGreater = $true; break }
+                if ($a -lt $b) { break }
+                if ($i -eq ($count - 1) -and $a -eq $b) {
+                    if ([string]::CompareOrdinal($text, $best) -gt 0) { $isGreater = $true }
+                }
+            }
+        }
+        if ($isGreater) {
             $best = $text
             $bestParsed = $parsed
-        }
-        elseif ($null -ne $parsed -and ($null -eq $bestParsed -or $parsed -gt $bestParsed) -and $parsed -ne $bestParsed) {
-            $best = $text
-            $bestParsed = $parsed
-        }
-        elseif ($null -ne $parsed -and $null -ne $bestParsed -and $parsed -eq $bestParsed -and [string]::CompareOrdinal($text, $best) -gt 0) {
-            $best = $text
         }
     }
     return $best
@@ -680,12 +1597,15 @@ function Get-SUInstalledVersionForScope {
         [Parameter(Mandatory = $true)][string]$DisplayName,
         [ValidateSet('User', 'Machine')][string]$Scope = 'User'
     )
-    $entries = @(Get-SUArpEntries -Scopes @($Scope) | Where-Object {
-        $_.DisplayName.Equals($DisplayName.Trim(), [StringComparison]::OrdinalIgnoreCase) -and
-        -not [string]::IsNullOrWhiteSpace($_.DisplayVersion)
+    $entries = @(Get-SUArpEntries -Scopes @($Scope))
+    $matched = @(Find-SUMatchingArpEntries -DisplayName $DisplayName -Version '' -ArpEntries $entries -Publisher '')
+    $versions = @($matched | Where-Object {
+        $null -ne $_.PSObject.Properties['DisplayVersion'] -and -not [string]::IsNullOrWhiteSpace((ConvertTo-SUOptionalText $_.DisplayVersion))
+    } | ForEach-Object { ConvertTo-SUOptionalText $_.DisplayVersion } | Where-Object {
+        $_.ToLowerInvariant() -ne 'unknown'
     })
-    if ($entries.Count -eq 0) { return $null }
-    return (Get-SUHighestVersionText -Versions @($entries | ForEach-Object { $_.DisplayVersion }))
+    if ($versions.Count -eq 0) { return $null }
+    return (Get-SUHighestVersionText -Versions $versions)
 }
 
 function Get-SUExitCodeHex {
@@ -702,7 +1622,8 @@ function Get-SUExitCodeHex {
 function Get-SUErrorSummary {
     param([AllowEmptyString()][string]$Text)
     if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
-    $lines = @($Text -split "`r?`n" | ForEach-Object { ($_ -replace '[\x00-\x1F]', '').Trim() } | Where-Object {
+    $lineSource = Remove-SUAnsiText -Text $Text
+    $lines = @($lineSource -split "`r?`n" | ForEach-Object { ($_ -replace '[\x00-\x1F]', '').Trim() } | Where-Object {
         $_ -and $_ -notmatch '^[\-\\|/ ]+$' -and $_ -notmatch '^\s*[\d\.]+ [KMGT]?B\s+'
     })
     if ($lines.Count -eq 0) { return '' }
@@ -716,10 +1637,12 @@ function Get-SUPackageUpdateScope {
         [Parameter(Mandatory = $true)][object]$Package,
         [Parameter(Mandatory = $true)][object]$Config
     )
-    if (-not (Test-SUAdminModeEnabled -Config $Config)) { return 'User' }
+    $sourceText = ''
+    if ($null -ne $Package.PSObject.Properties['Source'] -and $null -ne $Package.Source) { $sourceText = ConvertTo-SUOptionalText $Package.Source }
+    if (Test-SUIsMsstoreSource -Source $sourceText) { return 'Unknown' }
     $scope = ''
     if ($null -ne $Package.PSObject.Properties['Scope'] -and $null -ne $Package.Scope) {
-        $scope = ([string]$Package.Scope).Trim()
+        $scope = ConvertTo-SUOptionalText $Package.Scope
     }
     if ($scope.Equals('Machine', [StringComparison]::OrdinalIgnoreCase)) { return 'Machine' }
     if ($scope.Equals('User', [StringComparison]::OrdinalIgnoreCase)) { return 'User' }
@@ -731,18 +1654,103 @@ function Get-SUPackageUpdateArguments {
         [Parameter(Mandatory = $true)][object]$Package,
         [Parameter(Mandatory = $true)][object]$Config
     )
-    $arguments = @(
-        'upgrade', '--id', [string]$Package.Id, '--exact', '--version', [string]$Package.ToVersion,
-        '--source', [string]$Package.Source
-    )
-    $scope = Get-SUPackageUpdateScope -Package $Package -Config $Config
-    if ($scope -eq 'Machine') { $arguments += @('--scope', 'machine') }
-    elseif ($scope -eq 'User') { $arguments += @('--scope', 'user') }
-    $arguments += @(
-        '--silent', '--accept-package-agreements', '--accept-source-agreements',
-        '--disable-interactivity', '--output-locale', 'en-US'
-    )
+    $id = ''
+    if ($null -ne $Package.PSObject.Properties['Id'] -and $null -ne $Package.Id) { $id = ConvertTo-SUOptionalText $Package.Id }
+    $source = ''
+    if ($null -ne $Package.PSObject.Properties['Source'] -and $null -ne $Package.Source) { $source = ConvertTo-SUOptionalText $Package.Source }
+    if (-not (Test-SUPackageIdSafe -Id $id) -or -not (Test-SUSourceNameSafe -Source $source)) {
+        throw 'Package ID and source are required and must be safe.'
+    }
+    if (-not (Test-SUSourceConfigured -Config $Config -Source $source)) {
+        throw 'Package source is not enabled.'
+    }
+    $toVersion = ''
+    if ($null -ne $Package.PSObject.Properties['ToVersion'] -and $null -ne $Package.ToVersion) { $toVersion = ConvertTo-SUOptionalText $Package.ToVersion }
+    $arguments = @('upgrade', '--id', $id, '--exact')
+    if (-not [string]::IsNullOrWhiteSpace($toVersion) -and -not $toVersion.Equals('Unknown', [StringComparison]::OrdinalIgnoreCase)) {
+        $arguments += @('--version', $toVersion)
+    }
+    $arguments += @('--source', $source)
+    $isMsstore = Test-SUIsMsstoreSource -Source $source
+    if (-not $isMsstore) {
+        $scope = Get-SUPackageUpdateScope -Package $Package -Config $Config
+        if ($scope -eq 'User') {
+            $arguments += @('--scope', 'user')
+        }
+        elseif ($scope -eq 'Machine' -and (Test-SUAdminModeEnabled -Config $Config)) {
+            $arguments += @('--scope', 'machine')
+        }
+    }
+    $arguments += @('--silent', '--accept-package-agreements')
+    if (Test-SUIsWingetSource -Source $source) {
+        $arguments += '--accept-source-agreements'
+    }
+    $arguments += @('--disable-interactivity', '--output-locale', 'en-US')
     return $arguments
+}
+
+function Get-SUWingetListInstalledVersion {
+    param(
+        [Parameter(Mandatory = $true)][object]$Package,
+        [Parameter(Mandatory = $true)][object]$Config
+    )
+    try {
+        $winget = Get-SUWingetExecutable
+    }
+    catch {
+        return $null
+    }
+    $id = ''
+    if ($null -ne $Package.PSObject.Properties['Id'] -and $null -ne $Package.Id) { $id = ConvertTo-SUOptionalText $Package.Id }
+    if (-not (Test-SUPackageIdSafe -Id $id)) { return $null }
+    $source = ''
+    if ($null -ne $Package.PSObject.Properties['Source'] -and $null -ne $Package.Source) { $source = ConvertTo-SUOptionalText $Package.Source }
+    if (-not [string]::IsNullOrWhiteSpace($source) -and -not (Test-SUSourceNameSafe -Source $source)) { return $null }
+    if (-not [string]::IsNullOrWhiteSpace($source) -and -not (Test-SUSourceConfigured -Config $Config -Source $source)) { return $null }
+    $args = @('list', '--id', $id, '--exact')
+    if (-not [string]::IsNullOrWhiteSpace($source)) { $args += @('--source', $source) }
+    if (Test-SUIsWingetSource -Source $source) { $args += '--accept-source-agreements' }
+    $args += @('--disable-interactivity', '--output-locale', 'en-US')
+    $timeoutSeconds = [int](Get-SUConfigPropertyValue -Object (Get-SUConfigPropertyValue -Object $Config -Name 'winget') -Name 'discoveryTimeoutSeconds' -Default 180)
+    if ($timeoutSeconds -lt 1) { $timeoutSeconds = 180 }
+    $capture = $null
+    try {
+        $capture = Invoke-SUProcessCapture -FilePath $winget -Arguments $args -TimeoutSeconds $timeoutSeconds
+    }
+    catch {
+        return $null
+    }
+    if ($null -eq $capture) { return $null }
+    if ($null -ne $capture.PSObject.Properties['TimedOut'] -and [bool]$capture.TimedOut) { return $null }
+    $stdoutText = ''
+    if ($null -ne $capture.PSObject.Properties['StdOut'] -and $null -ne $capture.StdOut) { $stdoutText = [string]$capture.StdOut }
+    $normalized = Remove-SUAnsiText -Text $stdoutText
+    $versions = @()
+    foreach ($line in ($normalized -split "[\r\n]+")) {
+        $trimmedLine = $line.Trim()
+        if ([string]::IsNullOrWhiteSpace($trimmedLine)) { continue }
+        if ($trimmedLine -match '^[\-\u2500\u2501=_|+\s]{3,}$') { continue }
+        if ($trimmedLine -match '^(?i)(?:Name|\u540D\u79F0|\u540D\u7A31)\s+(?:Id|ID)\s+(?:Version|\u7248\u672C)') { continue }
+        $cleanLine = $trimmedLine -replace '[\x00-\x1F\x7F]', ''
+        $tokens = @($cleanLine -split '\s+' | Where-Object { $_ -ne '' })
+        if ($tokens.Count -lt 3) { continue }
+        $idIndex = -1
+        for ($i = $tokens.Count - 1; $i -ge 1; $i--) {
+            if ($tokens[$i].Equals($id, [StringComparison]::OrdinalIgnoreCase)) {
+                $idIndex = $i
+                break
+            }
+        }
+        if ($idIndex -lt 1) { continue }
+        if (($idIndex + 1) -ge $tokens.Count) { continue }
+        $versionText = $tokens[$idIndex + 1].Trim()
+        if ([string]::IsNullOrWhiteSpace($versionText)) { continue }
+        if ($versionText -match '(?i)^(unknown|n/?a|none|-|\u2014|\u672A\u77E5|\u672A\u77E5\u7248\u672C)$') { continue }
+        if ($versionText -notmatch '\d') { continue }
+        $versions += $versionText
+    }
+    if ($versions.Count -eq 0) { return $null }
+    return (Get-SUHighestVersionText -Versions $versions)
 }
 
 function Get-SUInstalledVersionForPackage {
@@ -750,23 +1758,74 @@ function Get-SUInstalledVersionForPackage {
         [Parameter(Mandatory = $true)][object]$Package,
         [Parameter(Mandatory = $true)][object]$Config
     )
-    if (-not (Test-SUAdminModeEnabled -Config $Config)) {
-        return (Get-SUInstalledVersionForScope -DisplayName ([string]$Package.Name) -Scope 'User')
-    }
+    $sourceText = ''
+    if ($null -ne $Package.PSObject.Properties['Source'] -and $null -ne $Package.Source) { $sourceText = ConvertTo-SUOptionalText $Package.Source }
+    $isMsstore = Test-SUIsMsstoreSource -Source $sourceText
+    $adminMode = Test-SUAdminModeEnabled -Config $Config
     $scope = Get-SUPackageUpdateScope -Package $Package -Config $Config
-    if ($scope -eq 'Machine') {
-        return (Get-SUInstalledVersionForScope -DisplayName ([string]$Package.Name) -Scope 'Machine')
+    $scopesToCheck = @()
+    if ($isMsstore) {
+        $scopesToCheck = @('User', 'Machine')
     }
-    if ($scope -eq 'User') {
-        return (Get-SUInstalledVersionForScope -DisplayName ([string]$Package.Name) -Scope 'User')
+    elseif (-not $adminMode) {
+        $scopesToCheck = @('User')
     }
+    elseif ($scope -eq 'Machine') {
+        $scopesToCheck = @('Machine')
+    }
+    elseif ($scope -eq 'User') {
+        $scopesToCheck = @('User')
+    }
+    else {
+        $scopesToCheck = @('User', 'Machine')
+    }
+    $displayName = ''
+    if ($null -ne $Package.PSObject.Properties['Name'] -and $null -ne $Package.Name) { $displayName = ConvertTo-SUOptionalText $Package.Name }
     $versions = New-Object 'System.Collections.Generic.List[string]'
-    $userVersion = Get-SUInstalledVersionForScope -DisplayName ([string]$Package.Name) -Scope 'User'
-    if (-not [string]::IsNullOrWhiteSpace($userVersion)) { $versions.Add([string]$userVersion) }
-    $machineVersion = Get-SUInstalledVersionForScope -DisplayName ([string]$Package.Name) -Scope 'Machine'
-    if (-not [string]::IsNullOrWhiteSpace($machineVersion)) { $versions.Add([string]$machineVersion) }
-    if ($versions.Count -eq 0) { return $null }
-    return (Get-SUHighestVersionText -Versions $versions.ToArray())
+    foreach ($checkScope in $scopesToCheck) {
+        $scopeVersion = Get-SUInstalledVersionForScope -DisplayName $displayName -Scope $checkScope
+        if (-not [string]::IsNullOrWhiteSpace($scopeVersion)) { $versions.Add([string]$scopeVersion) }
+    }
+    $arpVersion = $null
+    if ($versions.Count -gt 0) {
+        $arpVersion = Get-SUHighestVersionText -Versions $versions.ToArray()
+    }
+    $fromVersion = ''
+    if ($null -ne $Package.PSObject.Properties['FromVersion'] -and $null -ne $Package.FromVersion) { $fromVersion = ConvertTo-SUOptionalText $Package.FromVersion }
+    $needsListQuery = $false
+    if ($isMsstore) {
+        $needsListQuery = $true
+    }
+    elseif ([string]::IsNullOrWhiteSpace($arpVersion)) {
+        $needsListQuery = $true
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($fromVersion)) {
+        $comparison = Compare-SUVersionText -Left $arpVersion -Right $fromVersion
+        if (($null -ne $comparison -and $comparison -eq 0) -or $arpVersion.Equals($fromVersion, [StringComparison]::OrdinalIgnoreCase)) {
+            $needsListQuery = $true
+        }
+    }
+    if ($needsListQuery) {
+        $listVersion = Get-SUWingetListInstalledVersion -Package $Package -Config $Config
+        if (-not [string]::IsNullOrWhiteSpace($listVersion)) {
+            if ([string]::IsNullOrWhiteSpace($arpVersion)) {
+                $arpVersion = $listVersion
+            }
+            elseif ($isMsstore) {
+                $arpVersion = $listVersion
+            }
+            else {
+                $comparison = Compare-SUVersionText -Left $listVersion -Right $arpVersion
+                if ($null -ne $comparison -and $comparison -ge 0) {
+                    if ($comparison -gt 0 -or -not $listVersion.Equals($fromVersion, [StringComparison]::OrdinalIgnoreCase)) {
+                        $arpVersion = $listVersion
+                    }
+                }
+            }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($arpVersion)) { return $null }
+    return $arpVersion
 }
 
 function Start-SUWingetProcess {
@@ -780,6 +1839,41 @@ function Start-SUWingetProcess {
         -RedirectStandardOutput $RedirectStandardOutput -RedirectStandardError $RedirectStandardError -ErrorAction Stop)
 }
 
+function New-SUFailedPackageUpdateResult {
+    param(
+        [object]$Package,
+        [string]$ErrorCode,
+        [AllowEmptyString()][string]$ErrorText,
+        [string]$StartedAtUtc,
+        [object]$Watch
+    )
+    $fromVersion = ''
+    if ($null -ne $Package -and $null -ne $Package.PSObject.Properties['FromVersion'] -and $null -ne $Package.FromVersion) {
+        $fromVersion = ConvertTo-SUOptionalText $Package.FromVersion
+    }
+    $duration = 0.0
+    if ($null -ne $Watch) { $duration = [math]::Round($Watch.Elapsed.TotalSeconds, 1) }
+    return [pscustomobject]@{
+        Status              = 'failed'
+        ExitCode            = $null
+        ExitCodeHex         = $null
+        ErrorCode           = $ErrorCode
+        ErrorText           = $ErrorText
+        FromVersion         = $fromVersion
+        AfterVersion        = $null
+        StartedAtUtc        = $StartedAtUtc
+        EndedAtUtc          = Get-SUNowUtcString
+        DurationSeconds     = $duration
+        TimedOut            = $false
+        LeavingProcess      = $false
+        ProcessId           = $null
+        UserInterrupted     = $false
+        InterruptReason     = $null
+        SafeCancelRequested = $false
+        Verification        = 'none'
+    }
+}
+
 function Invoke-SUPackageUpdate {
     param(
         [Parameter(Mandatory = $true)][object]$Package,
@@ -788,14 +1882,43 @@ function Invoke-SUPackageUpdate {
     )
 
     Initialize-SUDirectories
+    $startedAt = Get-SUNowUtcString
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+
+    $packageId = ''
+    if ($null -ne $Package.PSObject.Properties['Id'] -and $null -ne $Package.Id) { $packageId = ConvertTo-SUOptionalText $Package.Id }
+    $packageName = ''
+    if ($null -ne $Package.PSObject.Properties['Name'] -and $null -ne $Package.Name) { $packageName = ConvertTo-SUOptionalText $Package.Name }
+    $packageSource = ''
+    if ($null -ne $Package.PSObject.Properties['Source'] -and $null -ne $Package.Source) { $packageSource = ConvertTo-SUOptionalText $Package.Source }
+    if ([string]::IsNullOrWhiteSpace($packageId) -or [string]::IsNullOrWhiteSpace($packageSource)) {
+        return (New-SUFailedPackageUpdateResult -Package $Package -ErrorCode 'inspection_failed' -ErrorText 'Package ID and source are required.' -StartedAtUtc $startedAt -Watch $watch)
+    }
+
+    $filterReason = Test-SUPackageFilter -Config $Config -Id $packageId -Name $packageName -Source $packageSource
+    if ($filterReason) {
+        return (New-SUFailedPackageUpdateResult -Package $Package -ErrorCode $filterReason -ErrorText (Get-SUReasonTextSafe -Code $filterReason) -StartedAtUtc $startedAt -Watch $watch)
+    }
+
+    $isMsstore = Test-SUIsMsstoreSource -Source $packageSource
+    if (-not $isMsstore) {
+        $scope = Get-SUPackageUpdateScope -Package $Package -Config $Config
+        if ($scope -eq 'Machine' -and -not (Test-SUAdminModeEnabled -Config $Config)) {
+            return (New-SUFailedPackageUpdateResult -Package $Package -ErrorCode 'scope_machine' -ErrorText (Get-SUReasonTextSafe -Code 'scope_machine') -StartedAtUtc $startedAt -Watch $watch)
+        }
+    }
+
     $winget = Get-SUWingetExecutable
-    $args = @(Get-SUPackageUpdateArguments -Package $Package -Config $Config)
+    try {
+        $args = @(Get-SUPackageUpdateArguments -Package $Package -Config $Config)
+    }
+    catch {
+        return (New-SUFailedPackageUpdateResult -Package $Package -ErrorCode 'winget_failed' -ErrorText (Get-SUErrorSummary -Text ([string]$_.Exception.Message)) -StartedAtUtc $startedAt -Watch $watch)
+    }
     $id = [Guid]::NewGuid().ToString('N')
     $stdoutPath = Join-Path (Get-SUPath 'temp') "winget-$id.out"
     $stderrPath = Join-Path (Get-SUPath 'temp') "winget-$id.err"
     $argumentString = ConvertTo-SUArgumentString -Arguments $args
-    $startedAt = Get-SUNowUtcString
-    $watch = [Diagnostics.Stopwatch]::StartNew()
     $process = $null
     try {
         $process = Start-SUWingetProcess -FilePath $winget -ArgumentList $argumentString `
@@ -803,26 +1926,8 @@ function Invoke-SUPackageUpdate {
         try { [void]$process.Handle } catch { }
     }
     catch {
-        $endedAt = Get-SUNowUtcString
         Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
-        return [pscustomobject]@{
-            Status              = 'failed'
-            ExitCode            = $null
-            ExitCodeHex         = $null
-            ErrorCode           = 'winget_failed'
-            ErrorText           = Get-SUErrorSummary -Text ([string]$_.Exception.Message)
-            FromVersion         = [string]$Package.FromVersion
-            AfterVersion        = $null
-            StartedAtUtc        = $startedAt
-            EndedAtUtc          = $endedAt
-            DurationSeconds     = [math]::Round($watch.Elapsed.TotalSeconds, 1)
-            TimedOut            = $false
-            LeavingProcess      = $false
-            ProcessId           = $null
-            UserInterrupted     = $false
-            InterruptReason     = $null
-            SafeCancelRequested = $false
-        }
+        return (New-SUFailedPackageUpdateResult -Package $Package -ErrorCode 'winget_failed' -ErrorText (Get-SUErrorSummary -Text ([string]$_.Exception.Message)) -StartedAtUtc $startedAt -Watch $watch)
     }
     $pollMs = [math]::Max(100, [int]$Config.interruption.pollIntervalMilliseconds)
     $timeoutSeconds = [double]$Config.winget.packageTimeoutMinutes * 60.0
@@ -902,35 +2007,89 @@ function Invoke-SUPackageUpdate {
 
     $status = 'failed'
     $errorCode = $null
+    $verification = 'none'
+    $fromVersion = ''
+    if ($null -ne $Package.PSObject.Properties['FromVersion'] -and $null -ne $Package.FromVersion) { $fromVersion = ConvertTo-SUOptionalText $Package.FromVersion }
+    $toVersion = ''
+    if ($null -ne $Package.PSObject.Properties['ToVersion'] -and $null -ne $Package.ToVersion) { $toVersion = ConvertTo-SUOptionalText $Package.ToVersion }
+    $afterText = if ($null -ne $afterVersion) { ConvertTo-SUOptionalText $afterVersion } else { '' }
+    $normalizedCombined = Remove-SUAnsiText -Text ([string]$combined)
+
     if ($timedOut) {
         $errorCode = 'package_timeout'
     }
     elseif ($exitCode -eq 0) {
-        if (-not [string]::IsNullOrWhiteSpace($afterVersion) -and
-            $afterVersion.Equals([string]$Package.FromVersion, [StringComparison]::OrdinalIgnoreCase) -and
-            -not ([string]$Package.FromVersion).Equals([string]$Package.ToVersion, [StringComparison]::OrdinalIgnoreCase)) {
-            $errorCode = 'version_not_changed'
-        }
-        elseif ($combined -match '(?i)No applicable (update|installer) found') {
+        if ($normalizedCombined -match '(?i)No applicable (update|installer) found') {
             $errorCode = 'no_applicable_update'
         }
         else {
-            $status = 'success'
+            $fromIsUnknown = ([string]::IsNullOrWhiteSpace($fromVersion) -or $fromVersion.Equals('Unknown', [StringComparison]::OrdinalIgnoreCase))
+            $toIsUnknown = ([string]::IsNullOrWhiteSpace($toVersion) -or $toVersion.Equals('Unknown', [StringComparison]::OrdinalIgnoreCase))
+            $fromDiffersTo = $false
+            if (-not $fromIsUnknown -and -not $toIsUnknown) {
+                $ftComparison = Compare-SUVersionText -Left $fromVersion -Right $toVersion
+                if ($null -ne $ftComparison) { $fromDiffersTo = ($ftComparison -ne 0) }
+                else { $fromDiffersTo = -not $fromVersion.Equals($toVersion, [StringComparison]::OrdinalIgnoreCase) }
+            }
+            elseif ((-not $fromIsUnknown) -or (-not $toIsUnknown)) {
+                $fromDiffersTo = $true
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace($afterText)) {
+                $unchanged = $false
+                if (-not $fromIsUnknown -and $fromDiffersTo) {
+                    $afComparison = Compare-SUVersionText -Left $afterText -Right $fromVersion
+                    if ($null -ne $afComparison) { $unchanged = ($afComparison -eq 0) }
+                    else { $unchanged = $afterText.Equals($fromVersion, [StringComparison]::OrdinalIgnoreCase) }
+                }
+                if ($unchanged) {
+                    $errorCode = 'version_not_changed'
+                }
+                else {
+                    if (-not $toIsUnknown) {
+                        $atComparison = Compare-SUVersionText -Left $afterText -Right $toVersion
+                        if ($null -ne $atComparison -and $atComparison -lt 0) {
+                            $afComparison = Compare-SUVersionText -Left $afterText -Right $fromVersion
+                            if (-not $fromIsUnknown -and $null -ne $afComparison -and $afComparison -le 0) {
+                                $errorCode = 'version_not_changed'
+                            }
+                            else {
+                                $errorCode = 'version_mismatch'
+                            }
+                        }
+                    }
+                    if ($null -eq $errorCode) {
+                        $status = 'success'
+                        $verification = 'arp'
+                    }
+                }
+            }
+            else {
+                $explicitSuccess = ($normalizedCombined -match '(?i)(Successfully installed|successfully upgraded|installed successfully|\u6210\u529F\u5B89\u88C5|\u5DF2\u6210\u529F)')
+                if ($explicitSuccess) {
+                    $status = 'success'
+                    $verification = 'winget_output'
+                }
+                else {
+                    $errorCode = 'version_unverified'
+                }
+            }
         }
     }
     else {
         $errorCode = 'winget_failed'
     }
 
-    $processId = $process.Id
-    $process.Dispose()
+    $processId = $null
+    try { $processId = $process.Id } catch { }
+    try { $process.Dispose() } catch { }
     return [pscustomobject]@{
         Status              = $status
         ExitCode            = $exitCode
         ExitCodeHex         = if ($null -ne $exitCode) { Get-SUExitCodeHex -ExitCode $exitCode } else { $null }
         ErrorCode           = $errorCode
         ErrorText           = if ($status -eq 'success') { '' } else { Get-SUErrorSummary -Text $combined }
-        FromVersion         = [string]$Package.FromVersion
+        FromVersion         = $fromVersion
         AfterVersion        = $afterVersion
         StartedAtUtc        = $startedAt
         EndedAtUtc          = $endedAt
@@ -941,5 +2100,6 @@ function Invoke-SUPackageUpdate {
         UserInterrupted     = $interrupted
         InterruptReason     = $interruptReason
         SafeCancelRequested = $safeCancelRequested
+        Verification        = $verification
     }
 }

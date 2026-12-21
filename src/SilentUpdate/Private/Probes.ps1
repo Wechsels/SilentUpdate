@@ -83,18 +83,39 @@ function Get-SUAvailableMemoryMB {
 }
 
 function Read-SUResourceCounterSample {
-    $cpu = Get-CimInstance -ClassName 'Win32_PerfRawData_PerfOS_Processor' -Filter "Name='_Total'" -ErrorAction Stop
-    $disks = @(Get-CimInstance -ClassName 'Win32_PerfRawData_PerfDisk_PhysicalDisk' -ErrorAction Stop |
-        Where-Object { $_.Name -ne '_Total' })
+    param(
+        [switch]$ReadCpu,
+        [switch]$ReadDisk
+    )
+    if (-not $ReadCpu -and -not $ReadDisk) {
+        $ReadCpu = $true
+        $ReadDisk = $true
+    }
+    $cpuIdleTicks = 0.0
+    $cpuTimestamp = 0.0
+    if ($ReadCpu) {
+        $cpu = Get-CimInstance -ClassName 'Win32_PerfRawData_PerfOS_Processor' -Filter "Name='_Total'" -ErrorAction Stop
+        if ($null -eq $cpu) { throw 'CPU performance counters are unavailable.' }
+        $cpuIdleTicks = [double]$cpu.PercentProcessorTime
+        $cpuTimestamp = [double]$cpu.Timestamp_Sys100NS
+    }
     $diskMap = @{}
-    foreach ($disk in $disks) {
-        $diskMap[$disk.Name] = [double]$disk.PercentDiskTime
+    $diskTimestamp = $null
+    if ($ReadDisk) {
+        $disks = @(Get-CimInstance -ClassName 'Win32_PerfRawData_PerfDisk_PhysicalDisk' -ErrorAction Stop |
+            Where-Object { $_.Name -ne '_Total' })
+        foreach ($disk in $disks) {
+            $diskMap[$disk.Name] = [double]$disk.PercentDiskTime
+        }
+        if ($disks.Count -gt 0) {
+            $diskTimestamp = [double]$disks[0].Timestamp_Sys100NS
+        }
     }
     return [pscustomobject]@{
-        CpuIdleTicks = [double]$cpu.PercentProcessorTime
-        CpuTimestamp = [double]$cpu.Timestamp_Sys100NS
-        DiskMap      = $diskMap
-        DiskTimestamp = if ($disks.Count -gt 0) { [double]$disks[0].Timestamp_Sys100NS } else { [double]$cpu.Timestamp_Sys100NS }
+        CpuIdleTicks  = $cpuIdleTicks
+        CpuTimestamp  = $cpuTimestamp
+        DiskMap       = $diskMap
+        DiskTimestamp = $diskTimestamp
     }
 }
 
@@ -105,16 +126,30 @@ function Get-SUResourceAverages {
     $diskConfig = $Config.safety.disk
     $cpuSamples = New-Object 'System.Collections.Generic.List[double]'
     $diskSamples = New-Object 'System.Collections.Generic.List[double]'
-    $cpuIntervals = if ([bool]$cpuConfig.enabled) { [int]$cpuConfig.sampleCount } else { 0 }
-    $diskIntervals = if ([bool]$diskConfig.enabled) { [int]$diskConfig.sampleCount } else { 0 }
+    $cpuEnabled = [bool]$cpuConfig.enabled
+    $diskEnabled = [bool]$diskConfig.enabled
+    $cpuIntervals = if ($cpuEnabled) { [int]$cpuConfig.sampleCount } else { 0 }
+    $diskIntervals = if ($diskEnabled) { [int]$diskConfig.sampleCount } else { 0 }
     $intervalCount = [math]::Max($cpuIntervals, $diskIntervals)
-    $intervalMs = [math]::Max([int]$cpuConfig.sampleIntervalMilliseconds, [int]$diskConfig.sampleIntervalMilliseconds)
+    if ($intervalCount -le 0) {
+        return [pscustomobject]@{
+            Ok            = $true
+            CpuAverage    = $null
+            CpuSamples    = @()
+            DiskAverage   = $null
+            DiskSamples   = @()
+            Error         = $null
+        }
+    }
+    $cpuIntervalMs = if ($cpuEnabled) { [int]$cpuConfig.sampleIntervalMilliseconds } else { 0 }
+    $diskIntervalMs = if ($diskEnabled) { [int]$diskConfig.sampleIntervalMilliseconds } else { 0 }
+    $intervalMs = [math]::Max($cpuIntervalMs, $diskIntervalMs)
 
     try {
-        $previous = Read-SUResourceCounterSample
+        $previous = Read-SUResourceCounterSample -ReadCpu:$cpuEnabled -ReadDisk:$diskEnabled
         for ($i = 1; $i -le $intervalCount; $i++) {
             Start-Sleep -Milliseconds $intervalMs
-            $current = Read-SUResourceCounterSample
+            $current = Read-SUResourceCounterSample -ReadCpu:$cpuEnabled -ReadDisk:$diskEnabled
 
             if ($i -le $cpuIntervals) {
                 $timeDelta = $current.CpuTimestamp - $previous.CpuTimestamp
@@ -126,7 +161,9 @@ function Get-SUResourceAverages {
                 }
             }
 
-            if ($i -le $diskIntervals) {
+            if ($i -le $diskIntervals -and
+                $null -ne $previous.DiskTimestamp -and $null -ne $current.DiskTimestamp -and
+                $current.DiskMap.Count -gt 0) {
                 $timeDelta = $current.DiskTimestamp - $previous.DiskTimestamp
                 if ($timeDelta -gt 0) {
                     $busyMax = 0.0
@@ -145,13 +182,13 @@ function Get-SUResourceAverages {
         }
 
         $cpuAverage = $null
-        if ([bool]$cpuConfig.enabled) {
+        if ($cpuEnabled) {
             if ($cpuSamples.Count -gt 0) {
                 $cpuAverage = ($cpuSamples | Measure-Object -Average).Average
             }
         }
         $diskAverage = $null
-        if ([bool]$diskConfig.enabled) {
+        if ($diskEnabled) {
             if ($diskSamples.Count -gt 0) {
                 $diskAverage = ($diskSamples | Measure-Object -Average).Average
             }

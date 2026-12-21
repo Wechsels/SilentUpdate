@@ -30,13 +30,23 @@ function Repair-SUStateShape {
     param([Parameter(Mandatory = $true)][object]$State)
     $defaults = Get-SUDefaultState
     $merged = Merge-SUObjectDefaults -Defaults $defaults -Actual $State
-    if ($null -eq $merged.queue) { $merged.queue = @() }
-    if ($null -eq $merged.lastSkipped) { $merged.lastSkipped = @() }
-    if ($null -eq $merged.lastPauseReasons) { $merged.lastPauseReasons = @() }
+    if ($null -eq $merged.monitor -or -not ($merged.monitor -is [pscustomobject])) {
+        $merged.monitor = $defaults.monitor
+    }
+    foreach ($name in @('queue', 'lastSkipped', 'lastPauseReasons')) {
+        $value = $merged.PSObject.Properties[$name].Value
+        if ($null -eq $value) {
+            $merged.$name = @()
+        }
+        elseif (-not ($value -is [array])) {
+            $merged.$name = @($value)
+        }
+    }
     return $merged
 }
 
 function Read-SUState {
+    param([switch]$Strict)
     $path = Get-SUPath 'state'
     if (-not (Test-Path -LiteralPath $path)) {
         return (Get-SUDefaultState)
@@ -45,19 +55,30 @@ function Read-SUState {
         return (Repair-SUStateShape -State (Read-SUJsonFile -Path $path))
     }
     catch {
+        if ($Strict) { throw }
         return (Get-SUDefaultState)
     }
 }
 
 function Write-SUState {
     param([Parameter(Mandatory = $true)][object]$State)
+    $State = Repair-SUStateShape -State $State
     $State.updatedAtUtc = Get-SUNowUtcString
     Write-SUJsonAtomic -Path (Get-SUPath 'state') -Object $State -Depth 14
 }
 
 function Initialize-SUStateFileIfMissing {
-    if (-not (Test-Path -LiteralPath (Get-SUPath 'state'))) {
-        Write-SUState -State (Get-SUDefaultState)
+    $path = Get-SUPath 'state'
+    if (Test-Path -LiteralPath $path) { return }
+    $lock = Enter-SUResourceLock -Kind 'State' -TimeoutMilliseconds 5000
+    if ($null -eq $lock) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $path)) {
+            Write-SUState -State (Get-SUDefaultState)
+        }
+    }
+    finally {
+        Exit-SUResourceLock -Lock $lock
     }
 }
 
@@ -122,11 +143,12 @@ function Update-SUState {
         throw 'Unable to acquire the SilentUpdate state lock.'
     }
     try {
-        $state = Read-SUState
+        $state = Read-SUState -Strict
         $updated = & $Mutate $state
         if ($null -ne $updated -and $updated -is [pscustomobject]) {
-            $state = Repair-SUStateShape -State $updated
+            $state = $updated
         }
+        $state = Repair-SUStateShape -State $state
         Write-SUState -State $state
         return $state
     }
@@ -179,6 +201,7 @@ function Clear-SUControlPause {
 }
 
 function Read-SUControl {
+    param([switch]$Strict)
     $path = Get-SUPath 'control'
     if (-not (Test-Path -LiteralPath $path)) {
         return (Get-SUDefaultControl)
@@ -187,6 +210,7 @@ function Read-SUControl {
         $control = Repair-SUControlShape -Control (Read-SUJsonFile -Path $path)
     }
     catch {
+        if ($Strict) { throw }
         return (Get-SUDefaultControl)
     }
     if (-not (Test-SUControlPauseExpired -Control $control)) {
@@ -198,11 +222,13 @@ function Read-SUControl {
         return (Clear-SUControlPause -Control $control)
     }
     try {
-        $fresh = $control
         try {
             $fresh = Repair-SUControlShape -Control (Read-SUJsonFile -Path $path)
         }
-        catch { }
+        catch {
+            if ($Strict) { throw }
+            return $control
+        }
         if (Test-SUControlPauseExpired -Control $fresh) {
             [void](Clear-SUControlPause -Control $fresh)
             Write-SUControl -Control $fresh
@@ -216,6 +242,7 @@ function Read-SUControl {
 
 function Write-SUControl {
     param([Parameter(Mandatory = $true)][object]$Control)
+    $Control = Repair-SUControlShape -Control $Control
     $Control.updatedAtUtc = Get-SUNowUtcString
     Write-SUJsonAtomic -Path (Get-SUPath 'control') -Object $Control -Depth 8
 }
@@ -228,11 +255,12 @@ function Update-SUControl {
         throw 'Unable to acquire the SilentUpdate control lock.'
     }
     try {
-        $control = Read-SUControl
+        $control = Read-SUControl -Strict
         $updated = & $Mutate $control
         if ($null -ne $updated -and $updated -is [pscustomobject]) {
-            $control = Repair-SUControlShape -Control $updated
+            $control = $updated
         }
+        $control = Repair-SUControlShape -Control $control
         Write-SUControl -Control $control
         return $control
     }
@@ -242,7 +270,16 @@ function Update-SUControl {
 }
 
 function Initialize-SUControlIfMissing {
-    if (-not (Test-Path -LiteralPath (Get-SUPath 'control'))) {
-        Write-SUControl -Control (Get-SUDefaultControl)
+    $path = Get-SUPath 'control'
+    if (Test-Path -LiteralPath $path) { return }
+    $lock = Enter-SUResourceLock -Kind 'Control' -TimeoutMilliseconds 5000
+    if ($null -eq $lock) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $path)) {
+            Write-SUControl -Control (Get-SUDefaultControl)
+        }
+    }
+    finally {
+        Exit-SUResourceLock -Lock $lock
     }
 }

@@ -18,11 +18,43 @@ namespace SilentUpdateTray
 
         public static Dictionary<string, object> ReadObject(string path)
         {
-            if (!File.Exists(path))
+            string text = null;
+            int missingAttempts = 0;
+            int ioAttempts = 0;
+            while (true)
             {
-                return new Dictionary<string, object>();
+                try
+                {
+                    using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+                    using (StreamReader reader = new StreamReader(stream, Encoding.UTF8, true))
+                    {
+                        text = reader.ReadToEnd();
+                    }
+                    break;
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    return new Dictionary<string, object>();
+                }
+                catch (FileNotFoundException)
+                {
+                    missingAttempts++;
+                    if (missingAttempts >= 6)
+                    {
+                        return new Dictionary<string, object>();
+                    }
+                    System.Threading.Thread.Sleep(10);
+                }
+                catch (IOException)
+                {
+                    ioAttempts++;
+                    if (ioAttempts >= 10)
+                    {
+                        throw;
+                    }
+                    System.Threading.Thread.Sleep(10);
+                }
             }
-            string text = File.ReadAllText(path, Encoding.UTF8);
             if (string.IsNullOrWhiteSpace(text))
             {
                 return new Dictionary<string, object>();

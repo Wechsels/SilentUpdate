@@ -60,6 +60,22 @@ function Invoke-Test {
     }
 }
 
+function Get-ChildPSModulePath {
+    param([string]$Current = $env:PSModulePath)
+    $segments = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($segment in @(([string]$Current) -split ';')) {
+        $trimmed = $segment.Trim()
+        if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
+        # Drop PowerShell 7 module roots so Windows PowerShell 5.1 children autoload their own modules.
+        if ($trimmed -match '(?i)(^|\\)(Documents\\PowerShell\\Modules|Program Files\\PowerShell\\Modules|PowerShell\\(7|[0-9]+)\\Modules)$') { continue }
+        if (-not $segments.Contains($trimmed)) { $segments.Add($trimmed) }
+    }
+    foreach ($required in @((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\Modules'), (Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules'))) {
+        if (-not $segments.Contains($required) -and (Test-Path -LiteralPath $required)) { $segments.Add($required) }
+    }
+    return ($segments.ToArray() -join ';')
+}
+
 function Invoke-IsolatedPowerShell {
     param(
         [Parameter(Mandatory = $true)][string]$ScriptPath,
@@ -73,8 +89,17 @@ function Invoke-IsolatedPowerShell {
     foreach ($argument in @($Arguments)) {
         $items.Add([string]$argument)
     }
-    $process = Start-Process -FilePath $ps -WindowStyle Hidden -PassThru -Wait -ArgumentList $items.ToArray()
-    return $process.ExitCode
+    $hadModulePath = Test-Path Env:\PSModulePath
+    $originalModulePath = $env:PSModulePath
+    try {
+        $env:PSModulePath = Get-ChildPSModulePath -Current $originalModulePath
+        $process = Start-Process -FilePath $ps -WindowStyle Hidden -PassThru -Wait -ArgumentList $items.ToArray()
+        return $process.ExitCode
+    }
+    finally {
+        if ($hadModulePath) { $env:PSModulePath = $originalModulePath }
+        else { Remove-Item Env:\PSModulePath -ErrorAction SilentlyContinue }
+    }
 }
 
 function New-BaselineSnapshot {
@@ -145,6 +170,7 @@ Invoke-Test 'Safety decisions cover CPU, memory, disk, battery, VASP, transfer, 
     Assert-True ($decision.Ok) 'Manual mode should ignore only the idle requirement when all other checks pass.'
 }
 
+if (-not $SkipLiveEnvironment) {
 Invoke-Test 'Live VASP process-name detection' {
     $root = New-TestRoot 'vasp-live'
     $tools = Join-Path $tempBase 'vasp-test-tools'
@@ -164,7 +190,6 @@ Invoke-Test 'Live VASP process-name detection' {
     }
 }
 
-if (-not $SkipLiveEnvironment) {
 Invoke-Test 'Live AC power and winget network probes' {
     $root = New-TestRoot 'live-probes'
     $config = Read-SUConfig
@@ -187,6 +212,7 @@ Invoke-Test 'Live winget discovery' {
 }
 }
 else {
+    Write-Host '[SKIP] Live VASP process-name detection (environment-dependent check skipped)'
     Write-Host '[SKIP] Live AC power and winget network probes (environment-dependent check skipped in CI)'
     Write-Host '[SKIP] Live winget discovery (environment-dependent check skipped in CI)'
 }
@@ -355,10 +381,19 @@ Invoke-Test 'Duplicate monitor entry is rejected by a cross-process named mutex'
     $release = Join-Path $tempBase 'lock-release.txt'
     $holder = Join-Path $PSScriptRoot 'LockHolder.ps1'
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $child = Start-Process -FilePath $ps -WindowStyle Hidden -PassThru -ArgumentList @(
-        '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$holder`"",
-        '-ModulePath', "`"$modulePath`"", '-RootPath', "`"$root`"", '-ReadyFile', "`"$ready`"", '-ReleaseFile', "`"$release`""
-    )
+    $hadModulePath = Test-Path Env:\PSModulePath
+    $originalModulePath = $env:PSModulePath
+    try {
+        $env:PSModulePath = Get-ChildPSModulePath -Current $originalModulePath
+        $child = Start-Process -FilePath $ps -WindowStyle Hidden -PassThru -ArgumentList @(
+            '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$holder`"",
+            '-ModulePath', "`"$modulePath`"", '-RootPath', "`"$root`"", '-ReadyFile', "`"$ready`"", '-ReleaseFile', "`"$release`""
+        )
+    }
+    finally {
+        if ($hadModulePath) { $env:PSModulePath = $originalModulePath }
+        else { Remove-Item Env:\PSModulePath -ErrorAction SilentlyContinue }
+    }
     try {
         $watch = [Diagnostics.Stopwatch]::StartNew()
         while (-not (Test-Path -LiteralPath $ready) -and $watch.Elapsed.TotalSeconds -lt 10) {
@@ -381,6 +416,7 @@ Invoke-Test 'Duplicate monitor entry is rejected by a cross-process named mutex'
     }
 }
 
+if (-not $SkipLiveEnvironment) {
 Invoke-Test 'Installation is idempotent and deployed uninstall removes task, shim and runtime' {
     $runtime = Join-Path $tempBase 'deploy-runtime'
     $bin = Join-Path $tempBase 'deploy-bin'
@@ -432,15 +468,24 @@ Invoke-Test 'Installation is idempotent and deployed uninstall removes task, shi
 
         $entry = Join-Path $runtime 'scripts\silentupdate.ps1'
         $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-        $statusProcess = Start-Process -FilePath $ps -WindowStyle Hidden -PassThru -Wait -ArgumentList @(
-            '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$entry`"", 'status'
-        )
-        Assert-True ($statusProcess.ExitCode -eq 0) "Deployed status command failed with $($statusProcess.ExitCode)."
+        $hadModulePath = Test-Path Env:\PSModulePath
+        $originalModulePath = $env:PSModulePath
+        try {
+            $env:PSModulePath = Get-ChildPSModulePath -Current $originalModulePath
+            $statusProcess = Start-Process -FilePath $ps -WindowStyle Hidden -PassThru -Wait -ArgumentList @(
+                '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$entry`"", 'status'
+            )
+            Assert-True ($statusProcess.ExitCode -eq 0) "Deployed status command failed with $($statusProcess.ExitCode)."
 
-        $uninstallProcess = Start-Process -FilePath $ps -WindowStyle Hidden -PassThru -Wait -ArgumentList @(
-            '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$entry`"", 'uninstall'
-        )
-        Assert-True ($uninstallProcess.ExitCode -eq 0) "Deployed uninstall failed with $($uninstallProcess.ExitCode)."
+            $uninstallProcess = Start-Process -FilePath $ps -WindowStyle Hidden -PassThru -Wait -ArgumentList @(
+                '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$entry`"", 'uninstall'
+            )
+            Assert-True ($uninstallProcess.ExitCode -eq 0) "Deployed uninstall failed with $($uninstallProcess.ExitCode)."
+        }
+        finally {
+            if ($hadModulePath) { $env:PSModulePath = $originalModulePath }
+            else { Remove-Item Env:\PSModulePath -ErrorAction SilentlyContinue }
+        }
         Assert-True ($null -eq (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)) 'Scheduled task remained after uninstall.'
         Assert-True (-not (Test-Path -LiteralPath $runtime)) 'Runtime directory remained after uninstall.'
         Assert-True (-not (Test-Path -LiteralPath $second.CommandPath)) 'CLI shim remained after uninstall.'
@@ -594,11 +639,26 @@ Invoke-Test 'Missing monitor task disable is idempotent and clears autostart' {
         Initialize-SUEnvironment -RootPath $projectRoot
     }
 }
+}
+else {
+    Write-Host '[SKIP] Scheduled task integration tests (isolated environment skips task creation, autostart registry and task-run checks)'
+}
 
-foreach ($suite in 'Policy','Cli','Winget','Upgrade','Validator') {
+foreach ($suite in 'Policy','Cli','Winget','WingetSources','ElevationPassThrough','Upgrade','Validator','IntegrationManual') {
     Invoke-Test "$suite regression tests" {
-        & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "Test-$suite.ps1")
-        Assert-True ($LASTEXITCODE -eq 0) "$suite suite failed with $LASTEXITCODE"
+        $hadModulePath = Test-Path Env:\PSModulePath
+        $originalModulePath = $env:PSModulePath
+        $suiteExitCode = 1
+        try {
+            $env:PSModulePath = Get-ChildPSModulePath -Current $originalModulePath
+            & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "Test-$suite.ps1")
+            $suiteExitCode = $LASTEXITCODE
+        }
+        finally {
+            if ($hadModulePath) { $env:PSModulePath = $originalModulePath }
+            else { Remove-Item Env:\PSModulePath -ErrorAction SilentlyContinue }
+        }
+        Assert-True ($suiteExitCode -eq 0) "$suite suite failed with $suiteExitCode"
     }
 }
 

@@ -1,4 +1,4 @@
-$script:SUDefaultConfigJson = @'
+﻿$script:SUDefaultConfigJson = @'
 {
   "schemaVersion": 1,
   "monitor": {
@@ -95,9 +95,7 @@ $script:SUDefaultConfigJson = @'
     "sources": [
       "winget"
     ],
-    "excludedSources": [
-      "msstore"
-    ],
+    "excludedSources": [],
     "discoveryTimeoutSeconds": 180,
     "packageTimeoutMinutes": 45,
     "onlyUserScope": true,

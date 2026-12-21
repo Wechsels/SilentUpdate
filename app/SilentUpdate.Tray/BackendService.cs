@@ -31,6 +31,17 @@ namespace SilentUpdateTray
         }
     }
 
+    internal sealed class MonitorTaskSnapshot
+    {
+        public bool Exists;
+        public bool Owned;
+        public bool Enabled;
+        public string RunLevel = "";
+        public string State = "";
+        public string UserId = "";
+        public string LogonType = "";
+    }
+
     internal static class IntegrityGuard
     {
         public const int MediumIntegrityRid = 8192;
@@ -68,6 +79,8 @@ namespace SilentUpdateTray
         internal static Func<bool, CliResult> TestElevationOverride;
         private readonly object runtimeLock = new object();
         private RuntimeInfo runtime;
+        private volatile bool needsAdminRepair;
+        private int repairInProgress;
 
         public BackendService()
         {
@@ -85,6 +98,371 @@ namespace SilentUpdateTray
         {
             RuntimeInfo info = Runtime;
             return IsElevationEnabledAt(info == null ? null : info.ConfigPath);
+        }
+
+        internal bool NeedsAdminRepair
+        {
+            get
+            {
+                RuntimeInfo info = LocateRuntime();
+                if (info == null) return false;
+                if (ElevationHelper.IsProcessElevated()) return false;
+                if (HasAdminRepairMarker(info.RootPath)) return true;
+                bool adminEnabled = IsElevationEnabledAt(info.ConfigPath);
+                if (!adminEnabled && !info.Exists) return false;
+                if (!IsRuntimeReady(info)) return adminEnabled;
+                if (!string.Equals(info.Version, AppEnvironment.AppVersion, StringComparison.OrdinalIgnoreCase)) return adminEnabled;
+                string metadataError;
+                if (!VerifyInstallMetadata(info, adminEnabled, out metadataError)) return true;
+                return needsAdminRepair;
+            }
+        }
+
+        internal CliResult RepairAdminBackend(Action<string> log)
+        {
+            if (!NeedsAdminRepair)
+            {
+                CliResult noRepair = new CliResult();
+                noRepair.ExitCode = 0;
+                noRepair.Output = "后台组件无需管理员修复。";
+                return noRepair;
+            }
+            if (Interlocked.CompareExchange(ref repairInProgress, 1, 0) != 0)
+            {
+                return Failure("管理员模式后台组件正在修复，请稍候。");
+            }
+            try
+            {
+                if (log == null) log = delegate(string message) { };
+                CliResult result = ApplyElevation(IsElevationEnabled(), log);
+                if (result == null || !result.Success)
+                {
+                    return result ?? Failure("管理员模式后台组件修复失败。");
+                }
+                RefreshRuntime();
+                if (!AppEnvironment.TestMode)
+                {
+                    TraySettings tray = TraySettings.Load();
+                    if (!EnsureBackend(tray.AutoStart, false, log))
+                    {
+                        return Failure("管理员授权已完成，但后台组件仍未就绪，请重试或查看日志。");
+                    }
+                }
+                else
+                {
+                    needsAdminRepair = false;
+                    RuntimeInfo info = LocateRuntime();
+                    if (info != null) ClearAdminRepairMarker(info.RootPath);
+                }
+                CliResult success = new CliResult();
+                success.ExitCode = 0;
+                success.Output = "管理员模式后台组件已修复。";
+                return success;
+            }
+            finally
+            {
+                Interlocked.Exchange(ref repairInProgress, 0);
+            }
+        }
+
+        private void ClearAdminRepairIfFilesHealthy()
+        {
+            RuntimeInfo info = LocateRuntime();
+            if (!IsRuntimeReady(info)) return;
+            if (!string.Equals(info.Version, AppEnvironment.AppVersion, StringComparison.OrdinalIgnoreCase)) return;
+            string metadataError;
+            if (!VerifyInstallMetadata(info, IsElevationEnabledAt(info.ConfigPath), out metadataError)) return;
+            needsAdminRepair = false;
+        }
+
+        internal static bool IsHighestRunLevel(string runLevel)
+        {
+            return string.Equals(runLevel, "Highest", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(runLevel, "HighestAvailable", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool IsExactMonitorTaskName(string taskName)
+        {
+            if (string.IsNullOrWhiteSpace(taskName)) return false;
+            if (!string.Equals(taskName, taskName.Trim(), StringComparison.Ordinal)) return false;
+            if (taskName.IndexOfAny(new char[] { '*', '?', '[', ']', '\\', '/' }) >= 0) return false;
+            foreach (char c in taskName)
+            {
+                if (char.IsControl(c)) return false;
+            }
+            return true;
+        }
+
+        internal static string AdminRepairMarkerPath(string runtimeRoot)
+        {
+            if (string.IsNullOrWhiteSpace(runtimeRoot)) return "";
+            return Path.Combine(runtimeRoot, "admin-repair-required.txt");
+        }
+
+        internal static bool HasAdminRepairMarker(string runtimeRoot)
+        {
+            try
+            {
+                string path = AdminRepairMarkerPath(runtimeRoot);
+                return path.Length > 0 && File.Exists(path);
+            }
+            catch { return false; }
+        }
+
+        internal static void WriteAdminRepairMarker(string runtimeRoot, string reason)
+        {
+            try
+            {
+                string path = AdminRepairMarkerPath(runtimeRoot);
+                if (path.Length == 0) return;
+                Directory.CreateDirectory(runtimeRoot);
+                File.WriteAllText(path, reason ?? "", new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        internal static void ClearAdminRepairMarker(string runtimeRoot)
+        {
+            try
+            {
+                string path = AdminRepairMarkerPath(runtimeRoot);
+                if (path.Length > 0 && File.Exists(path)) File.Delete(path);
+            }
+            catch { }
+        }
+
+        internal static bool TryReadOriginalAdminMetadata(RuntimeInfo info, out string runLevel, out bool elevated)
+        {
+            runLevel = null;
+            elevated = false;
+            try
+            {
+                if (info == null || string.IsNullOrEmpty(info.InstallJsonPath) || !File.Exists(info.InstallJsonPath)) return false;
+                Dictionary<string, object> metadata = JsonUtil.ReadObject(info.InstallJsonPath);
+                string value = JsonUtil.GetString(metadata, "runLevel", "");
+                if (string.IsNullOrEmpty(value)) return false;
+                runLevel = value;
+                elevated = JsonUtil.GetBool(metadata, "elevated", IsHighestRunLevel(value));
+                return true;
+            }
+            catch { return false; }
+        }
+
+        internal static void RestoreOriginalAdminMetadata(RuntimeInfo info, string runLevel, bool elevated, out string error)
+        {
+            error = null;
+            try
+            {
+                if (info == null || string.IsNullOrEmpty(info.InstallJsonPath)) throw new InvalidOperationException("后台运行时元数据路径不可用。");
+                Dictionary<string, object> metadata;
+                metadata = File.Exists(info.InstallJsonPath) ? JsonUtil.ReadObject(info.InstallJsonPath) : new Dictionary<string, object>();
+                metadata["runLevel"] = string.IsNullOrEmpty(runLevel) ? "Limited" : runLevel;
+                metadata["elevated"] = elevated;
+                JsonUtil.WriteObjectAtomic(info.InstallJsonPath, metadata);
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+            }
+        }
+
+        internal static bool TryCaptureMonitorTaskSnapshot(string taskName, string runtimeRoot, out MonitorTaskSnapshot snapshot, out string error)
+        {
+            snapshot = null;
+            error = null;
+            if (string.IsNullOrEmpty(taskName)) taskName = AppEnvironment.TaskName;
+            if (!IsExactMonitorTaskName(taskName))
+            {
+                error = "计划任务名称无效或包含通配符，拒绝查询：" + taskName;
+                return false;
+            }
+            try
+            {
+                string expected = Path.GetFullPath(Path.Combine(runtimeRoot, "scripts", "start-hidden.vbs"));
+                string wscript = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32\\wscript.exe");
+                string expectedArguments = "//B //Nologo \"" + expected + "\"";
+                string script = "$ErrorActionPreference = 'Stop'; "
+                    + "$name = " + PsSingleQuote(taskName) + "; "
+                    + "if ([string]::IsNullOrWhiteSpace($name) -or $name.IndexOfAny([char[]]@('*','?','[',']')) -ge 0) { throw 'Invalid monitor task name.' }; "
+                    + "$tasks = @(Get-ScheduledTask -TaskName $name -TaskPath '\\' -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -eq $name -and $_.TaskPath -eq '\\' }); "
+                    + "if ($tasks.Count -gt 1) { throw 'Ambiguous monitor task name.' }; "
+                    + "$t = if ($tasks.Count -eq 1) { $tasks[0] } else { $null }; "
+                    + "if ($null -eq $t) { Write-Output 'absent' } else { "
+                    + "$actions = @($t.Actions); "
+                    + "$owned = ($actions.Count -eq 1 -and ([string]$actions[0].Execute).Equals(" + PsSingleQuote(wscript) + ", [StringComparison]::OrdinalIgnoreCase) -and ([string]$actions[0].Arguments).Trim().Equals(" + PsSingleQuote(expectedArguments) + ", [StringComparison]::OrdinalIgnoreCase)); "
+                    + "Write-Output ('exists=1;owned=' + [bool]$owned + ';enabled=' + [bool]$t.Settings.Enabled + ';runLevel=' + [string]$t.Principal.RunLevel + ';state=' + [string]$t.State + ';userId=' + [string]$t.Principal.UserId + ';logonType=' + [string]$t.Principal.LogonType) }";
+                string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+                string powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+                CliResult query = ProcessRunner.Run(powershell,
+                    "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded, 15000);
+                if (!query.Success)
+                {
+                    error = "无法读取原计划任务状态：" + query.Combined;
+                    return false;
+                }
+                string output = (query.Output ?? "").Trim();
+                snapshot = new MonitorTaskSnapshot();
+                if (string.Equals(output, "absent", StringComparison.OrdinalIgnoreCase)) return true;
+                Dictionary<string, string> values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string part in output.Split(';'))
+                {
+                    int index = part.IndexOf('=');
+                    if (index > 0) values[part.Substring(0, index)] = part.Substring(index + 1);
+                }
+                string existsText;
+                if (!values.TryGetValue("exists", out existsText) || existsText != "1")
+                {
+                    error = "无法识别原计划任务状态：" + output;
+                    return false;
+                }
+                snapshot.Exists = true;
+                string ownText;
+                snapshot.Owned = values.TryGetValue("owned", out ownText) && string.Equals(ownText, "True", StringComparison.OrdinalIgnoreCase);
+                string enabledText;
+                snapshot.Enabled = values.TryGetValue("enabled", out enabledText) && string.Equals(enabledText, "True", StringComparison.OrdinalIgnoreCase);
+                string value;
+                if (values.TryGetValue("runLevel", out value)) snapshot.RunLevel = value;
+                if (values.TryGetValue("state", out value)) snapshot.State = value;
+                if (values.TryGetValue("userId", out value)) snapshot.UserId = value;
+                if (values.TryGetValue("logonType", out value)) snapshot.LogonType = value;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        internal static bool RestoreMonitorTaskSnapshot(string taskName, string runtimeRoot, MonitorTaskSnapshot original, out string error)
+        {
+            error = null;
+            if (!IsExactMonitorTaskName(taskName))
+            {
+                error = "计划任务名称无效或包含通配符，拒绝恢复：" + taskName;
+                return false;
+            }
+            try
+            {
+                if (original == null) { error = "原计划任务状态不可用。"; return false; }
+                string expected = Path.GetFullPath(Path.Combine(runtimeRoot, "scripts", "start-hidden.vbs"));
+                string wscript = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32\\wscript.exe");
+                string expectedArguments = "//B //Nologo \"" + expected + "\"";
+                string runLevel = IsHighestRunLevel(original.RunLevel) ? "Highest" : "Limited";
+                string userId = string.IsNullOrWhiteSpace(original.UserId) ? (Environment.UserDomainName + "\\" + Environment.UserName) : original.UserId;
+                string logonType = string.IsNullOrWhiteSpace(original.LogonType) ? "Interactive" : original.LogonType;
+                if (string.Equals(logonType, "InteractiveToken", StringComparison.OrdinalIgnoreCase)) logonType = "Interactive";
+                string wantEnabled = original.Enabled ? "$true" : "$false";
+                string script = "$ErrorActionPreference = 'Stop'; "
+                    + "$name = " + PsSingleQuote(taskName) + "; "
+                    + "if ([string]::IsNullOrWhiteSpace($name) -or $name.IndexOfAny([char[]]@('*','?','[',']')) -ge 0) { throw 'Invalid monitor task name; refusing rollback.' }; "
+                    + "$tasks = @(Get-ScheduledTask -TaskName $name -TaskPath '\\' -ErrorAction Stop | Where-Object { $_.TaskName -eq $name -and $_.TaskPath -eq '\\' }); "
+                    + "if ($tasks.Count -ne 1) { throw 'Monitor task name is missing or ambiguous; refusing rollback.' }; "
+                    + "$t = $tasks[0]; "
+                    + "$actions = @($t.Actions); "
+                    + "$owned = ($actions.Count -eq 1 -and ([string]$actions[0].Execute).Equals(" + PsSingleQuote(wscript) + ", [StringComparison]::OrdinalIgnoreCase) -and ([string]$actions[0].Arguments).Trim().Equals(" + PsSingleQuote(expectedArguments) + ", [StringComparison]::OrdinalIgnoreCase)); "
+                    + "if (-not $owned) { throw 'Monitor task ownership check failed; refusing to rollback.' }; "
+                    + "if (-not ([string]$t.Principal.RunLevel).Equals(" + PsSingleQuote(runLevel) + ", [StringComparison]::OrdinalIgnoreCase)) { "
+                    + "$principal = New-ScheduledTaskPrincipal -UserId " + PsSingleQuote(userId) + " -LogonType " + PsSingleQuote(logonType) + " -RunLevel " + PsSingleQuote(runLevel) + "; "
+                    + "Set-ScheduledTask -TaskName " + PsSingleQuote(taskName) + " -TaskPath '\\' -Principal $principal -ErrorAction Stop | Out-Null; "
+                    + "$t = Get-ScheduledTask -TaskName " + PsSingleQuote(taskName) + " -TaskPath '\\' -ErrorAction Stop | Select-Object -First 1 }; "
+                    + "if (" + wantEnabled + " -and -not [bool]$t.Settings.Enabled) { Enable-ScheduledTask -TaskName " + PsSingleQuote(taskName) + " -TaskPath '\\' -ErrorAction Stop | Out-Null }; "
+                    + "if (-not " + wantEnabled + " -and [bool]$t.Settings.Enabled) { Disable-ScheduledTask -TaskName " + PsSingleQuote(taskName) + " -TaskPath '\\' -ErrorAction Stop | Out-Null }; "
+                    + "Write-Output 'restored'";
+                string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+                string powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+                CliResult rollback = ProcessRunner.Run(powershell,
+                    "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded, 30000);
+                if (!rollback.Success)
+                {
+                    error = FirstNonEmpty(rollback.Combined, "退出码 " + rollback.ExitCode);
+                    return false;
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        internal static bool RollbackElevationHelperFailure(
+            RuntimeInfo info,
+            string taskName,
+            MonitorTaskSnapshot originalTask,
+            bool snapshotOk,
+            string snapshotError,
+            string originalRunValue,
+            string originalMetadataRunLevel,
+            bool? originalMetadataElevated,
+            bool preserveRepairMarker,
+            out string detail)
+        {
+            List<string> problems = new List<string>();
+            bool taskAndMetadataRestored = false;
+            if (!snapshotOk)
+            {
+                problems.Add("无法确认原计划任务归属：" + FirstNonEmpty(snapshotError, "状态查询失败"));
+            }
+            else if (originalTask == null || !originalTask.Exists)
+            {
+                problems.Add("原计划任务不存在，无法恢复原有启用状态和运行级别");
+            }
+            else if (!originalTask.Owned)
+            {
+                problems.Add("原计划任务不属于本程序，拒绝恢复其启用状态和运行级别");
+            }
+            else
+            {
+                string restoreError;
+                if (!RestoreMonitorTaskSnapshot(taskName, info == null ? null : info.RootPath, originalTask, out restoreError))
+                {
+                    problems.Add("恢复原计划任务失败：" + FirstNonEmpty(restoreError, "未知错误"));
+                }
+                else
+                {
+                    taskAndMetadataRestored = true;
+                    string runLevel = originalMetadataRunLevel;
+                    bool elevated = originalMetadataElevated.HasValue ? originalMetadataElevated.Value : IsHighestRunLevel(originalTask.RunLevel);
+                    if (string.IsNullOrEmpty(runLevel))
+                    {
+                        bool highest = IsHighestRunLevel(originalTask.RunLevel);
+                        runLevel = highest ? "Highest" : "Limited";
+                        elevated = highest;
+                    }
+                    else if (!originalMetadataElevated.HasValue)
+                    {
+                        elevated = IsHighestRunLevel(runLevel);
+                    }
+                    string metadataError;
+                    RestoreOriginalAdminMetadata(info, runLevel, elevated, out metadataError);
+                    if (!string.IsNullOrEmpty(metadataError))
+                    {
+                        taskAndMetadataRestored = false;
+                        problems.Add("恢复后台权限元数据失败：" + metadataError);
+                    }
+                }
+            }
+            try
+            {
+                if (originalRunValue == null) AppEnvironment.DeleteRunValue();
+                else AppEnvironment.SetRunValue(originalRunValue);
+            }
+            catch (Exception ex)
+            {
+                problems.Add("恢复开机自启注册表值失败：" + ex.Message);
+            }
+            if (taskAndMetadataRestored && problems.Count == 0)
+            {
+                if (info != null && !preserveRepairMarker) ClearAdminRepairMarker(info.RootPath);
+                detail = "ok";
+                return true;
+            }
+            string combined = problems.Count > 0 ? string.Join("；", problems.ToArray()) : "原计划任务状态未恢复";
+            if (info != null) WriteAdminRepairMarker(info.RootPath, combined);
+            detail = combined;
+            return false;
         }
 
         internal static bool IsElevationEnabledAt(string configPath)
@@ -162,6 +540,7 @@ namespace SilentUpdateTray
 
         public bool EnsureBackend(bool autoStart, bool force, Action<string> log)
         {
+            needsAdminRepair = false;
             if (IntegrityGuard.IsRestricted())
             {
                 string message = IntegrityGuard.RestrictedMessage;
@@ -182,7 +561,8 @@ namespace SilentUpdateTray
             }
             if (needInstall && adminModeEnabled && !processElevated)
             {
-                log("管理员模式已开启，后台组件的安装或修复需要管理员权限。请重新保存管理员模式设置以请求 Windows 授权。");
+                needsAdminRepair = true;
+                log("管理员模式已开启，后台组件的安装或修复需要管理员权限。请点击界面上的修复按钮以请求 Windows 授权。");
                 return false;
             }
 
@@ -209,18 +589,30 @@ namespace SilentUpdateTray
             if (!auto.Success)
             {
                 log("应用开机自启设置时出现警告：" + auto.Combined);
+                if (adminModeEnabled && !processElevated)
+                {
+                    needsAdminRepair = true;
+                    if (!AppEnvironment.TestMode)
+                    {
+                        log("管理员模式已开启，但后台计划任务或自启设置需要管理员授权修复；请点击界面上的修复按钮以请求 Windows 授权。");
+                        return false;
+                    }
+                }
             }
             else if (adminModeEnabled && !processElevated)
             {
                 string metadataError;
-                if (autoStart && !TaskExists(info.TaskName))
+                if (!VerifyInstallMetadata(info, adminModeEnabled, out metadataError))
                 {
-                    log("管理员模式已开启，但未检测到后台计划任务；请重新保存管理员模式设置以请求管理员授权。");
+                    needsAdminRepair = true;
+                    log("管理员模式任务状态提示：" + metadataError + " 请点击界面上的修复按钮以请求 Windows 授权。");
+                    if (!AppEnvironment.TestMode) return false;
                 }
-                else if (!VerifyInstallMetadata(info, adminModeEnabled, out metadataError))
-                {
-                    log("管理员模式任务状态提示：" + metadataError);
-                }
+            }
+            if (!needsAdminRepair)
+            {
+                RuntimeInfo current = LocateRuntime();
+                if (current != null) ClearAdminRepairMarker(current.RootPath);
             }
             return true;
         }
@@ -324,20 +716,57 @@ namespace SilentUpdateTray
             bool elevated = ElevationHelper.IsProcessElevated();
             if (adminMode && !elevated)
             {
-                // The Highest/Limited task is maintained by the elevated helper; never call set-monitor non-elevated here.
-                if (!enabled) AppEnvironment.DeleteRunValue();
-                if (enabled)
+                // The Highest/Limited task is maintained by the elevated helper; never register,
+                // re-enable or elevate the task from this non-elevated process. It is still safe to
+                // verify the existing explicitly authorized task and trigger it through Task Scheduler.
+                if (!enabled)
                 {
-                    try
+                    AppEnvironment.DeleteRunValue();
+                    string disableError;
+                    if (!VerifyMonitorTaskState(false, out disableError))
                     {
-                        string stable = EnsureStableCopy();
-                        AppEnvironment.SetRunValue("\"" + stable + "\" --tray");
+                        needsAdminRepair = true;
+                        return Failure("管理员模式下停用后台计划任务需要管理员权限：" + disableError +
+                            " 请点击界面上的修复按钮以请求 Windows 授权。");
                     }
-                    catch (Exception ex)
+                    ClearAdminRepairIfFilesHealthy();
+                    CliResult skippedDisabled = new CliResult();
+                    skippedDisabled.ExitCode = 0;
+                    skippedDisabled.Output = "管理员模式下后台计划任务由管理员授权助手维护。";
+                    return skippedDisabled;
+                }
+                string taskName = Runtime.TaskName;
+                if (string.IsNullOrEmpty(taskName)) taskName = AppEnvironment.TaskName;
+                bool verifyTask = !AppEnvironment.TestMode || TaskExists(taskName);
+                if (verifyTask)
+                {
+                    string taskStateError;
+                    if (!VerifyMonitorTaskState(true, out taskStateError))
                     {
-                        return Failure("写入开机自启失败：" + ex.Message);
+                        needsAdminRepair = true;
+                        return Failure("管理员模式下后台计划任务不可用：" + taskStateError +
+                            " 请点击界面上的修复按钮以请求 Windows 授权。");
                     }
                 }
+                try
+                {
+                    string stable = EnsureStableCopy();
+                    AppEnvironment.SetRunValue("\"" + stable + "\" --tray");
+                }
+                catch (Exception ex)
+                {
+                    return Failure("写入开机自启失败：" + ex.Message);
+                }
+                if (verifyTask)
+                {
+                    string startError;
+                    if (!EnsureExistingMonitorTaskRunning(out startError))
+                    {
+                        needsAdminRepair = true;
+                        return Failure(startError);
+                    }
+                }
+                ClearAdminRepairIfFilesHealthy();
                 CliResult skipped = new CliResult();
                 skipped.ExitCode = 0;
                 skipped.Output = "管理员模式下后台计划任务由管理员授权助手维护。";
@@ -371,14 +800,26 @@ namespace SilentUpdateTray
             return task;
         }
 
-        private bool VerifyMonitorTaskState(bool enabled, out string error)
+        private bool TryGetMonitorTaskState(string taskName, out bool exists, out bool enabled, out string state, out string runLevel, out string error)
         {
+            exists = false;
+            enabled = false;
+            state = "";
+            runLevel = "";
             error = null;
-            string taskName = Runtime.TaskName;
             if (string.IsNullOrEmpty(taskName)) taskName = AppEnvironment.TaskName;
+            if (!IsExactMonitorTaskName(taskName))
+            {
+                error = "计划任务名称无效或包含通配符，拒绝查询：" + taskName;
+                return false;
+            }
             string script = "$ErrorActionPreference = 'Stop'; "
-                + "$t = @(Get-ScheduledTask -TaskName " + PsSingleQuote(taskName) + " -TaskPath '\\' -ErrorAction SilentlyContinue) | Select-Object -First 1; "
-                + "if ($null -eq $t) { Write-Output 'absent' } else { Write-Output ('enabled=' + [bool]$t.Settings.Enabled) }";
+                + "$name = " + PsSingleQuote(taskName) + "; "
+                + "if ([string]::IsNullOrWhiteSpace($name) -or $name.IndexOfAny([char[]]@('*','?','[',']')) -ge 0) { throw 'Invalid monitor task name.' }; "
+                + "$tasks = @(Get-ScheduledTask -TaskName $name -TaskPath '\\' -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -eq $name -and $_.TaskPath -eq '\\' }); "
+                + "if ($tasks.Count -gt 1) { throw 'Ambiguous monitor task name.' }; "
+                + "$t = if ($tasks.Count -eq 1) { $tasks[0] } else { $null }; "
+                + "if ($null -eq $t) { Write-Output 'absent' } else { Write-Output ('enabled=' + [bool]$t.Settings.Enabled + ';state=' + [string]$t.State + ';runLevel=' + [string]$t.Principal.RunLevel) }";
             string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
             string powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32\\WindowsPowerShell\\v1.0\\powershell.exe");
             CliResult query = ProcessRunner.Run(powershell,
@@ -391,37 +832,115 @@ namespace SilentUpdateTray
             string output = (query.Output ?? "").Trim();
             if (string.Equals(output, "absent", StringComparison.OrdinalIgnoreCase))
             {
-                if (enabled)
-                {
-                    error = "启用开机自启后未找到计划任务：" + taskName;
-                    return false;
-                }
                 return true;
             }
             if (output.StartsWith("enabled=", StringComparison.OrdinalIgnoreCase))
             {
-                bool taskEnabled = string.Equals(output, "enabled=True", StringComparison.OrdinalIgnoreCase);
-                if (enabled && !taskEnabled)
+                string[] parts = output.Split(';');
+                enabled = string.Equals(parts[0], "enabled=True", StringComparison.OrdinalIgnoreCase);
+                for (int i = 1; i < parts.Length; i++)
                 {
-                    error = "开机自启计划任务未处于启用状态：" + taskName;
-                    return false;
+                    if (parts[i].StartsWith("state=", StringComparison.OrdinalIgnoreCase))
+                        state = parts[i].Substring("state=".Length);
+                    else if (parts[i].StartsWith("runLevel=", StringComparison.OrdinalIgnoreCase))
+                        runLevel = parts[i].Substring("runLevel=".Length);
                 }
-                if (!enabled && taskEnabled)
-                {
-                    error = "开机自启计划任务未能停用：" + taskName;
-                    return false;
-                }
+                exists = true;
                 return true;
             }
             error = "无法识别计划任务状态：" + output;
             return false;
         }
 
+        private bool VerifyMonitorTaskState(bool enabled, out string error)
+        {
+            bool exists;
+            bool taskEnabled;
+            string state;
+            string runLevel;
+            if (!TryGetMonitorTaskState(Runtime.TaskName, out exists, out taskEnabled, out state, out runLevel, out error)) return false;
+            if (!exists)
+            {
+                if (enabled)
+                {
+                    error = "启用开机自启后未找到计划任务：" + Runtime.TaskName;
+                    return false;
+                }
+                return true;
+            }
+            if (enabled && !taskEnabled)
+            {
+                error = "开机自启计划任务未处于启用状态：" + Runtime.TaskName;
+                return false;
+            }
+            if (!enabled && taskEnabled)
+            {
+                error = "开机自启计划任务未能停用：" + Runtime.TaskName;
+                return false;
+            }
+            return true;
+        }
+
+        private bool EnsureExistingMonitorTaskRunning(out string error)
+        {
+            error = null;
+            string taskName = Runtime.TaskName;
+            if (string.IsNullOrEmpty(taskName)) taskName = AppEnvironment.TaskName;
+            if (!IsExactMonitorTaskName(taskName))
+            {
+                error = "计划任务名称无效或包含通配符，拒绝启动：" + taskName;
+                return false;
+            }
+            if (IsMonitorAlive()) return true;
+            bool exists;
+            bool taskEnabled;
+            string state;
+            string runLevel;
+            if (!TryGetMonitorTaskState(taskName, out exists, out taskEnabled, out state, out runLevel, out error))
+            {
+                error = "无法读取管理员模式计划任务状态：" + error;
+                return false;
+            }
+            if (!exists || !taskEnabled)
+            {
+                error = "管理员模式计划任务不存在或未启用：" + taskName;
+                return false;
+            }
+            if (!IsHighestRunLevel(runLevel))
+            {
+                error = "管理员模式计划任务未以最高权限运行：" + taskName;
+                return false;
+            }
+            if (string.Equals(state, "Running", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(state, "Queued", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            CliResult started = ProcessRunner.Run(SchtasksPath, "/Run /TN " + Quote("\\" + taskName), 15000);
+            if (!started.Success)
+            {
+                string detail = FirstNonEmpty(started.Combined, "退出码 " + started.ExitCode);
+                error = "启动现有管理员模式后台计划任务失败：" + detail;
+                AppEnvironment.WriteTrayLog("start existing monitor task failed: " + error);
+                return false;
+            }
+            AppEnvironment.WriteTrayLog("start existing monitor task requested: " + taskName);
+            return true;
+        }
+
         public CliResult ApplyElevation(bool enabled, Action<string> log)
         {
             string token = Guid.NewGuid().ToString("N");
-            if (AppEnvironment.TestMode) return ApplyElevationTestMode(enabled, log, token);
-            return ApplyElevationReal(enabled, log, token);
+            CliResult result = AppEnvironment.TestMode
+                ? ApplyElevationTestMode(enabled, log, token)
+                : ApplyElevationReal(enabled, log, token);
+            if (result != null && result.Success)
+            {
+                needsAdminRepair = false;
+                RuntimeInfo info = LocateRuntime();
+                if (info != null) ClearAdminRepairMarker(info.RootPath);
+            }
+            return result;
         }
 
         private CliResult ApplyElevationTestMode(bool enabled, Action<string> log, string token)
@@ -528,6 +1047,10 @@ namespace SilentUpdateTray
                 Win32Exception win32 = current as Win32Exception;
                 if (win32 != null && win32.NativeErrorCode == 1223) return true;
                 if (current is OperationCanceledException) return true;
+                string message = current.Message ?? "";
+                if (message.IndexOf("canceled", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    message.IndexOf("cancelled", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    message.IndexOf("1223", StringComparison.Ordinal) >= 0) return true;
             }
             return false;
         }
@@ -634,6 +1157,7 @@ namespace SilentUpdateTray
 
         public bool TaskExists(string taskName)
         {
+            if (!IsExactMonitorTaskName(taskName)) return false;
             CliResult result = ProcessRunner.Run(SchtasksPath, "/Query /TN " + Quote("\\" + taskName), 10000);
             return !result.TimedOut && result.ExitCode == 0;
         }
@@ -818,10 +1342,21 @@ namespace SilentUpdateTray
             bool enabled = false;
             string message = SuccessMessage;
             int code = 1;
+            RuntimeInfo info = null;
+            string helperTaskName = null;
+            MonitorTaskSnapshot originalTask = null;
+            bool snapshotOk = false;
+            string snapshotError = null;
+            string originalRunValue = null;
+            string originalMetadataRunLevel = null;
+            bool originalMetadataElevated = false;
+            bool hasOriginalMetadata = false;
+            bool hadRepairMarker = false;
+            bool installCompleted = false;
             try
             {
                 BackendService service = new BackendService();
-                RuntimeInfo info = service.LocateRuntime();
+                info = service.LocateRuntime();
                 if (info == null || string.IsNullOrEmpty(info.RootPath))
                 {
                     throw new InvalidOperationException("无法确定后台组件目录。");
@@ -832,6 +1367,11 @@ namespace SilentUpdateTray
                 {
                     throw new InvalidOperationException(IntegrityGuard.RestrictedMessage);
                 }
+                helperTaskName = string.IsNullOrEmpty(info.TaskName) ? AppEnvironment.TaskName : info.TaskName;
+                snapshotOk = BackendService.TryCaptureMonitorTaskSnapshot(helperTaskName, info.RootPath, out originalTask, out snapshotError);
+                originalRunValue = AppEnvironment.GetRunValue();
+                hasOriginalMetadata = BackendService.TryReadOriginalAdminMetadata(info, out originalMetadataRunLevel, out originalMetadataElevated);
+                hadRepairMarker = BackendService.HasAdminRepairMarker(info.RootPath);
                 CliResult install = service.InstallEmbedded(info.RootPath, delegate(string text)
                 {
                     AppEnvironment.WriteTrayLog("elevation helper install: " + text);
@@ -842,6 +1382,7 @@ namespace SilentUpdateTray
                     if (detail.Length == 0) detail = "退出码 " + install.ExitCode;
                     throw new InvalidOperationException("安装后台组件失败：" + detail);
                 }
+                installCompleted = true;
                 service.RefreshRuntime();
                 RuntimeInfo refreshed = service.Runtime;
                 if (refreshed == null || !refreshed.Exists)
@@ -865,6 +1406,7 @@ namespace SilentUpdateTray
                     if (detail.Length == 0) detail = "退出码 " + auto.ExitCode;
                     throw new InvalidOperationException("应用开机自启设置失败：" + detail);
                 }
+                BackendService.ClearAdminRepairMarker(refreshed.RootPath);
                 ok = true;
                 code = 0;
                 message = SuccessMessage;
@@ -874,6 +1416,29 @@ namespace SilentUpdateTray
                 ok = false;
                 code = 1;
                 string detail = (ex.Message ?? "").Trim();
+                if (installCompleted && info != null)
+                {
+                    string rollbackDetail;
+                    bool rolledBack = BackendService.RollbackElevationHelperFailure(
+                        info,
+                        string.IsNullOrEmpty(helperTaskName) ? AppEnvironment.TaskName : helperTaskName,
+                        originalTask,
+                        snapshotOk,
+                        snapshotError,
+                        originalRunValue,
+                        originalMetadataRunLevel,
+                        hasOriginalMetadata ? (bool?)originalMetadataElevated : null,
+                        hadRepairMarker,
+                        out rollbackDetail);
+                    if (rolledBack)
+                    {
+                        detail += "；已恢复原有后台计划任务状态与开机自启设置。";
+                    }
+                    else
+                    {
+                        detail += "；无法安全恢复原有后台计划任务状态：" + rollbackDetail + "。请点击界面上的修复按钮以管理员权限修复。";
+                    }
+                }
                 message = detail.Length == 0 ? "应用管理员模式设置失败。" : "应用管理员模式设置失败：" + detail;
                 AppEnvironment.WriteTrayLog("elevation helper failed: " + ex);
             }

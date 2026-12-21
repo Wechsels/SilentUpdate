@@ -1,3 +1,18 @@
+$script:SUElevationCancelledRequests = @{}
+$script:SULastElevationCancelled = $false
+
+function Get-SUElevationRequestKey {
+    param(
+        [string]$Command,
+        [string[]]$Arguments = @(),
+        [string]$ScriptPath
+    )
+    $normalizedCommand = ([string]$Command).ToLowerInvariant()
+    $normalizedScript = [IO.Path]::GetFullPath($ScriptPath)
+    $argumentText = [string]::Join([string][char]1, @($Arguments | ForEach-Object { [string]$_ }))
+    return ($normalizedCommand + "`n" + $normalizedScript + "`n" + $argumentText)
+}
+
 function Test-SUElevated {
     try {
         $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -79,6 +94,7 @@ function Invoke-SUSelfElevate {
         [Parameter(Mandatory = $true)][string]$ScriptPath
     )
 
+    $script:SULastElevationCancelled = $false
     $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('SilentUpdate-elevate-' + [Guid]::NewGuid().ToString('N'))
     $wrapperPath = Join-Path $tempRoot 'run-elevated.ps1'
     $outputPath = Join-Path $tempRoot 'output.txt'
@@ -97,10 +113,12 @@ function Invoke-SUSelfElevate {
 
     $wrapperLines = @(
         "`$ErrorActionPreference = 'Continue'"
+        "`$env:SILENTUPDATE_ELEVATED_CHILD = '1'"
         '$code = 1'
         'try {'
         "    `$lines = New-Object 'System.Collections.Generic.List[string]'"
-        "    & $scriptLiteral $commandLiteral $argumentListLiteral *>&1 | ForEach-Object { `$lines.Add(`$_.ToString()) }"
+        "    `$cliArguments = $argumentListLiteral"
+        "    & $scriptLiteral $commandLiteral @cliArguments *>&1 | ForEach-Object { `$lines.Add(`$_.ToString()) }"
         '    $code = $LASTEXITCODE'
         '    if ($null -eq $code) { $code = 0 }'
         '    [IO.File]::WriteAllLines(' + $outputLiteral + ', $lines.ToArray(), (New-Object Text.UTF8Encoding($false)))'
@@ -118,7 +136,9 @@ function Invoke-SUSelfElevate {
 
     try {
         [void](New-Item -ItemType Directory -Path $tempRoot -Force)
-        [IO.File]::WriteAllText($wrapperPath, ($wrapperLines -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding($false)))
+        # Windows PowerShell 5.1 reads scripts without a BOM using the ANSI code page,
+        # which corrupts non-ASCII script paths and arguments on Chinese systems.
+        [IO.File]::WriteAllText($wrapperPath, ($wrapperLines -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding($true)))
         [IO.File]::WriteAllText($outputPath, '', (New-Object Text.UTF8Encoding($false)))
 
         $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -142,6 +162,7 @@ function Invoke-SUSelfElevate {
                 $currentException = $currentException.InnerException
             }
             if ($cancelled) {
+                $script:SULastElevationCancelled = $true
                 Write-Host (Get-SUText 'elevation.cancelled')
                 return 2
             }
@@ -207,5 +228,15 @@ function Invoke-SUCommandElevation {
         if (-not (Test-SUUninstallNeedsElevation -Config $config -Metadata $metadata)) { return $null }
     }
     if ([string]::IsNullOrWhiteSpace($ScriptPath)) { return $null }
-    return (Invoke-SUSelfElevate -Command $Command -Arguments $Arguments -ScriptPath $ScriptPath)
+    $requestKey = Get-SUElevationRequestKey -Command $Command -Arguments $Arguments -ScriptPath $ScriptPath
+    if ($script:SUElevationCancelledRequests.ContainsKey($requestKey)) {
+        Write-Host (Get-SUText 'elevation.cancelled')
+        return 2
+    }
+    $script:SULastElevationCancelled = $false
+    $result = Invoke-SUSelfElevate -Command $Command -Arguments $Arguments -ScriptPath $ScriptPath
+    if ($script:SULastElevationCancelled) {
+        $script:SUElevationCancelledRequests[$requestKey] = $true
+    }
+    return $result
 }
