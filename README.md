@@ -7,7 +7,9 @@
   <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-SilentUpdate is a Windows tray app that runs WinGet updates one at a time. By default, it waits for 30 minutes of inactivity, AC power and enough spare resources. When you return, it lets the current installer finish and saves the rest of the queue for later.
+SilentUpdate is a Windows tray app that runs WinGet updates one at a time. By default, it waits for 30 minutes of inactivity, AC power and enough spare resources, and runs with standard user rights. When you return, it lets the current installer finish and saves the rest of the queue for later.
+
+To update apps installed for all users, turn on admin mode in **运行计划**.
 
 ![Maintenance overview with sample data, showing idle time, power, schedule and recent updates](docs/images/01-overview.png)
 
@@ -21,7 +23,9 @@ Requires Windows 10 or 11, .NET Framework 4.8, Windows PowerShell 5.1 and a rece
 2. Double-click the icon or run the EXE again. Choose **检查更新** to preview eligible and skipped packages. A preview leaves the queue unchanged.
 3. Set days, hours and batch size under **运行计划**. Adjust load limits and conflicting processes under **安全条件**. Choose **保存设置** to apply changes on the next monitoring cycle.
 
-**Upgrading from 1.x?** Back up the runtime directory, exit the old tray app and let any active installer finish. Run the new EXE to upgrade in place. Your configuration, history and pending queue carry over.
+**Admin mode.** Turn on **以管理员权限运行更新** under **运行计划** and save. Windows asks for a single UAC confirmation, then the background task runs with highest privileges so it can update both current-user and machine-wide apps. Turning admin mode off and saving asks for authorization again. The default remains least privilege.
+
+**Upgrading from 1.x or 2.0?** Exit the old tray app and let any active installer finish, then run the new EXE to upgrade in place. Your configuration, history and pending queue carry over.
 
 ## Choose when and what to update
 
@@ -29,15 +33,16 @@ Requires Windows 10 or 11, .NET Framework 4.8, Windows PowerShell 5.1 and a rece
 | --- | --- |
 | Run on weeknights | Select Monday–Friday and `22:00`–`07:00`. The start day owns an overnight window, so Friday’s window ends Saturday morning. |
 | Limit updates to a few apps | In **更新策略 → 仅更新这些 ID**, enter one WinGet ID per line. `*` matches multiple IDs. Leave blank for all eligible apps. Exclusions take priority. |
+| Update machine-wide apps | Turn on **以管理员权限运行更新** under **运行计划** and save. Confirm the Windows UAC prompt. Unknown scopes are skipped by default. |
 | Pause automatic updates | Choose 1, 4 or 24 hours, or pause until resumed. Exiting the tray leaves the background monitor running. |
 | Run maintenance now | **立即维护** processes queued work or a due discovery. It skips idle, pause and time restrictions while retaining resource and conflict checks. |
 | Investigate a failure | In **历史与日志**, filter by name, ID or outcome. Double-click a row for details or export the filtered history as JSON. |
 
-Defaults use the `winget` source and skip apps with unconfirmed user scope or silent install support, drivers and selected system components. WinGet accepts package and source agreements during installation. SilentUpdate never requests a reboot or forcibly ends an installer. Third-party installers control their own behavior.
+Defaults use the `winget` source and, with admin mode off, update only apps confirmed for the current user scope with `--scope user`. Admin mode allows confirmed machine-scope apps with `--scope machine`; source, exclusion, allowlist and silent-install rules still apply, and unknown scopes are skipped by default. Drivers and selected system components are skipped. WinGet accepts package and source agreements during installation. SilentUpdate never requests a reboot or forcibly ends an installer. Third-party installers control their own behavior.
 
 ## Command line
 
-Open a new terminal after deployment. `status`, `check`, `queue`, `history`, `logs` and `config` accept `--json`.
+Open a new terminal after deployment. `status`, `check`, `queue`, `history`, `logs` and `config` accept `--json`. Read-only commands never prompt for UAC. When admin mode is on, `silentupdate update` and `silentupdate uninstall` request UAC automatically when needed.
 
 ```powershell
 silentupdate status
