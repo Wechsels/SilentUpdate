@@ -597,7 +597,8 @@ function Get-SUUpgradePlan {
         $onlyUserScope = if ($null -eq $onlyUserScopeValue) { $true } else { [bool]$onlyUserScopeValue }
         $skipUnknownScope = if ($null -eq $skipUnknownScopeValue) { $true } else { [bool]$skipUnknownScopeValue }
         $skipUnsafeInstaller = if ($null -eq $skipUnsafeInstallerValue) { $true } else { [bool]$skipUnsafeInstallerValue }
-        if ($onlyUserScope -and $item.Scope -ne 'User') {
+        $elevationEnabled = Test-SUAdminModeEnabled -Config $Config
+        if ($onlyUserScope -and -not $elevationEnabled -and $item.Scope -ne 'User') {
             if ($item.Scope -eq 'Machine') {
                 $item.ReasonCode = 'scope_machine'
             }
@@ -710,6 +711,75 @@ function Get-SUErrorSummary {
     return $summary
 }
 
+function Get-SUPackageUpdateScope {
+    param(
+        [Parameter(Mandatory = $true)][object]$Package,
+        [Parameter(Mandatory = $true)][object]$Config
+    )
+    if (-not (Test-SUAdminModeEnabled -Config $Config)) { return 'User' }
+    $scope = ''
+    if ($null -ne $Package.PSObject.Properties['Scope'] -and $null -ne $Package.Scope) {
+        $scope = ([string]$Package.Scope).Trim()
+    }
+    if ($scope.Equals('Machine', [StringComparison]::OrdinalIgnoreCase)) { return 'Machine' }
+    if ($scope.Equals('User', [StringComparison]::OrdinalIgnoreCase)) { return 'User' }
+    return 'Unknown'
+}
+
+function Get-SUPackageUpdateArguments {
+    param(
+        [Parameter(Mandatory = $true)][object]$Package,
+        [Parameter(Mandatory = $true)][object]$Config
+    )
+    $arguments = @(
+        'upgrade', '--id', [string]$Package.Id, '--exact', '--version', [string]$Package.ToVersion,
+        '--source', [string]$Package.Source
+    )
+    $scope = Get-SUPackageUpdateScope -Package $Package -Config $Config
+    if ($scope -eq 'Machine') { $arguments += @('--scope', 'machine') }
+    elseif ($scope -eq 'User') { $arguments += @('--scope', 'user') }
+    $arguments += @(
+        '--silent', '--accept-package-agreements', '--accept-source-agreements',
+        '--disable-interactivity', '--output-locale', 'en-US'
+    )
+    return $arguments
+}
+
+function Get-SUInstalledVersionForPackage {
+    param(
+        [Parameter(Mandatory = $true)][object]$Package,
+        [Parameter(Mandatory = $true)][object]$Config
+    )
+    if (-not (Test-SUAdminModeEnabled -Config $Config)) {
+        return (Get-SUInstalledVersionForScope -DisplayName ([string]$Package.Name) -Scope 'User')
+    }
+    $scope = Get-SUPackageUpdateScope -Package $Package -Config $Config
+    if ($scope -eq 'Machine') {
+        return (Get-SUInstalledVersionForScope -DisplayName ([string]$Package.Name) -Scope 'Machine')
+    }
+    if ($scope -eq 'User') {
+        return (Get-SUInstalledVersionForScope -DisplayName ([string]$Package.Name) -Scope 'User')
+    }
+    $versions = New-Object 'System.Collections.Generic.List[string]'
+    $userVersion = Get-SUInstalledVersionForScope -DisplayName ([string]$Package.Name) -Scope 'User'
+    if (-not [string]::IsNullOrWhiteSpace($userVersion)) { $versions.Add([string]$userVersion) }
+    $machineVersion = Get-SUInstalledVersionForScope -DisplayName ([string]$Package.Name) -Scope 'Machine'
+    if (-not [string]::IsNullOrWhiteSpace($machineVersion)) { $versions.Add([string]$machineVersion) }
+    if ($versions.Count -eq 0) { return $null }
+    return (Get-SUHighestVersionText -Versions $versions.ToArray())
+}
+
+function Start-SUWingetProcess {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string]$ArgumentList,
+        [Parameter(Mandatory = $true)][string]$RedirectStandardOutput,
+        [Parameter(Mandatory = $true)][string]$RedirectStandardError
+    )
+    return (Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WindowStyle Hidden -PassThru `
+        -RedirectStandardOutput $RedirectStandardOutput -RedirectStandardError $RedirectStandardError -ErrorAction Stop)
+}
+
 function Invoke-SUPackageUpdate {
     param(
         [Parameter(Mandatory = $true)][object]$Package,
@@ -719,12 +789,7 @@ function Invoke-SUPackageUpdate {
 
     Initialize-SUDirectories
     $winget = Get-SUWingetExecutable
-    $args = @(
-        'upgrade', '--id', [string]$Package.Id, '--exact', '--version', [string]$Package.ToVersion,
-        '--source', [string]$Package.Source, '--scope', 'user', '--silent',
-        '--accept-package-agreements', '--accept-source-agreements',
-        '--disable-interactivity', '--output-locale', 'en-US'
-    )
+    $args = @(Get-SUPackageUpdateArguments -Package $Package -Config $Config)
     $id = [Guid]::NewGuid().ToString('N')
     $stdoutPath = Join-Path (Get-SUPath 'temp') "winget-$id.out"
     $stderrPath = Join-Path (Get-SUPath 'temp') "winget-$id.err"
@@ -733,8 +798,8 @@ function Invoke-SUPackageUpdate {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $process = $null
     try {
-        $process = Start-Process -FilePath $winget -ArgumentList $argumentString -WindowStyle Hidden -PassThru `
-            -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath -ErrorAction Stop
+        $process = Start-SUWingetProcess -FilePath $winget -ArgumentList $argumentString `
+            -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
         try { [void]$process.Handle } catch { }
     }
     catch {
@@ -832,7 +897,7 @@ function Invoke-SUPackageUpdate {
 
     $afterVersion = $null
     if (-not $timedOut) {
-        $afterVersion = Get-SUInstalledVersionForScope -DisplayName ([string]$Package.Name) -Scope 'User'
+        $afterVersion = Get-SUInstalledVersionForPackage -Package $Package -Config $Config
     }
 
     $status = 'failed'

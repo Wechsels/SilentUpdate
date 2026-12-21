@@ -21,7 +21,14 @@ function Register-SUMonitorTask {
         -StartWhenAvailable -DontStopOnIdleEnd -Priority 7 -ExecutionTimeLimit ([TimeSpan]::Zero) `
         -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
         -MultipleInstances IgnoreNew
-    $principal = New-ScheduledTaskPrincipal -UserId $UserId -LogonType Interactive -RunLevel Limited
+    $runLevel = Get-SUMonitorTaskRunLevel -Config $Config
+    $description = if ($runLevel -eq 'Highest') {
+        'SilentUpdate background monitor. Runs with highest privileges and no visible window.'
+    }
+    else {
+        'SilentUpdate background monitor. Runs with limited user rights and no visible window.'
+    }
+    $principal = New-ScheduledTaskPrincipal -UserId $UserId -LogonType Interactive -RunLevel $runLevel
 
     $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
     if ($existing -and -not (Test-SUMonitorTaskOwner -Task $existing -RuntimeRoot $root)) {
@@ -29,7 +36,7 @@ function Register-SUMonitorTask {
     }
     Register-ScheduledTask -TaskName $TaskName -TaskPath '\' -Action $action `
         -Trigger @($logonTrigger, $repeatTrigger) -Settings $settings -Principal $principal `
-        -Description 'SilentUpdate background monitor. Runs with limited user rights and no visible window.' `
+        -Description $description `
         -Force | Out-Null
 
     $registered = @(Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Where-Object { $_.TaskPath -eq '\' })
@@ -37,7 +44,7 @@ function Register-SUMonitorTask {
         throw "Scheduled task registration is not unique: $TaskName"
     }
     Write-SULog -Event 'task_registered' -Config $Config -Data @{
-        task_name = $TaskName; task_path = '\'; user_id = $UserId; run_level = 'Limited'; multiple_instances = 'IgnoreNew'
+        task_name = $TaskName; task_path = '\'; user_id = $UserId; run_level = $runLevel; multiple_instances = 'IgnoreNew'
     }
     return (Get-SUTaskStatus -TaskName $TaskName)
 }
@@ -53,6 +60,7 @@ function Get-SUTaskStatus {
         return [pscustomobject]@{
             Exists = $false; TaskName = $TaskName; TaskPath = $null; State = 'Absent'
             LastRunTime = $null; LastTaskResult = $null; NextRunTime = $null; NumberOfMissedRuns = $null
+            LogonType = $null; RunLevel = $null; MultipleInstances = $null
         }
     }
     $selected = $task[0]

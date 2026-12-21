@@ -426,12 +426,16 @@ function Install-SUDeployment {
 
     $metadataPath = Join-Path $runtime 'install.json'
     $existingMetadata = $null
+    $existingConfig = $null
     if (Test-Path -LiteralPath $metadataPath) {
         $existingMetadata = Read-SUInstallMetadataStrict -RuntimeRoot $runtime
         # Reject incompatible settings before stopping the old monitor or replacing its files.
         Assert-SUNoReparsePoints -Path $runtime
         Initialize-SUEnvironment -RootPath $runtime
-        [void](Read-SUConfig)
+        $existingConfig = Read-SUConfig
+    }
+    if (-not $NoTask -and $null -ne $existingConfig -and (Test-SUAdminModeEnabled -Config $existingConfig) -and -not (Test-SUElevated)) {
+        throw (Get-SUText 'error.elevation_required_install')
     }
     $stopWaitSeconds = 45
     if ($null -ne $existingMetadata -and $null -ne $existingMetadata.stopWaitSeconds) {
@@ -486,8 +490,13 @@ function Install-SUDeployment {
             $CommandDirectory = Get-SUNormalizedPath -Path (Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps')
         }
     }
+    $commandDirectoryExisted = Test-Path -LiteralPath $CommandDirectory
+    $shimPath = Join-Path $CommandDirectory 'silentupdate.cmd'
+    $shimExisted = Test-Path -LiteralPath $shimPath
     $shimPath = Write-SUCliShim -CommandDirectory $CommandDirectory -RuntimeRoot $runtime
 
+    $configuredRunLevel = Get-SUMonitorTaskRunLevel -Config $config
+    $elevatedMetadata = Test-SUAdminModeEnabled -Config $config
     $metadata = [pscustomobject]@{
         product         = 'SilentUpdate'
         schemaVersion   = 1
@@ -497,15 +506,38 @@ function Install-SUDeployment {
         taskName        = $TaskName
         taskPath        = '\'
         userId          = $UserId
+        runLevel        = $configuredRunLevel
+        elevated        = $elevatedMetadata
         installedAtUtc  = Get-SUNowUtcString
         stopWaitSeconds = [int]$config.install.stopWaitSeconds
     }
-    Write-SUJsonAtomic -Path $metadataPath -Object $metadata -Depth 6
 
     $taskStatus = $null
     $started = $false
     if (-not $NoTask) {
-        $taskStatus = Register-SUMonitorTask -RuntimeRoot $runtime -TaskName $TaskName -Config $config -UserId $UserId
+        try {
+            $taskStatus = Register-SUMonitorTask -RuntimeRoot $runtime -TaskName $TaskName -Config $config -UserId $UserId
+        }
+        catch {
+            if ($null -eq $existingMetadata) {
+                try {
+                    [void](Unregister-SUMonitorTask -TaskName $TaskName -RuntimeRoot $runtime -Config $config)
+                }
+                catch { }
+                if (-not $shimExisted -and (Test-Path -LiteralPath $shimPath)) {
+                    try { Remove-Item -LiteralPath $shimPath -Force -ErrorAction SilentlyContinue } catch { }
+                }
+                if (-not $commandDirectoryExisted -and (Test-Path -LiteralPath $CommandDirectory) -and
+                    @(Get-ChildItem -LiteralPath $CommandDirectory -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+                    try { Remove-Item -LiteralPath $CommandDirectory -Force -ErrorAction SilentlyContinue } catch { }
+                }
+                if (Test-Path -LiteralPath $runtime) {
+                    try { Remove-Item -LiteralPath $runtime -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+                }
+            }
+            throw
+        }
+        Write-SUJsonAtomic -Path $metadataPath -Object $metadata -Depth 6
         if (-not $SkipStart) {
             $current = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop
             if ($current.State -ne 'Running') {
@@ -514,6 +546,9 @@ function Install-SUDeployment {
             }
         }
         $taskStatus = Get-SUTaskStatus -TaskName $TaskName
+    }
+    else {
+        Write-SUJsonAtomic -Path $metadataPath -Object $metadata -Depth 6
     }
 
     Write-SULog -Event 'installed' -Config $config -Data @{

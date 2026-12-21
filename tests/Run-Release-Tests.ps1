@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [switch]$SkipBackendTests,
     [switch]$SkipLiveBackend,
@@ -80,6 +80,10 @@ try {
     $buildInfoPath = Join-Path $projectRoot 'dist\build-info.json'
     $buildInfo = Get-Content -LiteralPath $buildInfoPath -Raw -Encoding UTF8 | ConvertFrom-Json
     Add-Result 'final artifacts have no MOTW' ((-not (Test-FileHasMotw -Path $exe)) -and (-not (Test-FileHasMotw -Path $zip))) 'dist EXE and release ZIP have no Zone.Identifier'
+    $exeIntegrityRid = Get-FileIntegrityRid -Path $exe
+    $zipIntegrityRid = Get-FileIntegrityRid -Path $zip
+    $buildInfoIntegrityOk = ($null -ne $buildInfo.integrity) -and ($buildInfo.integrity.exeRid -ge 8192) -and ($buildInfo.integrity.archiveRid -ge 8192) -and ($buildInfo.integrity.extractedExeRid -ge 8192)
+    Add-Result 'release artifacts are at least Medium integrity' (($exeIntegrityRid -ge 8192) -and ($zipIntegrityRid -ge 8192) -and $buildInfoIntegrityOk) "exeRid=$exeIntegrityRid archiveRid=$zipIntegrityRid buildInfoOk=$buildInfoIntegrityOk"
 
     $signature = Get-AuthenticodeSignature -LiteralPath $exe
     $signingConfigured = (-not [string]::IsNullOrWhiteSpace($env:SILENTUPDATE_SIGN_PFX)) -or (-not [string]::IsNullOrWhiteSpace($env:SILENTUPDATE_SIGN_CERT_THUMBPRINT))
@@ -132,12 +136,14 @@ try {
     }
     Add-Result 'SHA256 verification' ($hashOk -and $expectedNames.Count -eq 0) 'EXE and ZIP match SHA256SUMS.txt'
 
-    $extractDir = Join-Path $artifactBase 'extracted-release'
+    $extractDir = Join-Path ([IO.Path]::GetTempPath()) "SilentUpdate-ReleaseExtract-$runId"
     Expand-Archive -LiteralPath $zip -DestinationPath $extractDir -Force
     $extractedExe = Join-Path $extractDir 'SilentUpdate.exe'
     $missing = @('SilentUpdate.exe','LICENSE','README.md','README.zh-CN.md' | Where-Object { -not (Test-Path -LiteralPath (Join-Path $extractDir $_)) })
     Add-Result 'archive extraction' ($missing.Count -eq 0 -and (Get-FileHash $extractedExe).Hash -eq (Get-FileHash $exe).Hash) "archive contents and binary match; missing=$missing"
     Add-Result 'extracted EXE has no MOTW' (-not (Test-FileHasMotw -Path $extractedExe)) 'Zone.Identifier absent after release ZIP extraction'
+    $extractedIntegrityRid = Get-FileIntegrityRid -Path $extractedExe
+    Add-Result 'extracted EXE keeps at least Medium integrity' (($extractedIntegrityRid -ge 8192) -or ($extractedIntegrityRid -eq 0)) "extractedRid=$extractedIntegrityRid dir=$extractDir"
 
     $selfRoot = Join-Path $artifactBase 'self-test-root'
     $selfReport = Join-Path $artifactBase 'self-test-report.json'
@@ -162,11 +168,47 @@ try {
     if ($uiRun.Exited -and (Test-Path -LiteralPath $uiReportPath)) {
         $uiReport = Get-Content -LiteralPath $uiReportPath -Raw -Encoding UTF8 | ConvertFrom-Json
         $pngs = @(Get-ChildItem -LiteralPath $uiOut -Filter '*.png')
-        $uiOk = $uiRun.ExitCode -eq 0 -and $uiReport.ok -and $uiReport.configSavePassed -and $pngs.Count -eq 10
+        $uiOk = $uiRun.ExitCode -eq 0 -and $uiReport.ok -and $uiReport.configSavePassed -and $uiReport.elevationSavePassed -and $uiReport.elevationRollbackPassed -and $pngs.Count -eq 10
         if ($CheckWindowPaint -and -not $uiReport.windowPaint) { $uiOk = $false }
-        $uiDetail = "pages=$($pngs.Count), windowPaint=$($uiReport.windowPaint), scale=$($uiReport.scale), configSave=$($uiReport.configSavePassed) $($uiReport.error)"
+        $uiDetail = "pages=$($pngs.Count), windowPaint=$($uiReport.windowPaint), scale=$($uiReport.scale), configSave=$($uiReport.configSavePassed), elevationSave=$($uiReport.elevationSavePassed), elevationRollback=$($uiReport.elevationRollbackPassed) $($uiReport.error)"
     }
     Add-Result 'settings UI smoke test' $uiOk $uiDetail
+
+    $lowRoot = Join-Path $artifactBase 'low-integrity-root'
+    $lowOut = Join-Path $artifactBase 'low-integrity-ui'
+    $lowTask = "SilentUpdate-ReleaseLow-$PID"
+    $previousIntegrityOverride = $env:SILENTUPDATE_TEST_INTEGRITY_RID
+    try {
+        $env:SILENTUPDATE_TEST_INTEGRITY_RID = '4096'
+        $lowRun = Invoke-ProcessWithTimeout -FilePath $extractedExe -Arguments @('--ui-smoke', $lowOut, '--test-root', $lowRoot, '--test-task', $lowTask) -TimeoutMilliseconds 30000
+    }
+    finally {
+        if ($null -eq $previousIntegrityOverride) { Remove-Item Env:\SILENTUPDATE_TEST_INTEGRITY_RID -ErrorAction SilentlyContinue }
+        else { $env:SILENTUPDATE_TEST_INTEGRITY_RID = $previousIntegrityOverride }
+    }
+    $lowReportPath = Join-Path $lowOut 'ui-smoke.json'
+    $lowOk = $false
+    $lowDetail = "exit=$($lowRun.ExitCode)"
+    if ($lowRun.Exited -and (Test-Path -LiteralPath $lowReportPath)) {
+        $lowReport = Get-Content -LiteralPath $lowReportPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $lowOk = $lowRun.ExitCode -ne 0 -and (-not $lowReport.ok) -and ($lowReport.error -match '低完整性') -and ($lowReport.error -match '资源管理器') -and ($lowReport.error -notmatch '\.bootstrap-')
+        $lowDetail = "exit=$($lowRun.ExitCode) hintMatched=$($lowReport.error -match '低完整性')"
+    }
+    Add-Result 'low integrity startup gives actionable diagnostic' $lowOk $lowDetail
+
+    $blockedRoot = Join-Path $artifactBase 'blocked-temp-root'
+    Set-Content -LiteralPath $blockedRoot -Value 'not a directory' -Encoding UTF8
+    $blockedOut = Join-Path $artifactBase 'blocked-temp-ui'
+    $blockedRun = Invoke-ProcessWithTimeout -FilePath $extractedExe -Arguments @('--ui-smoke', $blockedOut, '--test-root', $blockedRoot, '--test-task', "SilentUpdate-ReleaseTemp-$PID") -TimeoutMilliseconds 30000
+    $blockedReportPath = Join-Path $blockedOut 'ui-smoke.json'
+    $blockedOk = $false
+    $blockedDetail = "exit=$($blockedRun.ExitCode)"
+    if ($blockedRun.Exited -and (Test-Path -LiteralPath $blockedReportPath)) {
+        $blockedReport = Get-Content -LiteralPath $blockedReportPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $blockedOk = $blockedRun.ExitCode -ne 0 -and (-not $blockedReport.ok) -and ($blockedReport.error -match '临时目录不可用或不可写')
+        $blockedDetail = "exit=$($blockedRun.ExitCode) tempHintMatched=$($blockedReport.error -match '临时目录不可用或不可写')"
+    }
+    Add-Result 'unavailable temp directory gives actionable diagnostic' $blockedOk $blockedDetail
 
     Write-Host "Running tray bootstrap, single-instance and autostart integration..."
     $trayRoot = Join-Path ([IO.Path]::GetTempPath()) "SilentUpdate-Tray-$runId"
@@ -254,6 +296,10 @@ try {
 }
 catch {
     Add-Result 'release test harness' $false $_.Exception.Message
+}
+
+if ($extractDir -and (Test-Path -LiteralPath $extractDir)) {
+    Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 $passedCount = @($results | Where-Object { $_.ok }).Count

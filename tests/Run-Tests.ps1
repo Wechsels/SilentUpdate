@@ -396,6 +396,8 @@ Invoke-Test 'Installation is idempotent and deployed uninstall removes task, shi
         Assert-True (-not [bool]$task.Settings.IdleSettings.StopOnIdleEnd) 'Task must not stop when the user resumes activity.'
         Assert-True (-not [bool]$task.Settings.RunOnlyIfIdle) 'Task must run regardless of Task Scheduler idle heuristics.'
         Assert-True (Test-Path -LiteralPath $first.CommandPath) 'CLI shim was not written.'
+        $installedMetadata = [IO.File]::ReadAllText((Join-Path $runtime 'install.json'), (New-Object Text.UTF8Encoding($false))) | ConvertFrom-Json
+        Assert-True ([string]$installedMetadata.runLevel -eq 'Limited' -and [bool]$installedMetadata.elevated -eq $false) 'install.json must record Limited runLevel and elevated=false by default.'
         $foreignRoot = Join-Path $tempBase 'other-deployment'
         Assert-True (-not (Test-SUMonitorTaskOwner -Task $task -RuntimeRoot $foreignRoot)) 'Task was accepted for the wrong runtime.'
         $collision = $false

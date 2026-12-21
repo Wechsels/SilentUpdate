@@ -558,6 +558,14 @@ function Invoke-SUMaintenance {
             $pendingCount = @((Read-SUState).queue | Where-Object { $null -ne $_ }).Count
             return [pscustomobject]@{ RunId = $runId; Outcome = 'paused'; Reason = 'stop_requested'; Reasons = @('stop_requested'); Processed = 0; Succeeded = 0; Failed = 0; Pending = $pendingCount }
         }
+        if ((Test-SUAdminModeEnabled -Config $Config) -and -not (Test-SUElevated)) {
+            [void](Update-SUMaintenancePauseState -Reasons @('elevation_required') -Snapshot $null -Config $Config -Phase 'blocked')
+            $pendingCount = @((Read-SUState).queue | Where-Object { $null -ne $_ }).Count
+            return [pscustomobject]@{
+                RunId = $runId; Outcome = 'blocked'; Reason = 'elevation_required'; Reasons = @('elevation_required')
+                Processed = 0; Succeeded = 0; Failed = 0; Pending = $pendingCount
+            }
+        }
         if ($control.manualPaused -and -not $manual) {
             [void](Update-SUMaintenancePauseState -Reasons @('manual_paused') -Snapshot $null -Config $Config -Phase 'paused')
             $pendingCount = @((Read-SUState).queue | Where-Object { $null -ne $_ }).Count

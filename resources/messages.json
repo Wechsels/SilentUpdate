@@ -10,6 +10,7 @@
   "error.winget_missing": "未找到 winget.exe，请先安装或更新“应用安装程序”。",
   "error.install_busy": "现有维护任务在 {0} 秒内未自然结束，安装已中止；未强制终止任何安装程序。",
   "error.uninstall_busy": "现有维护任务在 {0} 秒内未自然结束，卸载已中止；计划任务和文件均保留。",
+  "error.elevation_required_install": "管理员模式已启用，但当前进程未以管理员权限运行，无法注册以最高权限运行的计划任务。请通过应用授权（以管理员身份运行）或在管理员终端中重新执行安装。",
 
   "help.text": "SilentUpdate · Windows 应用更新工具\n\n用法：silentupdate <命令> [选项]\n\n  status [--json]                  查看当前运行状态\n  queue [--json]                   查看待处理队列\n  history [--status 状态] [-n 数量] [--json]\n                                   查看更新历史（默认 20 条；状态：success、failed、skipped）\n  logs [-n 数量] [--json]          查看最近日志（默认 80 行）\n  check [--json]                   预览更新，不安装或改动队列\n  update                           手动执行维护，跳过空闲、暂停与时段限制\n  pause [--minutes 分钟]           暂停自动维护（1..10080 分钟；省略则无限期暂停）\n  resume                           恢复自动维护并清除暂停截止时间\n  config [--json]                  查看当前有效配置\n  uninstall                        卸载后台任务、命令入口和运行目录，删除本地数据\n  version                          显示版本\n  help                             显示本帮助\n\n默认仅在电脑空闲且通过安全检查后更新当前用户范围内的软件。\n用户恢复操作后，允许当前安装结束，后续项目留在队列中。\n手动维护仍遵守资源检查、冲突检测和重试次数上限。\n如需同时移除托盘自启，请使用设置窗口中的“关于 → 完整卸载”。",
 
@@ -22,6 +23,8 @@
   "cli.invalid_pause_minutes": "暂停分钟数必须在 1 到 10080 之间，收到：{0}。",
   "cli.invalid_count": "数量必须是正整数，收到：{0}。",
   "cli.invalid_status": "无效的历史状态筛选：{0}（可选：success、failed、skipped）。",
+  "elevation.cancelled": "需要管理员授权才能继续，但已取消用户账户控制（UAC）授权。",
+  "elevation.failed": "请求管理员权限或提权执行失败：{0}",
 
   "status.title": "SilentUpdate 当前状态",
   "status.separator": "------------------------------------------------------------",
@@ -112,6 +115,7 @@
   "reason.system_component_or_driver": "驱动程序、运行时或系统组件不自动更新",
   "reason.scope_machine": "机器级安装需要管理员权限，已跳过以避免 UAC 打扰",
   "reason.scope_unknown": "无法确认安装作用域，已按安全策略跳过",
+  "reason.elevation_required": "管理员模式已启用，但当前进程未以管理员权限运行，无法执行机器范围更新",
   "reason.no_applicable_installer": "清单中没有适用于此电脑的安装程序",
   "reason.inspection_failed": "无法读取安装包静默安装能力",
   "reason.unsafe_interactive_installer": "无法确认可静默安装，已跳过以避免交互窗口",

@@ -198,6 +198,8 @@ try {
         Assert-True ([int]$defaults.schedule.maxPackagesPerRun -eq 0) 'Default maxPackagesPerRun must be 0 (unlimited).'
         Assert-True ($null -ne $defaults.winget.PSObject.Properties['includeIds']) 'Default winget.includeIds is missing.'
         Assert-True (@($defaults.winget.includeIds).Count -eq 0) 'Default winget.includeIds must be empty.'
+        Assert-True ($null -ne $defaults.PSObject.Properties['elevation']) 'Default elevation section is missing.'
+        Assert-True ([bool]$defaults.elevation.enabled -eq $false) 'Default elevation.enabled must be false.'
 
         Set-PolicyConfigJson -Root $root -Json '{"monitor":{"intervalSeconds":120},"safety":{"cpu":{"thresholdPercent":50}},"winget":{"sources":["winget"],"excludeIds":["Legacy.*"]}}'
         $merged = Read-SUConfig
@@ -210,6 +212,7 @@ try {
         Assert-True ([int]$merged.schedule.maxPackagesPerRun -eq 0) 'Old config did not receive maxPackagesPerRun default.'
         Assert-True ($null -ne $merged.winget.PSObject.Properties['includeIds']) 'Old config did not receive winget.includeIds default.'
         Assert-True (@($merged.winget.includeIds).Count -eq 0) 'Old config includeIds default should be empty.'
+        Assert-True ($null -ne $merged.PSObject.Properties['elevation'] -and [bool]$merged.elevation.enabled -eq $false) 'Old config did not receive elevation.enabled=false default.'
         Test-SUConfig -Config $merged
 
         Set-PolicyConfigJson -Root $root -Json '{}'
@@ -276,7 +279,11 @@ try {
             @{ Name = 'regex list not array'; Mutate = { param($c) $c.winget.excludeNamePatterns = '(?i)driver' } },
             @{ Name = 'safe cancel list number'; Mutate = { param($c) $c.interruption.safeCancelPackageIds = @(7) } },
             @{ Name = 'logging too small'; Mutate = { param($c) $c.logging.maxFileBytes = 512 } },
-            @{ Name = 'install directory not string'; Mutate = { param($c) $c.install.commandDirectory = 5 } }
+            @{ Name = 'install directory not string'; Mutate = { param($c) $c.install.commandDirectory = 5 } },
+            @{ Name = 'elevation not object'; Mutate = { param($c) $c.elevation = $true } },
+            @{ Name = 'elevation enabled string'; Mutate = { param($c) $c.elevation.enabled = 'true' } },
+            @{ Name = 'elevation enabled number'; Mutate = { param($c) $c.elevation.enabled = 1 } },
+            @{ Name = 'elevation enabled null'; Mutate = { param($c) $c.elevation.enabled = $null } }
         )
         foreach ($case in $invalidCases) {
             $bad = Get-SUDefaultConfig
@@ -296,7 +303,8 @@ try {
             @{ Name = 'enabled window'; Mutate = { param($c) $c.schedule.window.enabled = $true; $c.schedule.window.start = '00:00'; $c.schedule.window.end = '23:59'; $c.schedule.window.days = @(0) } },
             @{ Name = 'include whitelist'; Mutate = { param($c) $c.winget.includeIds = @('Google.*', '*PowerToys*') } },
             @{ Name = 'whitelist and pattern regex'; Mutate = { param($c) $c.winget.excludeNamePatterns = @('(?i)\b(driver|firmware)\b') } },
-            @{ Name = 'disabled compute empty list'; Mutate = { param($c) $c.safety.compute.enabled = $false; $c.safety.compute.processNames = @() } }
+            @{ Name = 'disabled compute empty list'; Mutate = { param($c) $c.safety.compute.enabled = $false; $c.safety.compute.processNames = @() } },
+            @{ Name = 'elevation enabled'; Mutate = { param($c) $c.elevation.enabled = $true } }
         )
         foreach ($case in $validCases) {
             $good = Get-SUDefaultConfig
@@ -699,6 +707,215 @@ try {
         }
         finally {
             Restore-PolicyModuleMocks
+        }
+    }
+
+    Invoke-PolicyTest 'Elevation mode blocks maintenance with elevation_required without consuming queue or daily quota' {
+        $root = New-PolicyRoot 'elevation-maintenance-guard'
+        $config = Read-SUConfig
+        $config.elevation.enabled = $true
+        Write-PolicyConfigObject -Root $root -Config $config
+        $today = Get-SULocalDateText
+        $state = Read-SUState
+        $state.lastFullRunDate = $today
+        $state.nextDiscoveryAtUtc = [DateTime]::UtcNow.AddDays(1).ToString('o')
+        $state.queue = @((New-PolicyQueueItem 'Keep.Elev'))
+        $state.lastPauseReasons = @()
+        Write-SUState -State $state
+
+        $originalElevated = Get-ModuleFunctionBody 'Test-SUElevated'
+        try {
+            Set-ModuleFunction 'Test-SUElevated' { return $false }
+            $manual = Invoke-SUMaintenance -Trigger manual -Config $config -RootPath $root
+            Assert-True ($manual.Outcome -eq 'blocked' -and $manual.Reason -eq 'elevation_required') "Manual maintenance should be blocked with elevation_required, got $($manual.Outcome)/$($manual.Reason)."
+            Assert-True (@($manual.Reasons) -contains 'elevation_required' -and [int]$manual.Pending -eq 1) 'Manual blocked result should report elevation_required and pending queue.'
+            $afterManual = Read-SUState
+            Assert-True (@($afterManual.queue).Count -eq 1 -and $afterManual.queue[0].Id -eq 'Keep.Elev' -and [int]$afterManual.queue[0].AttemptsToday -eq 0) 'Manual guard must preserve queue items and attempts.'
+            Assert-True ([string]$afterManual.lastFullRunDate -eq $today) 'Manual guard must not consume daily full-run quota.'
+            Assert-True ($afterManual.phase -eq 'blocked' -and @($afterManual.lastPauseReasons) -contains 'elevation_required') 'Manual guard should persist blocked elevation_required state.'
+
+            $auto = Invoke-SUMaintenance -Trigger automatic -Config $config -RootPath $root
+            Assert-True ($auto.Outcome -eq 'blocked' -and $auto.Reason -eq 'elevation_required') "Automatic maintenance should be blocked with elevation_required, got $($auto.Outcome)/$($auto.Reason)."
+            $afterAuto = Read-SUState
+            Assert-True (@($afterAuto.queue).Count -eq 1 -and $afterAuto.queue[0].Id -eq 'Keep.Elev' -and [int]$afterAuto.queue[0].AttemptsToday -eq 0) 'Automatic guard must preserve queue items and attempts.'
+            Assert-True ([string]$afterAuto.lastFullRunDate -eq $today) 'Automatic guard must not clear daily full-run marker.'
+
+            Set-ModuleFunction 'Test-SUElevated' { return $true }
+            Set-PolicyWindowExcludingNow -Config $config
+            $elevatedRun = Invoke-SUMaintenance -Trigger automatic -Config $config -RootPath $root
+            Assert-True ($elevatedRun.Outcome -eq 'paused' -and $elevatedRun.Reason -eq 'outside_window') "Elevated process must pass the guard and reach normal window logic, got $($elevatedRun.Outcome)/$($elevatedRun.Reason)."
+        }
+        finally {
+            Set-ModuleFunction 'Test-SUElevated' $originalElevated
+        }
+    }
+
+    Invoke-PolicyTest 'Monitor task registration selects Highest only when elevation mode is enabled' {
+        $root = New-PolicyRoot 'task-runlevel'
+        $scripts = Join-Path $root 'scripts'
+        if (-not (Test-Path -LiteralPath $scripts)) { [void](New-Item -ItemType Directory -Path $scripts -Force) }
+        [IO.File]::WriteAllText((Join-Path $scripts 'start-hidden.vbs'), "' test launcher")
+        $config = Read-SUConfig
+        $global:SUPolicyTaskMock = @{ PrincipalRunLevel = $null; Registered = $false; Description = $null; Root = $root }
+        $mockNames = @(
+            'New-ScheduledTaskAction', 'New-ScheduledTaskTrigger', 'New-ScheduledTaskSettingsSet',
+            'New-ScheduledTaskPrincipal', 'Register-ScheduledTask', 'Get-ScheduledTask', 'Get-ScheduledTaskInfo'
+        )
+        try {
+            & $script:Module { param($n, $b) Set-Item -Path ("function:script:" + $n) -Value $b } 'New-ScheduledTaskAction' {
+                [CmdletBinding()]
+                param([string]$Execute, [string]$Argument)
+                return [pscustomobject]@{ Execute = $Execute; Arguments = $Argument }
+            }
+            & $script:Module { param($n, $b) Set-Item -Path ("function:script:" + $n) -Value $b } 'New-ScheduledTaskTrigger' {
+                [CmdletBinding()]
+                param([switch]$AtLogOn, [string]$User, [switch]$Once, [object]$At, [object]$RepetitionInterval)
+                return [pscustomobject]@{}
+            }
+            & $script:Module { param($n, $b) Set-Item -Path ("function:script:" + $n) -Value $b } 'New-ScheduledTaskSettingsSet' {
+                [CmdletBinding()]
+                param(
+                    [switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries,
+                    [switch]$StartWhenAvailable, [switch]$DontStopOnIdleEnd,
+                    [int]$Priority, [object]$ExecutionTimeLimit, [int]$RestartCount,
+                    [object]$RestartInterval, [string]$MultipleInstances
+                )
+                return [pscustomobject]@{ MultipleInstances = $MultipleInstances; Enabled = $true }
+            }
+            & $script:Module { param($n, $b) Set-Item -Path ("function:script:" + $n) -Value $b } 'New-ScheduledTaskPrincipal' {
+                [CmdletBinding()]
+                param([string]$UserId, [string]$LogonType, [string]$RunLevel)
+                $global:SUPolicyTaskMock.PrincipalRunLevel = [string]$RunLevel
+                return [pscustomobject]@{ RunLevel = [string]$RunLevel; LogonType = [string]$LogonType }
+            }
+            & $script:Module { param($n, $b) Set-Item -Path ("function:script:" + $n) -Value $b } 'Register-ScheduledTask' {
+                [CmdletBinding()]
+                param(
+                    [string]$TaskName, [string]$TaskPath, [object]$Action, [object[]]$Trigger,
+                    [object]$Settings, [object]$Principal, [string]$Description, [switch]$Force
+                )
+                $global:SUPolicyTaskMock.Registered = $true
+                $global:SUPolicyTaskMock.Description = $Description
+                return [pscustomobject]@{ TaskName = $TaskName }
+            }
+            & $script:Module { param($n, $b) Set-Item -Path ("function:script:" + $n) -Value $b } 'Get-ScheduledTask' {
+                [CmdletBinding()]
+                param([string]$TaskName, [string]$TaskPath)
+                if (-not [bool]$global:SUPolicyTaskMock.Registered) { return $null }
+                $mockRoot = [string]$global:SUPolicyTaskMock.Root
+                $mockVbs = Join-Path $mockRoot 'scripts\start-hidden.vbs'
+                return [pscustomobject]@{
+                    TaskName = $TaskName
+                    TaskPath = '\'
+                    State = 'Ready'
+                    Actions = @([pscustomobject]@{ Execute = (Join-Path $env:SystemRoot 'System32\wscript.exe'); Arguments = "//B //Nologo `"$mockVbs`"" })
+                    Principal = [pscustomobject]@{ LogonType = 'Interactive'; RunLevel = [string]$global:SUPolicyTaskMock.PrincipalRunLevel }
+                    Settings = [pscustomobject]@{ MultipleInstances = 'IgnoreNew'; Enabled = $true }
+                }
+            }
+            & $script:Module { param($n, $b) Set-Item -Path ("function:script:" + $n) -Value $b } 'Get-ScheduledTaskInfo' {
+                [CmdletBinding()]
+                param([string]$TaskName, [string]$TaskPath)
+                return [pscustomobject]@{ LastRunTime = $null; LastTaskResult = $null; NextRunTime = $null; NumberOfMissedRuns = 0 }
+            }
+
+            $config.elevation.enabled = $false
+            $limitedStatus = Register-SUMonitorTask -RuntimeRoot $root -TaskName 'SU-Policy-Mock-Task' -Config $config -UserId 'TEST\User'
+            Assert-True ([string]$global:SUPolicyTaskMock.PrincipalRunLevel -eq 'Limited') 'Limited mode must register principal with RunLevel Limited.'
+            Assert-True ([string]$limitedStatus.RunLevel -eq 'Limited') 'Get-SUTaskStatus must return RunLevel Limited.'
+
+            $global:SUPolicyTaskMock.Registered = $false
+            $global:SUPolicyTaskMock.PrincipalRunLevel = $null
+            $config.elevation.enabled = $true
+            $highestStatus = Register-SUMonitorTask -RuntimeRoot $root -TaskName 'SU-Policy-Mock-Task' -Config $config -UserId 'TEST\User'
+            Assert-True ([string]$global:SUPolicyTaskMock.PrincipalRunLevel -eq 'Highest') 'Elevation mode must register principal with RunLevel Highest.'
+            Assert-True ([string]$highestStatus.RunLevel -eq 'Highest') 'Get-SUTaskStatus must return RunLevel Highest.'
+            Assert-True ([string]$global:SUPolicyTaskMock.Description -match 'highest privileges') 'Highest task description should not claim limited rights.'
+            Assert-True ((Get-SUMonitorTaskRunLevel -Config (Get-SUDefaultConfig)) -eq 'Limited') 'Default config task run level must stay Limited.'
+        }
+        finally {
+            & $script:Module {
+                param($names)
+                foreach ($name in $names) { Remove-Item -Path ("function:script:" + $name) -ErrorAction SilentlyContinue }
+            } $mockNames
+            Remove-Variable -Name SUPolicyTaskMock -Scope Global -ErrorAction SilentlyContinue
+        }
+    }
+
+    Invoke-PolicyTest 'CLI update and Highest uninstall elevation path is mockable without real UAC' {
+        $root = New-PolicyRoot 'cli-elevation'
+        $config = Read-SUConfig
+        Write-PolicyConfigObject -Root $root -Config $config
+        $fakeScript = Join-Path $root 'fake-cli.ps1'
+        $fakeText = @(
+            'param([string]$Command = "", [Parameter(ValueFromRemainingArguments=$true)][string[]]$Rest = @())'
+            'Write-Host ("CHILD-OUT:" + $Command + ":" + ($Rest -join ","))'
+            'exit 7'
+        ) -join "`r`n"
+        [IO.File]::WriteAllText($fakeScript, $fakeText, (New-Object Text.UTF8Encoding($false)))
+
+        $originalElevated = Get-ModuleFunctionBody 'Test-SUElevated'
+        $originalStart = Get-ModuleFunctionBody 'Invoke-SUStartProcess'
+        $global:SUPolicyElevMock = @{ Calls = New-Object 'System.Collections.Generic.List[object]' }
+        try {
+            Set-ModuleFunction 'Test-SUElevated' { return $false }
+            Set-ModuleFunction 'Invoke-SUStartProcess' {
+                param([string]$FilePath, [string]$ArgumentList, [string]$Verb, [switch]$Wait, [switch]$PassThru)
+                $global:SUPolicyElevMock.Calls.Add([pscustomobject]@{
+                    FilePath = $FilePath; ArgumentList = $ArgumentList; Verb = $Verb; Wait = [bool]$Wait; PassThru = [bool]$PassThru
+                })
+                return (Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WindowStyle Hidden -Wait -PassThru)
+            }
+            Assert-True ($null -eq (Invoke-SUCommandElevation -Command 'status' -ScriptPath $fakeScript 4>$null)) 'Read-only command must not request elevation.'
+            Assert-True ($null -eq (Invoke-SUCommandElevation -Command 'update' -ScriptPath $fakeScript 4>$null)) 'Elevation disabled must not request elevation.'
+            Assert-True ($global:SUPolicyElevMock.Calls.Count -eq 0) 'No elevation process should start when elevation is disabled or command is read-only.'
+
+            $config.elevation.enabled = $true
+            Write-PolicyConfigObject -Root $root -Config $config
+            $updateCode = Invoke-SUCommandElevation -Command 'update' -Arguments @('x') -ScriptPath $fakeScript 4>$null
+            Assert-True ($updateCode -eq 7) "Update elevation should propagate child exit code 7, got $updateCode."
+            Assert-True ($global:SUPolicyElevMock.Calls.Count -eq 1) 'Update elevation should start one elevated process.'
+            Assert-True ([string]$global:SUPolicyElevMock.Calls[0].Verb -eq 'RunAs' -and [bool]$global:SUPolicyElevMock.Calls[0].Wait -and [bool]$global:SUPolicyElevMock.Calls[0].PassThru) 'Update elevation must use RunAs, Wait and PassThru.'
+            Assert-True ([string]$global:SUPolicyElevMock.Calls[0].FilePath -match 'powershell\.exe$') 'Elevation must launch Windows PowerShell.'
+            Assert-True ($null -eq $env:SILENTUPDATE_ELEVATED_CHILD) 'Elevated child marker must be restored after launch.'
+
+            $env:SILENTUPDATE_ELEVATED_CHILD = '1'
+            try {
+                Assert-True ($null -eq (Invoke-SUCommandElevation -Command 'update' -ScriptPath $fakeScript 4>$null)) 'Elevated child must not recursively elevate.'
+            }
+            finally {
+                Remove-Item Env:\SILENTUPDATE_ELEVATED_CHILD -ErrorAction SilentlyContinue
+            }
+
+            $metadataPath = Join-Path $root 'install.json'
+            [IO.File]::WriteAllText($metadataPath, '{"product":"SilentUpdate","taskName":"No-Such-Elevation-Task","runLevel":"Limited","elevated":false}', (New-Object Text.UTF8Encoding($false)))
+            Assert-True (-not (Test-SUUninstallNeedsElevation -Config $config -Metadata (Get-SUInstalledMetadata))) 'Limited metadata must not request elevation for uninstall.'
+            $limitedUninstall = Invoke-SUCommandElevation -Command 'uninstall' -ScriptPath $fakeScript 4>$null
+            Assert-True ($null -eq $limitedUninstall) 'Uninstall of Limited task must not request elevation.'
+            Assert-True ($global:SUPolicyElevMock.Calls.Count -eq 1) 'Limited uninstall should not start an elevated process.'
+
+            [IO.File]::WriteAllText($metadataPath, '{"product":"SilentUpdate","taskName":"No-Such-Elevation-Task","runLevel":"Highest","elevated":true}', (New-Object Text.UTF8Encoding($false)))
+            Assert-True (Test-SUUninstallNeedsElevation -Config $config -Metadata (Get-SUInstalledMetadata)) 'Highest metadata must request elevation for uninstall.'
+            $highestUninstall = Invoke-SUCommandElevation -Command 'uninstall' -ScriptPath $fakeScript 4>$null
+            Assert-True ($highestUninstall -eq 7) "Highest uninstall should elevate and propagate exit code 7, got $highestUninstall."
+            Assert-True ($global:SUPolicyElevMock.Calls.Count -eq 2) 'Highest uninstall must start an elevated process.'
+
+            Set-ModuleFunction 'Test-SUElevated' { return $true }
+            Assert-True ($null -eq (Invoke-SUCommandElevation -Command 'update' -ScriptPath $fakeScript 4>$null)) 'Already elevated process must not request elevation.'
+
+            Set-ModuleFunction 'Test-SUElevated' { return $false }
+            Set-ModuleFunction 'Invoke-SUStartProcess' {
+                param([string]$FilePath, [string]$ArgumentList, [string]$Verb, [switch]$Wait, [switch]$PassThru)
+                throw (New-Object System.ComponentModel.Win32Exception(1223))
+            }
+            $cancelCode = Invoke-SUCommandElevation -Command 'update' -ScriptPath $fakeScript 4>$null
+            Assert-True ($cancelCode -eq 2) "UAC cancellation should return exit code 2, got $cancelCode."
+        }
+        finally {
+            Set-ModuleFunction 'Test-SUElevated' $originalElevated
+            Set-ModuleFunction 'Invoke-SUStartProcess' $originalStart
+            Remove-Variable -Name SUPolicyElevMock -Scope Global -ErrorAction SilentlyContinue
+            Remove-Item Env:\SILENTUPDATE_ELEVATED_CHILD -ErrorAction SilentlyContinue
         }
     }
 

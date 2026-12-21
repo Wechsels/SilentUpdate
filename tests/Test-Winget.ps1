@@ -43,6 +43,38 @@ $originalUpgrades = Get-ModuleFunctionBody 'Get-SUWingetUpgrades'
 $originalArp = Get-ModuleFunctionBody 'Get-SUArpEntries'
 $originalPackageInfo = Get-ModuleFunctionBody 'Get-SUWingetPackageInfo'
 
+$mockStartWingetProcess = {
+    param(
+        [string]$FilePath,
+        [string]$ArgumentList,
+        [string]$RedirectStandardOutput,
+        [string]$RedirectStandardError
+    )
+    $state = $global:SUWingetTestMock
+    [void]$state.UpdateCalls.Add([pscustomobject]@{
+        FilePath = $FilePath
+        ArgumentList = $ArgumentList
+        RedirectStandardOutput = $RedirectStandardOutput
+        RedirectStandardError = $RedirectStandardError
+    })
+    if (-not [string]::IsNullOrEmpty($RedirectStandardOutput)) {
+        [IO.File]::WriteAllText($RedirectStandardOutput, [string]$state.UpdateStdOut)
+    }
+    if (-not [string]::IsNullOrEmpty($RedirectStandardError)) {
+        [IO.File]::WriteAllText($RedirectStandardError, [string]$state.UpdateStdErr)
+    }
+    $fake = [pscustomobject]@{
+        Id = 4242
+        HasExited = $true
+        ExitCode = [int]$state.UpdateExitCode
+    }
+    $fake | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }
+    $fake | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { }
+    $fake | Add-Member -MemberType ScriptMethod -Name CloseMainWindow -Value { return $false }
+    $fake | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+    return $fake
+}
+
 $mockCapture = {
     param([string]$FilePath, [string[]]$Arguments, [int]$TimeoutSeconds)
     $state = $global:SUWingetTestMock
@@ -424,7 +456,173 @@ try {
         Assert-True (-not [bool]$failedPlan.DiscoverySucceeded -and @($failedPlan.All).Count -eq 0) 'Discovery failure must not look like zero updates.'
 
         $updateDef = [string](Get-Command Invoke-SUPackageUpdate).Definition
-        Assert-True ($updateDef -match "--scope'\s*,\s*'user'") 'Update command must keep --scope user.'
+        Assert-True ($updateDef -match 'Get-SUPackageUpdateArguments') 'Update command must build scope-aware arguments.'
+        $legacyArgs = @(Get-SUPackageUpdateArguments -Package ([pscustomobject]@{ Id = 'Legacy.App'; Name = 'Legacy'; Source = 'winget'; Scope = 'Machine'; FromVersion = '1'; ToVersion = '2' }) -Config (Get-SUDefaultConfig))
+        Assert-True (($legacyArgs -join ' ') -match '--scope user') 'Legacy config must keep --scope user.'
+    }
+
+    Invoke-TestCase 'Elevation mode allows machine scope while preserving unknown, filter and unsafe rules' {
+        Set-ModuleFunction 'Get-SUWingetUpgrades' $mockUpgrades
+        Set-ModuleFunction 'Get-SUArpEntries' $mockArp
+        Set-ModuleFunction 'Get-SUWingetPackageInfo' $mockPackageInfo
+
+        Initialize-MockState
+        $packages = @(
+            (New-DiscoveryPackage -Name 'Machine App' -Id 'Allowed.Machine' -Version '1.0' -Available '2.0'),
+            (New-DiscoveryPackage -Name 'User App' -Id 'Allowed.User' -Version '1.0' -Available '2.0'),
+            (New-DiscoveryPackage -Name 'Unknown App' -Id 'Allowed.Unknown' -Version '1.0' -Available '2.0'),
+            (New-DiscoveryPackage -Name 'Unsafe App' -Id 'Allowed.Unsafe' -Version '1.0' -Available '2.0'),
+            (New-DiscoveryPackage -Name 'VCRedist' -Id 'Microsoft.VCRedist.2015' -Version '1.0' -Available '2.0')
+        )
+        $global:SUWingetTestMock.Discovery = [pscustomobject]@{
+            Ok = $true; Packages = $packages; ErrorCode = $null; ErrorText = $null; ExitCode = 0
+        }
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Machine App'; DisplayVersion = '1.0'; Scope = 'Machine'; RegistryKey = 'm1' },
+            [pscustomobject]@{ DisplayName = 'User App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u1' },
+            [pscustomobject]@{ DisplayName = 'Unsafe App'; DisplayVersion = '1.0'; Scope = 'Machine'; RegistryKey = 'm2' },
+            [pscustomobject]@{ DisplayName = 'VCRedist'; DisplayVersion = '1.0'; Scope = 'Machine'; RegistryKey = 'm3' }
+        )
+        $global:SUWingetTestMock.InfoById = @{
+            'Allowed.Unsafe' = [pscustomobject]@{
+                Ok = $true; Applicable = $true; InstallerTypes = @('exe'); SilentSafe = $false; Error = $null; ProcessId = 1
+            }
+        }
+
+        $config = Get-SUDefaultConfig
+        $config.elevation.enabled = $true
+        $plan = Get-SUUpgradePlan -Config $config
+        $reasons = @{}
+        foreach ($item in @($plan.All)) { $reasons[([string]$item.Id)] = [string]$item.ReasonCode }
+        $eligible = @($plan.Eligible | ForEach-Object { [string]$_.Id })
+        Assert-True ($eligible -contains 'Allowed.Machine') 'Elevation mode must allow machine-scope candidates without rejecting for missing admin rights.'
+        Assert-True ($eligible -contains 'Allowed.User') 'Elevation mode must keep user-scope candidates.'
+        Assert-True ($eligible -notcontains 'Allowed.Unknown' -and $reasons['Allowed.Unknown'] -eq 'scope_unknown') 'Elevation mode must keep conservative unknown-scope skipping.'
+        Assert-True ($reasons['Allowed.Unsafe'] -eq 'unsafe_interactive_installer') 'Unsafe installer rule must remain active in elevation mode.'
+        Assert-True ($reasons['Microsoft.VCRedist.2015'] -eq 'excluded_id') 'Exclusion rule must remain active in elevation mode.'
+        Assert-True (@($plan.All).Count -eq 5) 'Elevation mode plan must retain all candidates.'
+
+        $config.winget.skipUnknownScope = $false
+        $planUnknown = Get-SUUpgradePlan -Config $config
+        $eligibleUnknown = @($planUnknown.Eligible | ForEach-Object { [string]$_.Id })
+        Assert-True ($eligibleUnknown -contains 'Allowed.Unknown') 'skipUnknownScope=false should allow unknown-scope candidates when elevation mode is on.'
+
+        $config.winget.onlyUserScope = $true
+        $config.winget.skipUnknownScope = $true
+        $config.elevation.enabled = $false
+        $planLegacy = Get-SUUpgradePlan -Config $config
+        $legacyReasons = @{}
+        foreach ($item in @($planLegacy.All)) { $legacyReasons[([string]$item.Id)] = [string]$item.ReasonCode }
+        Assert-True ($legacyReasons['Allowed.Machine'] -eq 'scope_machine') 'Legacy mode must still skip machine scope with reason.scope_machine.'
+        Assert-True (@($planLegacy.Eligible | Where-Object { [string]$_.Id -eq 'Allowed.Machine' }).Count -eq 0) 'Legacy mode must not allow machine scope.'
+    }
+
+    Invoke-TestCase 'Elevation mode selects winget scope arguments and scope-aware ARP verification' {
+        Set-ModuleFunction 'Get-SUWingetUpgrades' $mockUpgrades
+        Set-ModuleFunction 'Get-SUArpEntries' $mockArp
+        Set-ModuleFunction 'Get-SUWingetPackageInfo' $mockPackageInfo
+        Set-ModuleFunction 'Get-SUWingetExecutable' $mockExecutable
+        Set-ModuleFunction 'Start-SUWingetProcess' $mockStartWingetProcess
+
+        $legacy = Get-SUDefaultConfig
+        $admin = Get-SUDefaultConfig
+        $admin.elevation.enabled = $true
+        $cases = @(
+            @{ Name = 'legacy-machine'; Config = $legacy; Scope = 'Machine'; ExpectScope = @('--scope', 'user') },
+            @{ Name = 'legacy-unknown'; Config = $legacy; Scope = 'Unknown'; ExpectScope = @('--scope', 'user') },
+            @{ Name = 'admin-machine'; Config = $admin; Scope = 'Machine'; ExpectScope = @('--scope', 'machine') },
+            @{ Name = 'admin-user'; Config = $admin; Scope = 'User'; ExpectScope = @('--scope', 'user') },
+            @{ Name = 'admin-unknown'; Config = $admin; Scope = 'Unknown'; ExpectScope = @() }
+        )
+        foreach ($case in $cases) {
+            $package = [pscustomobject]@{
+                Id = 'Case.App'; Name = 'Case App'; Source = 'winget'; Scope = $case.Scope
+                FromVersion = '1.0'; ToVersion = '2.0'
+            }
+            $arguments = @(Get-SUPackageUpdateArguments -Package $package -Config $case.Config)
+            $text = ConvertTo-SUArgumentString -Arguments $arguments
+            if (@($case.ExpectScope).Count -gt 0) {
+                Assert-True ($text -match ([regex]::Escape(($case.ExpectScope -join ' ')))) "$($case.Name) expected $($case.ExpectScope -join ' '), got $text"
+            }
+            else {
+                Assert-True ($text -notmatch '--scope') "admin-unknown must omit --scope, got $text"
+            }
+        }
+        $quotedPackage = [pscustomobject]@{
+            Id = 'Vendor App "x"'; Name = 'Vendor App'; Source = 'winget'; Scope = 'Machine'
+            FromVersion = '1.0 build 2'; ToVersion = '2.0 build 3'
+        }
+        $quotedText = ConvertTo-SUArgumentString -Arguments @(Get-SUPackageUpdateArguments -Package $quotedPackage -Config $admin)
+        Assert-True ($quotedText -match '--id "Vendor App \\"x\\""') 'Package ID with quote must be quoted correctly.'
+        Assert-True ($quotedText -match '--version "2\.0 build 3"') 'Package version with spaces must be quoted correctly.'
+        Assert-True ($quotedText -match '--scope machine') 'Machine scope argument must be present with quoting test.'
+
+        $packageMachine = [pscustomobject]@{
+            Id = 'Scope.App'; Name = 'Scope App'; Source = 'winget'; Scope = 'Machine'
+            FromVersion = '1.0'; ToVersion = '2.0'
+        }
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateCalls = New-Object 'System.Collections.Generic.List[object]'
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateStdErr = ''
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Scope App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u1' },
+            [pscustomobject]@{ DisplayName = 'Scope App'; DisplayVersion = '2.0'; Scope = 'Machine'; RegistryKey = 'm1' }
+        )
+        $result = Invoke-SUPackageUpdate -Package $packageMachine -Config $admin
+        Assert-True ($result.Status -eq 'success' -and $result.AfterVersion -eq '2.0') "Machine update should verify machine ARP and succeed, got status=$($result.Status) error=$($result.ErrorCode) text=$($result.ErrorText) after=$($result.AfterVersion)"
+        Assert-True ($global:SUWingetTestMock.UpdateCalls.Count -eq 1) 'Machine update should start winget once.'
+        Assert-True ($global:SUWingetTestMock.UpdateCalls[0].ArgumentList -match '--scope machine') 'Machine update must pass --scope machine.'
+
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateCalls = New-Object 'System.Collections.Generic.List[object]'
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateStdErr = ''
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Scope App'; DisplayVersion = '2.0'; Scope = 'User'; RegistryKey = 'u1' }
+        )
+        $packageUser = [pscustomobject]@{
+            Id = 'Scope.App'; Name = 'Scope App'; Source = 'winget'; Scope = 'User'
+            FromVersion = '1.0'; ToVersion = '2.0'
+        }
+        $userResult = Invoke-SUPackageUpdate -Package $packageUser -Config $admin
+        Assert-True ($userResult.Status -eq 'success') 'User update should verify user ARP.'
+        Assert-True ($global:SUWingetTestMock.UpdateCalls[0].ArgumentList -match '--scope user') 'User update in elevation mode must pass --scope user.'
+
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateCalls = New-Object 'System.Collections.Generic.List[object]'
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateStdErr = ''
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Scope App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u1' },
+            [pscustomobject]@{ DisplayName = 'Scope App'; DisplayVersion = '2.0'; Scope = 'Machine'; RegistryKey = 'm1' }
+        )
+        $packageUnknown = [pscustomobject]@{
+            Id = 'Scope.App'; Name = 'Scope App'; Source = 'winget'; Scope = 'Unknown'
+            FromVersion = '1.0'; ToVersion = '2.0'
+        }
+        $unknownResult = Invoke-SUPackageUpdate -Package $packageUnknown -Config $admin
+        Assert-True ($unknownResult.Status -eq 'success' -and $unknownResult.AfterVersion -eq '2.0') 'Unknown scope update should merge user and machine ARP versions.'
+        Assert-True ($global:SUWingetTestMock.UpdateCalls[0].ArgumentList -notmatch '--scope') 'Unknown scope update must not pass --scope.'
+
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateCalls = New-Object 'System.Collections.Generic.List[object]'
+        $global:SUWingetTestMock.UpdateStdOut = 'Successfully installed'
+        $global:SUWingetTestMock.UpdateStdErr = ''
+        $global:SUWingetTestMock.UpdateExitCode = 0
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'Scope App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u1' },
+            [pscustomobject]@{ DisplayName = 'Scope App'; DisplayVersion = '2.0'; Scope = 'Machine'; RegistryKey = 'm1' }
+        )
+        $legacyResult = Invoke-SUPackageUpdate -Package $packageMachine -Config $legacy
+        Assert-True ($legacyResult.Status -eq 'failed' -and $legacyResult.ErrorCode -eq 'version_not_changed') 'Legacy mode must keep user-scope ARP verification and --scope user.'
+        Assert-True ($global:SUWingetTestMock.UpdateCalls[0].ArgumentList -match '--scope user') 'Legacy mode must always pass --scope user.'
+        Assert-True ((Get-SUInstalledVersionForPackage -Package $packageMachine -Config $admin) -eq '2.0') 'Admin machine ARP lookup must select machine version.'
+        Assert-True ((Get-SUInstalledVersionForPackage -Package $packageUnknown -Config $admin) -eq '2.0') 'Admin unknown ARP lookup must merge scopes.'
+        Assert-True ((Get-SUInstalledVersionForPackage -Package $packageMachine -Config $legacy) -eq '1.0') 'Legacy ARP lookup must only use user scope.'
     }
 
     Invoke-TestCase 'Argument quoting and process capture timeout/error paths' {
@@ -499,6 +697,7 @@ finally {
     Set-ModuleFunction 'Get-SUWingetUpgrades' $originalUpgrades
     Set-ModuleFunction 'Get-SUArpEntries' $originalArp
     Set-ModuleFunction 'Get-SUWingetPackageInfo' $originalPackageInfo
+    & $script:Module { Remove-Item -Path 'function:Start-SUWingetProcess' -ErrorAction SilentlyContinue }
     Remove-Variable -Name SUWingetTestMock -Scope Global -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $tempRoot) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue

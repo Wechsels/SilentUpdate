@@ -157,6 +157,9 @@ $script:SUDefaultConfigJson = @'
   "history": {
     "maxEntries": 1000
   },
+  "elevation": {
+    "enabled": false
+  },
   "install": {
     "commandDirectory": "",
     "stopWaitSeconds": 45
@@ -628,6 +631,15 @@ function Test-SUConfig {
     else {
         $history = $historyProp.Value
         Test-SUConfigIntegerField -Object $history -Name 'maxEntries' -Path 'history.maxEntries' -Minimum 1 -Errors $errors
+    }
+
+    $elevationProp = Get-SUConfigFieldProperty -Object $Config -Name 'elevation'
+    if ($null -eq $elevationProp -or -not (Test-SUConfigObjectValue -Value $elevationProp.Value)) {
+        [void]$errors.Add('elevation has an invalid value or data type (expected an object)')
+    }
+    else {
+        $elevation = $elevationProp.Value
+        Test-SUConfigBooleanField -Object $elevation -Name 'enabled' -Path 'elevation.enabled' -Errors $errors
     }
 
     $installProp = Get-SUConfigFieldProperty -Object $Config -Name 'install'

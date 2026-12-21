@@ -5,6 +5,7 @@ $projectRoot = Split-Path -Parent $PSScriptRoot
 $modulePath = Join-Path $projectRoot 'src\SilentUpdate\SilentUpdate.psd1'
 Import-Module -Name $modulePath -Force
 Initialize-SUEnvironment -RootPath $projectRoot
+$script:Module = Get-Module SilentUpdate
 
 $manifest = Import-PowerShellDataFile -LiteralPath $modulePath
 $expectedVersion = [string]$manifest.ModuleVersion
@@ -37,6 +38,17 @@ function Assert-Throws {
     if (-not [string]::IsNullOrWhiteSpace($Pattern) -and $actual -notmatch $Pattern) {
         throw ("$Message (actual error: $actual)")
     }
+    return $actual
+}
+
+function Get-UpgradeModuleFunctionBody {
+    param([string]$Name)
+    return (& $script:Module { param($n) (Get-Item ("function:" + $n)).ScriptBlock } $Name)
+}
+
+function Set-UpgradeModuleFunction {
+    param([string]$Name, [scriptblock]$Body)
+    & $script:Module { param($n, $b) Set-Item -Path ("function:" + $n) -Value $b } $Name $Body
 }
 
 function Read-JsonFile {
@@ -194,6 +206,7 @@ try {
     Assert-True ([string]$metadata1.product -eq 'SilentUpdate') 'install.json product mismatch.'
     Assert-True ([string]$metadata1.runtimeRoot -eq [IO.Path]::GetFullPath($runtime1)) 'install.json runtimeRoot mismatch.'
     Assert-True ([string]$metadata1.version -eq $expectedVersion) "install.json version '$($metadata1.version)' does not match module version '$expectedVersion'."
+    Assert-True ([string]$metadata1.runLevel -eq 'Limited' -and [bool]$metadata1.elevated -eq $false) 'install.json should record Limited runLevel and elevated=false by default.'
     Assert-True (Test-Path -LiteralPath (Join-Path $runtime1 'scripts\silentupdate.ps1')) 'CLI script missing after install.'
     $shimText1 = [IO.File]::ReadAllText($first.CommandPath)
     Assert-True ($shimText1 -match 'SilentUpdate CLI shim') 'Shim marker missing.'
@@ -418,6 +431,82 @@ try {
     $uninstalled6 = Invoke-IsolatedUninstall -RuntimeRoot $runtime6
     Assert-True ($uninstalled6.RuntimeRemoved) 'Runtime 6 was not removed.'
     Write-Host '[PASS] failed upgrade restores a pre-existing stop request without touching pause state'
+
+    Write-Host 'Test 7: elevation install guard rejects non-admin Highest registration before modification and metadata records mode'
+
+    $runtime7 = Join-Path $tempBase 'runtime-elevation-guard'
+    $bin7 = Join-Path $tempBase 'bin-elevation-guard'
+    $null = Invoke-IsolatedInstall -RuntimeRoot $runtime7 -CommandDirectory $bin7
+    Initialize-SUEnvironment -RootPath $runtime7
+    $config7 = Read-SUConfig
+    $config7.elevation.enabled = $true
+    Write-SUJsonAtomic -Path (Get-SUPath 'config') -Object $config7
+    $markerPath7 = Join-Path $runtime7 'elevation-marker.txt'
+    [IO.File]::WriteAllText($markerPath7, 'keep-me', (New-Object Text.UTF8Encoding($false)))
+    $configRaw7 = [IO.File]::ReadAllText((Join-Path $runtime7 'config.json'))
+    $metadataRaw7 = [IO.File]::ReadAllText((Join-Path $runtime7 'install.json'))
+    $originalElevated7 = Get-UpgradeModuleFunctionBody 'Test-SUElevated'
+    $taskName7 = "SilentUpdate-ElevGuard-$PID"
+    try {
+        Set-UpgradeModuleFunction 'Test-SUElevated' { return $false }
+        Initialize-SUEnvironment -RootPath $projectRoot
+        $expectedGuardMessage = Get-SUText 'error.elevation_required_install'
+        $actualGuardMessage = Assert-Throws -Action {
+            Install-SUDeployment -SourceRoot $projectRoot -RuntimeRoot $runtime7 -CommandDirectory (Join-Path $tempBase 'bin-elevation-guard-refused') -TaskName $taskName7 -SkipStart
+        } -Pattern '' -Message 'Elevation enabled without admin rights must reject task registration.'
+        Assert-True ($actualGuardMessage -eq $expectedGuardMessage) "Install guard should use localized elevation_required message, got: $actualGuardMessage"
+        Assert-True (Test-Path -LiteralPath $markerPath7 -PathType Leaf) 'Install guard modified target before rejecting.'
+        Assert-True ([IO.File]::ReadAllText($markerPath7) -eq 'keep-me') 'Install guard changed marker file.'
+        Assert-True ([IO.File]::ReadAllText((Join-Path $runtime7 'config.json')) -eq $configRaw7) 'Install guard changed config.json.'
+        Assert-True ([IO.File]::ReadAllText((Join-Path $runtime7 'install.json')) -eq $metadataRaw7) 'Install guard changed install.json.'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $tempBase 'bin-elevation-guard-refused\silentupdate.cmd'))) 'Install guard created a CLI shim before rejecting.'
+        Assert-True ($null -eq (Get-ScheduledTask -TaskName $taskName7 -ErrorAction SilentlyContinue)) 'Install guard created a scheduled task.'
+
+        $noTask7 = Install-SUDeployment -SourceRoot $projectRoot -RuntimeRoot $runtime7 -CommandDirectory (Join-Path $tempBase 'bin-elevation-guard-notask') -TaskName $taskName7 -NoTask
+        $noTaskMetadata7 = Read-JsonFile -Path (Join-Path $runtime7 'install.json')
+        Assert-True ([string]$noTaskMetadata7.runLevel -eq 'Highest' -and [bool]$noTaskMetadata7.elevated -eq $true) 'Elevation config should be recorded as runLevel=Highest and elevated=true.'
+        Initialize-SUEnvironment -RootPath $runtime7
+        Assert-True ([bool](Read-SUConfig).elevation.enabled -eq $true) 'Elevation config should be preserved across NoTask install.'
+    }
+    finally {
+        Set-UpgradeModuleFunction 'Test-SUElevated' $originalElevated7
+        Initialize-SUEnvironment -RootPath $projectRoot
+        if (Test-Path -LiteralPath $runtime7) {
+            try { $null = Invoke-IsolatedUninstall -RuntimeRoot $runtime7 } catch { }
+        }
+        Get-ScheduledTask -TaskName $taskName7 -ErrorAction SilentlyContinue | ForEach-Object {
+            try { Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false -ErrorAction SilentlyContinue } catch { }
+        }
+    }
+    Write-Host '[PASS] elevation install guard rejects non-admin Highest registration before modifying target'
+
+    Write-Host 'Test 8: scheduled task registration failure rolls back a fresh half-install'
+
+    $runtime8 = Join-Path $tempBase 'runtime-register-fail'
+    $bin8 = Join-Path $tempBase 'bin-register-fail'
+    $taskName8 = "SilentUpdate-RegFail-$PID"
+    & $script:Module { param($n, $b) Set-Item -Path ("function:script:" + $n) -Value $b } 'Register-ScheduledTask' {
+        [CmdletBinding()]
+        param(
+            [string]$TaskName, [string]$TaskPath, [object]$Action, [object[]]$Trigger,
+            [object]$Settings, [object]$Principal, [string]$Description, [switch]$Force
+        )
+        throw 'Simulated access denied by Register-ScheduledTask'
+    }
+    try {
+        Initialize-SUEnvironment -RootPath $projectRoot
+        Assert-Throws -Action {
+            Install-SUDeployment -SourceRoot $projectRoot -RuntimeRoot $runtime8 -CommandDirectory $bin8 -TaskName $taskName8 -SkipStart
+        } -Pattern 'Simulated access denied' -Message 'Task registration failure should surface the registration error.'
+        Assert-True (-not (Test-Path -LiteralPath $runtime8)) 'Failed registration left a fresh runtime behind.'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $bin8 'silentupdate.cmd'))) 'Failed registration left a CLI shim behind.'
+        Assert-True ($null -eq (Get-ScheduledTask -TaskName $taskName8 -ErrorAction SilentlyContinue)) 'Failed registration left a scheduled task behind.'
+    }
+    finally {
+        & $script:Module { param($n) Remove-Item -Path ("function:script:" + $n) -ErrorAction SilentlyContinue } 'Register-ScheduledTask'
+        Initialize-SUEnvironment -RootPath $projectRoot
+    }
+    Write-Host '[PASS] scheduled task registration failure rolls back fresh half-install'
 
     $shimRoot = Join-Path $tempBase 'runtime with spaces'
     $shimInstall = Invoke-IsolatedInstall -RuntimeRoot $shimRoot -CommandDirectory (Join-Path $tempBase 'cli with spaces')
