@@ -10,6 +10,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $projectRoot 'build\Build-Common.ps1')
+. (Join-Path $PSScriptRoot 'SourceEncodingGuard.ps1')
 $runId = [Guid]::NewGuid().ToString('N')
 $artifactBase = Join-Path (Join-Path $projectRoot 'tests\artifacts') ("release-$runId")
 [void](New-Item -ItemType Directory -Path $artifactBase -Force)
@@ -116,6 +117,15 @@ function Invoke-ProcessWithTimeout {
 }
 
 try {
+    $encodingViolations = @(Get-SUSourceEncodingViolations -RootPath $projectRoot)
+    $encodingDetail = if ($encodingViolations.Count -eq 0) {
+        'all .ps1/.psd1/.psm1/.vbs/.cs files are ASCII or UTF-8 with BOM'
+    }
+    else {
+        'missing UTF-8 BOM with non-ASCII bytes: ' + ($encodingViolations -join ', ')
+    }
+    Add-Result 'source file encoding guard' ($encodingViolations.Count -eq 0) $encodingDetail
+
     Write-Host "Building release..."
     & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $projectRoot 'build\Build-Release.ps1')
     Add-Result 'release build' ($LASTEXITCODE -eq 0) "build exit code $LASTEXITCODE"

@@ -7,6 +7,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'SourceEncodingGuard.ps1')
+$encodingViolations = @(Get-SUSourceEncodingViolations -RootPath $projectRoot)
+if ($encodingViolations.Count -gt 0) {
+    Write-Host '[FAIL] source encoding guard :: files without UTF-8 BOM contain non-ASCII bytes:'
+    $encodingViolations | ForEach-Object { Write-Host ('  ' + $_) }
+    exit 1
+}
 $modulePath = Join-Path $projectRoot 'src\SilentUpdate\SilentUpdate.psd1'
 Import-Module -Name $modulePath -Force
 Initialize-SUEnvironment -RootPath $projectRoot

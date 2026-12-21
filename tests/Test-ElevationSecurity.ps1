@@ -318,7 +318,14 @@ try {
         $createArgs[1] = ''
         $created = [bool]$tryCreate.Invoke($null, $createArgs)
         if ($created) { Remove-TestTree $secureDir }
-        Assert-True (-not $created) 'Protected report directory creation succeeded without administrator rights.'
+        $currentPrincipal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        $isElevatedAdmin = $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if ($isElevatedAdmin) {
+            Assert-True $created 'Protected report directory creation failed for an elevated administrator.'
+        }
+        else {
+            Assert-True (-not $created) 'Protected report directory creation succeeded without administrator rights.'
+        }
 
         $validate = $backendType.GetMethod('ValidateElevationReport', $flags, $null, [Type[]]@([string], [bool], [string], [int], [bool]), $null)
         Assert-True ($null -ne $validate) 'ValidateElevationReport overload not found.'
