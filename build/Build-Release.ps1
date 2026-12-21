@@ -155,8 +155,12 @@ elseif ($RequireSignature) {
 }
 
 $exeMotw = Remove-TrustedMotw -Path $exePath -AllowedRoot $OutputDirectory
+# Compilation inherits the integrity label of the workspace; deliverable binaries must
+# run at Medium or higher so the bootstrap can write its per-user temp/log locations.
+Set-FileIntegrityAtLeastMedium -Path $exePath
 
 Copy-Item -LiteralPath $exePath -Destination (Join-Path $releaseRoot 'SilentUpdate.exe') -Force
+Set-FileIntegrityAtLeastMedium -Path (Join-Path $releaseRoot 'SilentUpdate.exe')
 foreach ($file in $releaseFiles) {
     Copy-Item -LiteralPath (Join-Path $projectRoot $file) -Destination (Join-Path $releaseRoot $file) -Force
 }
@@ -169,12 +173,22 @@ $archivePath = Join-Path $OutputDirectory "SilentUpdate-v$version-win.zip"
 if (Test-Path -LiteralPath $archivePath) { Remove-Item -LiteralPath $archivePath -Force }
 [IO.Compression.ZipFile]::CreateFromDirectory($releaseRoot, $archivePath, [IO.Compression.CompressionLevel]::Optimal, $false)
 $archiveMotw = Remove-TrustedMotw -Path $archivePath -AllowedRoot $OutputDirectory
+Set-FileIntegrityAtLeastMedium -Path $archivePath
 
 $verifyRoot = Join-Path $work 'verify-extract'
 [void](New-Item -ItemType Directory -Path $verifyRoot -Force)
+# Staging lives under the possibly Low-labelled workspace; model a normal Medium folder
+# before extracting so the archived EXE is verified the way users receive it.
+Set-FileIntegrityAtLeastMedium -Path $verifyRoot -Directory
 [IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $verifyRoot)
 $verifiedExe = Join-Path $verifyRoot 'SilentUpdate.exe'
 if (-not (Test-Path -LiteralPath $verifiedExe)) { throw 'Release archive verification failed: SilentUpdate.exe is missing.' }
+$exeIntegrityRid = Get-FileIntegrityRid -Path $exePath
+$archiveIntegrityRid = Get-FileIntegrityRid -Path $archivePath
+$verifiedIntegrityRid = Get-FileIntegrityRid -Path $verifiedExe
+if ($exeIntegrityRid -lt 8192) { throw "Release integrity verification failed: dist EXE is below Medium (rid=$exeIntegrityRid)." }
+if ($archiveIntegrityRid -lt 8192) { throw "Release integrity verification failed: archive is below Medium (rid=$archiveIntegrityRid)." }
+if ($verifiedIntegrityRid -lt 8192) { throw "Release integrity verification failed: extracted EXE is below Medium (rid=$verifiedIntegrityRid)." }
 foreach ($requiredFile in ($releaseFiles + @('docs\images\01-overview.png', 'docs\images\mark.png'))) {
     if (-not (Test-Path -LiteralPath (Join-Path $verifyRoot $requiredFile) -PathType Leaf)) {
         throw "Release archive verification failed: $requiredFile is missing."
@@ -215,6 +229,14 @@ $info = [pscustomobject]@{
         signed = $signed
         signerSubject = $signerSubject
         credentialConfigured = (-not [string]::IsNullOrWhiteSpace($SigningPfxPath) -or -not [string]::IsNullOrWhiteSpace($SigningCertThumbprint))
+    }
+    integrity = [pscustomobject]@{
+        exe = (Get-FileIntegrityLevelName -Path $exePath)
+        exeRid = $exeIntegrityRid
+        archive = (Get-FileIntegrityLevelName -Path $archivePath)
+        archiveRid = $archiveIntegrityRid
+        extractedExe = (Get-FileIntegrityLevelName -Path $verifiedExe)
+        extractedExeRid = $verifiedIntegrityRid
     }
 }
 $info | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'build-info.json') -Encoding UTF8
