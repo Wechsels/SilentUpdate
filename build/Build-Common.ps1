@@ -119,7 +119,10 @@ function Set-FileIntegrityAtLeastMedium {
     if (-not (Test-Path -LiteralPath $Path)) {
         throw "Integrity target does not exist: $Path"
     }
-    if ((Get-FileIntegrityRid -Path $Path) -ge 8192) { return }
+    $currentRid = Get-FileIntegrityRid -Path $Path
+    # Rid 0 means no explicit label: the process inherits its caller's level.
+    # Only raise files explicitly marked below Medium (for example Low-labelled workspaces).
+    if ($currentRid -le 0 -or $currentRid -ge 8192) { return }
     $spec = if ($Directory) { '(OI)(CI)Medium' } else { 'Medium' }
     $icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
     $result = & $icacls $Path /setintegritylevel $spec 2>&1

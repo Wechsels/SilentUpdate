@@ -82,8 +82,9 @@ try {
     Add-Result 'final artifacts have no MOTW' ((-not (Test-FileHasMotw -Path $exe)) -and (-not (Test-FileHasMotw -Path $zip))) 'dist EXE and release ZIP have no Zone.Identifier'
     $exeIntegrityRid = Get-FileIntegrityRid -Path $exe
     $zipIntegrityRid = Get-FileIntegrityRid -Path $zip
-    $buildInfoIntegrityOk = ($null -ne $buildInfo.integrity) -and ($buildInfo.integrity.exeRid -ge 8192) -and ($buildInfo.integrity.archiveRid -ge 8192) -and ($buildInfo.integrity.extractedExeRid -ge 8192)
-    Add-Result 'release artifacts are at least Medium integrity' (($exeIntegrityRid -ge 8192) -and ($zipIntegrityRid -ge 8192) -and $buildInfoIntegrityOk) "exeRid=$exeIntegrityRid archiveRid=$zipIntegrityRid buildInfoOk=$buildInfoIntegrityOk"
+    $validIntegrity = { param($rid) ($null -ne $rid) -and ([int]$rid -eq 0 -or [int]$rid -ge 8192) }
+    $buildInfoIntegrityOk = ($null -ne $buildInfo.integrity) -and (& $validIntegrity $buildInfo.integrity.exeRid) -and (& $validIntegrity $buildInfo.integrity.archiveRid) -and (& $validIntegrity $buildInfo.integrity.extractedExeRid)
+    Add-Result 'release artifacts are not Low integrity' ((& $validIntegrity $exeIntegrityRid) -and (& $validIntegrity $zipIntegrityRid) -and $buildInfoIntegrityOk) "exeRid=$exeIntegrityRid archiveRid=$zipIntegrityRid buildInfoOk=$buildInfoIntegrityOk"
 
     $signature = Get-AuthenticodeSignature -LiteralPath $exe
     $signingConfigured = (-not [string]::IsNullOrWhiteSpace($env:SILENTUPDATE_SIGN_PFX)) -or (-not [string]::IsNullOrWhiteSpace($env:SILENTUPDATE_SIGN_CERT_THUMBPRINT))

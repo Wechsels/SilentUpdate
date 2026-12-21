@@ -186,9 +186,9 @@ if (-not (Test-Path -LiteralPath $verifiedExe)) { throw 'Release archive verific
 $exeIntegrityRid = Get-FileIntegrityRid -Path $exePath
 $archiveIntegrityRid = Get-FileIntegrityRid -Path $archivePath
 $verifiedIntegrityRid = Get-FileIntegrityRid -Path $verifiedExe
-if ($exeIntegrityRid -lt 8192) { throw "Release integrity verification failed: dist EXE is below Medium (rid=$exeIntegrityRid)." }
-if ($archiveIntegrityRid -lt 8192) { throw "Release integrity verification failed: archive is below Medium (rid=$archiveIntegrityRid)." }
-if ($verifiedIntegrityRid -lt 8192) { throw "Release integrity verification failed: extracted EXE is below Medium (rid=$verifiedIntegrityRid)." }
+if ($exeIntegrityRid -gt 0 -and $exeIntegrityRid -lt 8192) { throw "Release integrity verification failed: dist EXE is below Medium (rid=$exeIntegrityRid)." }
+if ($archiveIntegrityRid -gt 0 -and $archiveIntegrityRid -lt 8192) { throw "Release integrity verification failed: archive is below Medium (rid=$archiveIntegrityRid)." }
+if ($verifiedIntegrityRid -gt 0 -and $verifiedIntegrityRid -lt 8192) { throw "Release integrity verification failed: extracted EXE is below Medium (rid=$verifiedIntegrityRid)." }
 foreach ($requiredFile in ($releaseFiles + @('docs\images\01-overview.png', 'docs\images\mark.png'))) {
     if (-not (Test-Path -LiteralPath (Join-Path $verifyRoot $requiredFile) -PathType Leaf)) {
         throw "Release archive verification failed: $requiredFile is missing."
