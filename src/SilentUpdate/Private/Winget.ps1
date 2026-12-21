@@ -1936,10 +1936,10 @@ function Get-SUErrorSummary {
     # WinGet prints these license and agreement notices on every run; they never explain a failure.
     $lines = @($lines | Where-Object {
         $_ -notmatch '(?i)^(This application is licensed to you by its owner|Microsoft is not responsible for, nor does it grant any licenses|The following package requires you to accept its license|By accepting you agree to|Do you agree to all the terms)' -and
-        $_ -notmatch '^(此应用程序由其所有者授权给你|Microsoft 对第三方程序包概不负责)'
+        $_ -notmatch '^(\u6B64\u5E94\u7528\u7A0B\u5E8F\u7531\u5176\u6240\u6709\u8005\u6388\u6743\u7ED9\u4F60|Microsoft \u5BF9\u7B2C\u4E09\u65B9\u7A0B\u5E8F\u5305\u6982\u4E0D\u8D1F\u8D23)'
     })
     $errorLines = @($lines | Where-Object {
-        $_ -match '(?i)(error|failed|failure|unable|cannot|refused|denied|0x[0-9a-f]{6,}|错误|失败|无法|拒绝)'
+        $_ -match '(?i)(error|failed|failure|unable|cannot|refused|denied|0x[0-9a-f]{6,}|\u9519\u8BEF|\u5931\u8D25|\u65E0\u6CD5|\u62D2\u7EDD)'
     })
     if ($errorLines.Count -eq 0) { return '' }
     $summary = ($errorLines | Select-Object -Last 3) -join ' | '

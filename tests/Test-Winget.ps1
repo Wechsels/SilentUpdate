@@ -1227,9 +1227,11 @@ Successfully installed
         $withError = $noticeOnly + "`r`nInstaller failed with exit code 0x80070005"
         $summary = Get-SUErrorSummary -Text $withError
         Assert-True ($summary -match '0x80070005' -and $summary -notmatch 'licensed to you') "Real installer failure must survive without the notice: [$summary]."
-        $localized = "此应用程序由其所有者授权给你。`r`nMicrosoft 对第三方程序包概不负责，也不向第三方程序包授予任何许可证。`r`n安装程序失败，错误代码 0x80070643"
+        $localized = (Convert-EscapedText '\u6B64\u5E94\u7528\u7A0B\u5E8F\u7531\u5176\u6240\u6709\u8005\u6388\u6743\u7ED9\u4F60\u3002') + "`r`n" +
+            (Convert-EscapedText 'Microsoft \u5BF9\u7B2C\u4E09\u65B9\u7A0B\u5E8F\u5305\u6982\u4E0D\u8D1F\u8D23\uFF0C\u4E5F\u4E0D\u5411\u7B2C\u4E09\u65B9\u7A0B\u5E8F\u5305\u6388\u4E88\u4EFB\u4F55\u8BB8\u53EF\u8BC1\u3002') + "`r`n" +
+            (Convert-EscapedText '\u5B89\u88C5\u7A0B\u5E8F\u5931\u8D25\uFF0C\u9519\u8BEF\u4EE3\u7801 0x80070643')
         $summary = Get-SUErrorSummary -Text $localized
-        Assert-True ($summary -match '0x80070643' -and $summary -notmatch '授权给你') "Localized notice must be filtered and the real failure kept: [$summary]."
+        Assert-True ($summary -match '0x80070643' -and $summary -notmatch '\u6388\u6743\u7ED9\u4F60') "Localized notice must be filtered and the real failure kept: [$summary]."
         Assert-True ([int](Get-SUDefaultConfig).safety.cpu.thresholdPercent -eq 50) 'Default CPU safety threshold should be 50 percent.'
     }
 
