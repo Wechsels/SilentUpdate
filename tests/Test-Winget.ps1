@@ -1291,6 +1291,16 @@ exit 0
             $exitAt = [DateTime]::Parse([IO.File]::ReadAllText($stampPath).Trim(), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
             $leadMs = ($exitAt - $download.At).TotalMilliseconds
             Assert-True ($leadMs -gt 300) "Byte progress must be observed before child exit, lead=${leadMs}ms."
+
+            $transcripts = @(Get-ChildItem -LiteralPath (Get-SUTransactionLogDirectory) -Filter '*update-Demo.App.log' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+            Assert-True ($transcripts.Count -gt 0) 'A finished package update must leave a raw transaction transcript.'
+            if ($transcripts.Count -gt 0) {
+                $transcript = Get-Content -LiteralPath $transcripts[0].FullName -Raw -Encoding UTF8
+                Assert-True ($transcript -match 'command_line=' -and $transcript -match 'exit_code=0') 'Transcript must record the command line and exit code.'
+                Assert-True ($transcript -match '=== stdout \(raw\) ===' -and $transcript -match '=== stderr \(raw\) ===') 'Transcript must keep raw stdout and stderr sections.'
+                Assert-True ($transcript -match 'Successfully installed' -and $transcript -match 'Installing Demo App') 'Transcript must keep the complete raw child output.'
+                Assert-True ($transcript -match 'status=success') 'Transcript must record the final status.'
+            }
         }
         finally {
             Set-SUProgressMode -Enabled:$false

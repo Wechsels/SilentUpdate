@@ -219,15 +219,21 @@ function Read-SUCountOptions {
     param(
         [string[]]$Arguments,
         [int]$Default = 80,
-        [switch]$AllowJson
+        [switch]$AllowJson,
+        [switch]$AllowDetailed
     )
     $count = $Default
     $json = $false
+    $detailed = $false
     $tokens = @($Arguments)
     for ($i = 0; $i -lt $tokens.Count; $i++) {
         $token = [string]$tokens[$i]
         if ($AllowJson -and (Test-SUJsonFlagToken -Value $token)) {
             $json = $true
+            continue
+        }
+        if ($AllowDetailed -and $token -ieq '--detailed') {
+            $detailed = $true
             continue
         }
         if ($token -ieq '-n' -or $token -ieq '--count' -or $token -ieq '--lines') {
@@ -254,7 +260,7 @@ function Read-SUCountOptions {
             return [pscustomobject]@{ Ok = $false; ErrorKey = 'cli.unknown_option'; ErrorArguments = @($token); Count = $count; Json = $json }
         }
     }
-    return [pscustomobject]@{ Ok = $true; ErrorKey = $null; ErrorArguments = @(); Count = $count; Json = $json }
+    return [pscustomobject]@{ Ok = $true; ErrorKey = $null; ErrorArguments = @(); Count = $count; Json = $json; Detailed = $detailed }
 }
 
 function Write-SUUsageError {
@@ -526,19 +532,34 @@ function Show-SUQueue {
 function Show-SULogs {
     param(
         [int]$Count = 80,
-        [switch]$Json
+        [switch]$Json,
+        [switch]$Detailed
     )
     $lines = @(Get-SULogTail -Lines $Count)
+    $transcripts = @()
+    if ($Detailed) { $transcripts = @(Get-SUTransactionLogTail -Lines $Count) }
     if ($Json) {
-        Write-SUJsonOutput -Object $lines -Depth 6
+        if ($Detailed) {
+            Write-SUJsonOutput -Object ([pscustomobject]@{ Summary = $lines; Transcripts = $transcripts }) -Depth 6
+        }
+        else {
+            Write-SUJsonOutput -Object $lines -Depth 6
+        }
         return 0
     }
-    if ($lines.Count -eq 0) {
+    if ($lines.Count -eq 0 -and $transcripts.Count -eq 0) {
         Write-Host (Get-SUText 'logs.empty')
         return 0
     }
-    Write-Host ((Get-SUText 'logs.title') -f $lines.Count, (Get-SUPath 'logfile'))
-    foreach ($line in $lines) { Write-Host $line }
+    if ($lines.Count -gt 0) {
+        Write-Host ((Get-SUText 'logs.title') -f $lines.Count, (Get-SUPath 'logfile'))
+        foreach ($line in $lines) { Write-Host $line }
+    }
+    if ($Detailed) {
+        Write-Host ''
+        Write-Host ("Raw transaction logs ({0} lines, directory {1})" -f $transcripts.Count, (Get-SUTransactionLogDirectory))
+        foreach ($line in $transcripts) { Write-Host $line }
+    }
     return 0
 }
 
@@ -936,12 +957,12 @@ function Invoke-SUCommand {
             return (Show-SUHistory -Count $options.Count -Status $options.Status -Json:$options.Json)
         }
         'logs' {
-            $options = Read-SUCountOptions -Arguments $argumentList -Default 80 -AllowJson
+            $options = Read-SUCountOptions -Arguments $argumentList -Default 80 -AllowJson -AllowDetailed
             if (-not $options.Ok) {
                 Write-SUUsageError -Key $options.ErrorKey -ErrorArguments @($options.ErrorArguments)
                 return 2
             }
-            return (Show-SULogs -Count $options.Count -Json:$options.Json)
+            return (Show-SULogs -Count $options.Count -Json:$options.Json -Detailed:$options.Detailed)
         }
         'check' {
             $options = Get-SUJsonOnlyOptions -Arguments $argumentList

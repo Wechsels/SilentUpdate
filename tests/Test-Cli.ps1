@@ -796,6 +796,31 @@ try {
         Assert-True ($humanFailure.ExitCode -ne 0) 'Failed human check should return non-zero.'
     }
 
+    Invoke-Test 'logs --detailed exposes raw transaction transcripts' {
+        $transcriptDir = Join-Path $runtime 'logs\transactions'
+        if (Test-Path -LiteralPath $transcriptDir) { Remove-Item -LiteralPath $transcriptDir -Recurse -Force }
+        [void](New-Item -ItemType Directory -Path $transcriptDir -Force)
+        [IO.File]::WriteAllText((Join-Path $transcriptDir '20260101-000000-000-update-Demo.App.log'),
+            "package_id=Demo.App`r`nstatus=failed`r`n=== stdout (raw) ===`r`ninstaller exploded`r`n",
+            (New-Object Text.UTF8Encoding($false)))
+
+        $plain = Invoke-Cli -Runtime $runtime -Arguments @('logs', '--json')
+        Assert-True ($plain.ExitCode -eq 0) "logs --json should succeed, got $($plain.ExitCode)."
+        $plainJson = ConvertFrom-BareJson -Text $plain.StdOut -Label 'logs --json'
+        Assert-True ($plainJson -is [array] -or $plainJson -is [string]) 'Plain logs --json must stay a bare list of lines.'
+
+        $detailed = Invoke-Cli -Runtime $runtime -Arguments @('logs', '--detailed', '--json')
+        Assert-True ($detailed.ExitCode -eq 0) "logs --detailed --json should succeed, got $($detailed.ExitCode)."
+        $detailedJson = ConvertFrom-BareJson -Text $detailed.StdOut -Label 'logs --detailed --json'
+        Assert-True ($null -ne $detailedJson.PSObject.Properties['Summary'] -and $null -ne $detailedJson.PSObject.Properties['Transcripts']) 'Detailed logs --json must expose Summary and Transcripts.'
+        $transcriptText = (@($detailedJson.Transcripts) -join "`n")
+        Assert-True ($transcriptText -match 'installer exploded' -and $transcriptText -match 'update-Demo.App') 'Detailed logs must include the raw transcript body.'
+
+        $short = Invoke-Cli -Runtime $runtime -Arguments @('logs', '--detailed', '-n', '1')
+        Assert-True ($short.ExitCode -eq 0) "logs --detailed -n 1 should succeed, got $($short.ExitCode)."
+        Assert-True ($short.StdOut -match 'update-Demo.App') 'Human readable detailed logs must show the transcript.'
+    }
+
     Invoke-Test 'unknown options and commands return non-zero' {
         $unknownCommand = Invoke-Cli -Runtime $runtime -Arguments @('does-not-exist')
         Assert-True ($unknownCommand.ExitCode -eq 2) "Unknown command exit code should be 2, got $($unknownCommand.ExitCode)."

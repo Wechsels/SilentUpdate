@@ -82,6 +82,73 @@ function Write-SULog {
     }
 }
 
+function Get-SUTransactionLogDirectory {
+    return (Join-Path (Get-SUPath 'logs') 'transactions')
+}
+
+function Remove-SUOldTransactionLogs {
+    param([int]$Keep = 60)
+    try {
+        $directory = Get-SUTransactionLogDirectory
+        if (-not (Test-Path -LiteralPath $directory)) { return }
+        $files = @(Get-ChildItem -LiteralPath $directory -Filter '*.log' -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending)
+        if ($files.Count -le $Keep) { return }
+        foreach ($file in $files[$Keep..($files.Count - 1)]) {
+            try { Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue } catch { }
+        }
+    }
+    catch { }
+}
+
+function Write-SUTransactionLog {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Body
+    )
+    # Per-run transcripts keep the complete raw WinGet output that the summary log cannot hold.
+    try {
+        $directory = Get-SUTransactionLogDirectory
+        if (-not (Test-Path -LiteralPath $directory)) { [void](New-Item -ItemType Directory -Path $directory -Force) }
+        $safeName = ($Name -replace '[^A-Za-z0-9\.\-]', '_')
+        if ($safeName.Length -gt 80) { $safeName = $safeName.Substring(0, 80) }
+        $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss-fff')
+        $path = Join-Path $directory "$stamp-$safeName.log"
+        [IO.File]::WriteAllText($path, $Body, (New-Object Text.UTF8Encoding($false)))
+        Remove-SUOldTransactionLogs
+        return $path
+    }
+    catch {
+        return $null
+    }
+}
+
+function Get-SUTransactionLogTail {
+    param([int]$Lines = 200)
+
+    $directory = Get-SUTransactionLogDirectory
+    if (-not (Test-Path -LiteralPath $directory)) { return @() }
+    try {
+        $all = New-Object 'System.Collections.Generic.List[string]'
+        $files = @(Get-ChildItem -LiteralPath $directory -Filter '*.log' -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending)
+        foreach ($file in $files) {
+            try {
+                foreach ($line in [IO.File]::ReadAllLines($file.FullName, (New-Object Text.UTF8Encoding($false)))) {
+                    $all.Add("[$($file.Name)] $line")
+                }
+            }
+            catch { }
+            if ($all.Count -ge $Lines) { break }
+        }
+        if ($all.Count -le $Lines) { return @($all) }
+        return @($all[($all.Count - $Lines)..($all.Count - 1)])
+    }
+    catch {
+        return @()
+    }
+}
+
 function Get-SULogTail {
     param([int]$Lines = 80)
 

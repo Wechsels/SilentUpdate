@@ -791,6 +791,14 @@ function Get-SUWingetUpgrades {
             $errors.Add("${sourceText}:no_capture")
             continue
         }
+        # Keep the raw per-source discovery output so parse failures can be diagnosed later.
+        [void](Write-SUTransactionLog -Name "discovery-$sourceText" -Body (
+            "source=$sourceText`r`ncommand_line=$(ConvertTo-SUArgumentString -Arguments $sourceArgs)`r`n" +
+            "exit_code=$(Get-SUConfigPropertyValue -Object $capture -Name 'ExitCode' -Default '')`r`n" +
+            "timed_out=$([bool](Get-SUConfigPropertyValue -Object $capture -Name 'TimedOut' -Default $false))`r`n" +
+            "capture_error=$([string](Get-SUConfigPropertyValue -Object $capture -Name 'Error' -Default ''))`r`n`r`n" +
+            "=== stdout (raw) ===`r`n$([string](Get-SUConfigPropertyValue -Object $capture -Name 'StdOut' -Default ''))`r`n" +
+            "=== stderr (raw) ===`r`n$([string](Get-SUConfigPropertyValue -Object $capture -Name 'StdErr' -Default ''))`r`n"))
         if ([bool](Get-SUConfigPropertyValue -Object $capture -Name 'TimedOut' -Default $false)) {
             $anyTimeout = $true
             if ($null -eq $timedOutProcessId) {
@@ -2233,6 +2241,11 @@ function Invoke-SUPackageUpdate {
     $script:SUProgressPackageStarted = [int]$script:SUProgressPackageStarted + 1
     $progressIndex = [int]$script:SUProgressPackageStarted
     $progressTotal = [int]$script:SUProgressPackageTotal
+    Write-SULog -Event 'package_update_started' -Level 'DEBUG' -Config $Config -Data @{
+        package_id = $packageId; source = $packageSource; manual = [bool]$Manual
+        from_version = $progressFromVersion; to_version = $progressToVersion
+        command_line = $argumentString; winget = $winget
+    }
     Write-SUProgressEvent -Event 'package_start' -Data @{
         packageId = $packageId; name = $packageName; fromVersion = $progressFromVersion; toVersion = $progressToVersion
         index = $progressIndex; total = $progressTotal
@@ -2250,6 +2263,13 @@ function Invoke-SUPackageUpdate {
     catch {
         $startError = Get-SUErrorSummary -Text ([string]$_.Exception.Message)
         Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
+        [void](Write-SUTransactionLog -Name "update-$packageId-start-failed" -Body (
+            "package_id=$packageId`r`ncommand_line=$argumentString`r`nwinget=$winget`r`n" +
+            "started_at_utc=$startedAt`r`nstatus=failed`r`nerror_code=winget_failed`r`n" +
+            "start_error=$([string]$_.Exception.Message)`r`n"))
+        Write-SULog -Event 'package_update_start_failed' -Level 'ERROR' -Config $Config -Data @{
+            package_id = $packageId; error = [string]$_.Exception.Message; command_line = $argumentString
+        }
         Write-SUProgressEvent -Event 'package_end' -Data @{
             packageId = $packageId; name = $packageName; status = 'failed'; errorCode = 'winget_failed'
             errorText = $startError; afterVersion = $null; index = $progressIndex; total = $progressTotal
@@ -2310,6 +2330,8 @@ function Invoke-SUPackageUpdate {
 
     $exitCode = $null
     $combined = ''
+    $rawStdOut = ''
+    $rawStdErr = ''
     if (-not $timedOut) {
         try { $process.WaitForExit() } catch { }
         try {
@@ -2319,14 +2341,16 @@ function Invoke-SUPackageUpdate {
         catch { $exitCode = $null }
         Start-Sleep -Milliseconds 150
         if ($null -ne $progressState) { try { Read-SUWingetProgressOutput -State $progressState -Flush } catch { } }
-        $stdout = Read-SUTextFileAuto -Path $stdoutPath
-        $stderr = Read-SUTextFileAuto -Path $stderrPath
-        $combined = ($stdout + "`n" + $stderr).Trim()
+        $rawStdOut = Read-SUTextFileAuto -Path $stdoutPath
+        $rawStdErr = Read-SUTextFileAuto -Path $stderrPath
+        $combined = ($rawStdOut + "`n" + $rawStdErr).Trim()
         Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
     }
     else {
         if ($null -ne $progressState) { try { Read-SUWingetProgressOutput -State $progressState -Flush } catch { } }
-        $combined = (Read-SUTextFileAuto -Path $stdoutPath) + "`n" + (Read-SUTextFileAuto -Path $stderrPath)
+        $rawStdOut = Read-SUTextFileAuto -Path $stdoutPath
+        $rawStdErr = Read-SUTextFileAuto -Path $stderrPath
+        $combined = $rawStdOut + "`n" + $rawStdErr
     }
     $endedAt = Get-SUNowUtcString
 
@@ -2415,6 +2439,43 @@ function Invoke-SUPackageUpdate {
     try { $process.Dispose() } catch { }
     $resultErrorText = if ($status -eq 'success') { '' } else { Get-SUErrorSummary -Text $combined }
     $durationSeconds = [math]::Round($watch.Elapsed.TotalSeconds, 1)
+
+    # Keep the complete raw transcript so an unexplained failure can be diagnosed after the fact.
+    $transcript = New-Object 'System.Text.StringBuilder'
+    [void]$transcript.AppendLine("package_id=$packageId")
+    [void]$transcript.AppendLine("package_name=$packageName")
+    [void]$transcript.AppendLine("source=$packageSource")
+    [void]$transcript.AppendLine("manual=$([bool]$Manual)")
+    [void]$transcript.AppendLine("started_at_utc=$startedAt")
+    [void]$transcript.AppendLine("ended_at_utc=$endedAt")
+    [void]$transcript.AppendLine("duration_seconds=$durationSeconds")
+    [void]$transcript.AppendLine("winget_executable=$winget")
+    [void]$transcript.AppendLine("command_line=$argumentString")
+    [void]$transcript.AppendLine("process_id=$processId")
+    [void]$transcript.AppendLine("exit_code=$(if ($null -ne $exitCode) { $exitCode } else { '' })")
+    [void]$transcript.AppendLine("exit_code_hex=$(if ($null -ne $exitCode) { Get-SUExitCodeHex -ExitCode $exitCode } else { '' })")
+    [void]$transcript.AppendLine("timed_out=$([bool]$timedOut)")
+    [void]$transcript.AppendLine("interrupted=$([bool]$interrupted)")
+    [void]$transcript.AppendLine("interrupt_reason=$(if ($null -ne $interruptReason) { $interruptReason } else { '' })")
+    [void]$transcript.AppendLine("from_version=$fromVersion")
+    [void]$transcript.AppendLine("to_version=$toVersion")
+    [void]$transcript.AppendLine("after_version=$afterText")
+    [void]$transcript.AppendLine("status=$status")
+    [void]$transcript.AppendLine("error_code=$(if ($null -ne $errorCode) { $errorCode } else { '' })")
+    [void]$transcript.AppendLine("verification=$verification")
+    [void]$transcript.AppendLine("error_summary=$resultErrorText")
+    [void]$transcript.AppendLine('')
+    [void]$transcript.AppendLine('=== stdout (raw) ===')
+    [void]$transcript.AppendLine($rawStdOut)
+    [void]$transcript.AppendLine('=== stderr (raw) ===')
+    [void]$transcript.AppendLine($rawStdErr)
+    $transcriptPath = Write-SUTransactionLog -Name "update-$packageId" -Body $transcript.ToString()
+    Write-SULog -Event 'package_update_finished' -Config $Config -Data @{
+        package_id = $packageId; status = $status; error_code = $errorCode
+        exit_code = $exitCode; duration_seconds = $durationSeconds
+        from_version = $fromVersion; to_version = $toVersion; after_version = $afterText
+        timed_out = [bool]$timedOut; transcript = $transcriptPath
+    }
     Write-SUProgressEvent -Event 'package_end' -Data @{
         packageId = $packageId; name = $packageName; status = $status; errorCode = $errorCode
         errorText = $resultErrorText; fromVersion = $fromVersion; afterVersion = $afterVersion
