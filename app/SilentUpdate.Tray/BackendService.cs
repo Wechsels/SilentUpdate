@@ -17,6 +17,7 @@ namespace SilentUpdateTray
         public string Output = "";
         public string Error = "";
         public bool TimedOut;
+        public readonly List<CliProgress> Progress = new List<CliProgress>();
         public bool Success { get { return !TimedOut && ExitCode == 0; } }
 
         public string Combined
@@ -28,6 +29,101 @@ namespace SilentUpdateTray
                 if (value.Length > 0 && error.Length > 0) return value + Environment.NewLine + error;
                 return value.Length > 0 ? value : error;
             }
+        }
+    }
+
+    internal sealed class CliProgress
+    {
+        public string Event = "";
+        public string PackageId = "";
+        public string Name = "";
+        public string Phase = "";
+        public string Message = "";
+        public string Status = "";
+        public string ErrorCode = "";
+        public string ErrorText = "";
+        public string Outcome = "";
+        public string Reason = "";
+        public string FromVersion = "";
+        public string ToVersion = "";
+        public string AfterVersion = "";
+        public bool Indeterminate = true;
+        public int? Percent = null;
+        public int Index = 0;
+        public int Total = 0;
+        public int Processed = 0;
+        public int Succeeded = 0;
+        public int Failed = 0;
+        public int Pending = 0;
+        public string Raw = "";
+
+        public bool HasPercent { get { return !Indeterminate && Percent.HasValue; } }
+    }
+
+    internal static class CliProgressProtocol
+    {
+        public const string Prefix = "SU-PROGRESS ";
+
+        public static bool IsProgressLine(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return false;
+            return line.TrimStart().StartsWith(Prefix, StringComparison.Ordinal);
+        }
+
+        public static bool TryParse(string line, out CliProgress progress)
+        {
+            progress = null;
+            if (!IsProgressLine(line)) return false;
+            string trimmed = line.TrimStart();
+            string payload = trimmed.Substring(Prefix.Length).Trim();
+            if (payload.Length == 0) return false;
+            Dictionary<string, object> data;
+            try
+            {
+                data = JsonUtil.ParseObject(payload);
+            }
+            catch
+            {
+                return false;
+            }
+            if (data == null || data.Count == 0) return false;
+            string eventName = (JsonUtil.GetString(data, "event", "") ?? "").Trim().ToLowerInvariant();
+            if (eventName.Length == 0) return false;
+            CliProgress item = new CliProgress();
+            item.Event = eventName;
+            item.Raw = trimmed;
+            item.PackageId = JsonUtil.GetString(data, "packageId", "");
+            item.Name = JsonUtil.GetString(data, "name", "");
+            item.Phase = JsonUtil.GetString(data, "phase", "").Trim().ToLowerInvariant();
+            item.Message = JsonUtil.GetString(data, "message", "");
+            item.Status = JsonUtil.GetString(data, "status", "").Trim().ToLowerInvariant();
+            item.ErrorCode = JsonUtil.GetString(data, "errorCode", "");
+            item.ErrorText = JsonUtil.GetString(data, "errorText", "");
+            item.Outcome = JsonUtil.GetString(data, "outcome", "").Trim().ToLowerInvariant();
+            item.Reason = JsonUtil.GetString(data, "reason", "");
+            item.FromVersion = JsonUtil.GetString(data, "fromVersion", "");
+            item.ToVersion = JsonUtil.GetString(data, "toVersion", "");
+            item.AfterVersion = JsonUtil.GetString(data, "afterVersion", "");
+            item.Index = JsonUtil.GetInt(data, "index", 0);
+            item.Total = JsonUtil.GetInt(data, "total", 0);
+            item.Processed = JsonUtil.GetInt(data, "processed", 0);
+            item.Succeeded = JsonUtil.GetInt(data, "succeeded", 0);
+            item.Failed = JsonUtil.GetInt(data, "failed", 0);
+            item.Pending = JsonUtil.GetInt(data, "pending", 0);
+            int percent = -1;
+            object rawPercent = JsonUtil.GetAny(data, "percent", null);
+            if (rawPercent != null)
+            {
+                try { percent = Convert.ToInt32(rawPercent, System.Globalization.CultureInfo.InvariantCulture); }
+                catch { percent = -1; }
+            }
+            bool hasValidPercent = percent >= 0 && percent <= 100;
+            item.Percent = hasValidPercent ? (int?)percent : null;
+            bool declaredIndeterminate = JsonUtil.GetBool(data, "indeterminate", !hasValidPercent);
+            item.Indeterminate = declaredIndeterminate || !hasValidPercent;
+            if (item.Indeterminate) item.Percent = null;
+            progress = item;
+            return true;
         }
     }
 
@@ -562,6 +658,30 @@ namespace SilentUpdateTray
             if (needInstall && adminModeEnabled && !processElevated)
             {
                 needsAdminRepair = true;
+                string suspendedMarker = Path.Combine(info.RootPath, "monitor.suspended");
+                if (File.Exists(suspendedMarker))
+                {
+                    // Restore a backend that the previous full exit suspended, even while the runtime
+                    // still awaits an elevated repair. Otherwise reopening the tray would leave it stopped.
+                    CliResult resume = RunMonitorControl(info, "resume");
+                    if (!resume.Success)
+                    {
+                        AppEnvironment.WriteTrayLog("admin resume failed: " + FirstNonEmpty(resume.Combined, "退出码 " + resume.ExitCode));
+                    }
+                    else
+                    {
+                        string resumeTask = string.IsNullOrEmpty(info.TaskName) ? Runtime.TaskName : info.TaskName;
+                        bool verifyResumeTask = !AppEnvironment.TestMode || TaskExists(resumeTask);
+                        if (verifyResumeTask)
+                        {
+                            string resumeStartError;
+                            if (!EnsureExistingMonitorTaskRunning(out resumeStartError))
+                            {
+                                AppEnvironment.WriteTrayLog("admin resume task start failed: " + resumeStartError);
+                            }
+                        }
+                    }
+                }
                 log("管理员模式已开启，后台组件的安装或修复需要管理员权限。请点击界面上的修复按钮以请求 Windows 授权。");
                 return false;
             }
@@ -585,6 +705,15 @@ namespace SilentUpdateTray
             lock (runtimeLock) runtime = info;
 
             if (!string.IsNullOrEmpty(AppEnvironment.UiSmokeDirectory)) return true;
+            if (File.Exists(Path.Combine(info.RootPath, "monitor.suspended")))
+            {
+                CliResult resume = RunMonitorControl(info, "resume");
+                if (!resume.Success)
+                {
+                    log("未能恢复后台维护：" + FirstNonEmpty(resume.Combined, "退出码 " + resume.ExitCode));
+                    return false;
+                }
+            }
             CliResult auto = ApplyAutoStart(autoStart, log);
             if (!auto.Success)
             {
@@ -689,25 +818,158 @@ namespace SilentUpdateTray
 
         public CliResult RunCli(string command, int timeoutSeconds)
         {
+            return RunCliCore(command, timeoutSeconds, null);
+        }
+
+        private static bool IsUpdateCliCommand(string command)
+        {
+            if (string.IsNullOrEmpty(command)) return false;
+            string trimmed = command.TrimStart();
+            return trimmed.Equals("update", StringComparison.OrdinalIgnoreCase) ||
+                   trimmed.StartsWith("update ", StringComparison.OrdinalIgnoreCase) ||
+                   trimmed.StartsWith("update\t", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private CliResult RunCliCore(string command, int timeoutSeconds, Action<CliProgress> progress)
+        {
             RuntimeInfo info = Runtime;
             if (!File.Exists(info.CliScript))
             {
                 return Failure("后台命令脚本不存在：" + info.CliScript);
             }
+            string effectiveCommand = command ?? "";
+            if (progress != null && IsUpdateCliCommand(effectiveCommand) &&
+                effectiveCommand.IndexOf("--progress", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                effectiveCommand = effectiveCommand.TrimEnd() + " --progress";
+            }
             string powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-            string args = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Quote(info.CliScript) + " " + command;
-            return ProcessRunner.RunUtf8(powershell, args, timeoutSeconds * 1000);
+            string args = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Quote(info.CliScript) + " " + effectiveCommand;
+            return ProcessRunner.RunUtf8(powershell, args, timeoutSeconds * 1000, progress);
         }
 
         public void RunCliAsync(string command, int timeoutSeconds, Action<CliResult> callback)
         {
+            RunCliAsync(command, timeoutSeconds, callback, null);
+        }
+
+        public void RunCliAsync(string command, int timeoutSeconds, Action<CliResult> callback, Action<CliProgress> progress)
+        {
             Thread thread = new Thread(delegate()
             {
-                CliResult result = RunCli(command, timeoutSeconds);
-                callback(result);
+                CliResult result;
+                try
+                {
+                    result = RunCliCore(command, timeoutSeconds, progress);
+                }
+                catch (Exception ex)
+                {
+                    result = Failure("无法启动操作：" + ex.Message);
+                }
+                if (callback != null) callback(result);
             });
             thread.IsBackground = true;
             thread.Start();
+        }
+
+        private static bool SupportsDiscreteSuspend(RuntimeInfo info)
+        {
+            try
+            {
+                if (info == null || string.IsNullOrEmpty(info.RootPath)) return false;
+                string script = Path.Combine(info.ScriptsPath, "set-monitor.ps1");
+                string monitor = Path.Combine(info.RootPath, "modules\\SilentUpdate\\Private\\Monitor.ps1");
+                if (!File.Exists(script) || !File.Exists(monitor)) return false;
+                string scriptText = File.ReadAllText(script);
+                string monitorText = File.ReadAllText(monitor);
+                return scriptText.IndexOf("monitor.suspended", StringComparison.OrdinalIgnoreCase) >= 0
+                    && scriptText.IndexOf("'suspend'", StringComparison.OrdinalIgnoreCase) >= 0
+                    && monitorText.IndexOf("Test-SUMonitorSuspended", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static CliResult RunLegacyMonitorControl(RuntimeInfo info, string mode)
+        {
+            string manifest = Path.Combine(info.RootPath, "modules\\SilentUpdate\\SilentUpdate.psd1");
+            if (!File.Exists(manifest))
+            {
+                return Failure("旧版后台组件缺少模块清单，无法安全停止：" + manifest);
+            }
+            string root = info.RootPath;
+            string marker = Path.Combine(root, "monitor.suspended");
+            bool suspend = string.Equals(mode, "suspend", StringComparison.OrdinalIgnoreCase);
+            string script = "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; "
+                + "Import-Module -Name " + PsSingleQuote(manifest) + " -Force; "
+                + "Initialize-SUEnvironment -RootPath " + PsSingleQuote(root) + "; "
+                + "$marker = " + PsSingleQuote(marker) + "; "
+                + "$global:SULegacyStampFromMarker = ''; $global:SULegacyOwnedStamp = ''; $global:SULegacyOutcome = ''; ";
+            if (suspend)
+            {
+                // 2.2.0 has no monitor.suspended support: use its own stopRequested protocol, which
+                // also lets an in-flight installer finish before both service locks become free.
+                // The marker stores the timestamp we own so retries and resume never overwrite or
+                // clear a stop request raised by install/uninstall or another process.
+                script += "if ([IO.File]::Exists($marker)) { try { $global:SULegacyStampFromMarker = ([IO.File]::ReadAllText($marker)).Trim() } catch { $global:SULegacyStampFromMarker = '' } }; "
+                    + "[void](Update-SUControl -Mutate { "
+                    + "param($c) "
+                    + "if ($c.stopRequested) { "
+                    + "if ($global:SULegacyStampFromMarker -and [string]$c.stopRequestedAtUtc -eq $global:SULegacyStampFromMarker) { $global:SULegacyOutcome = 'own'; $global:SULegacyOwnedStamp = $global:SULegacyStampFromMarker } "
+                    + "else { $global:SULegacyOutcome = 'external' } "
+                    + "} else { "
+                    + "$stamp = [DateTime]::UtcNow.ToString('o'); "
+                    + "$c.stopRequested = $true; $c.stopRequestedAtUtc = $stamp; "
+                    + "$global:SULegacyOutcome = 'set'; $global:SULegacyOwnedStamp = $stamp "
+                    + "} }); "
+                    + "if ($global:SULegacyOutcome -eq 'set') { "
+                    + "try { [IO.File]::WriteAllText($marker, $global:SULegacyOwnedStamp, (New-Object Text.UTF8Encoding($false))) } "
+                    + "catch { "
+                    + "try { [void](Update-SUControl -Mutate { param($c) if ($c.stopRequested -and [string]$c.stopRequestedAtUtc -eq $global:SULegacyOwnedStamp) { $c.stopRequested = $false; $c.stopRequestedAtUtc = $null } }) } catch { }; "
+                    + "try { if ([IO.File]::Exists($marker) -and ([IO.File]::ReadAllText($marker)).Trim() -eq '') { [IO.File]::Delete($marker) } } catch { }; "
+                    + "throw } "
+                    + "} elseif ($global:SULegacyOutcome -eq 'external') { "
+                    + "[IO.File]::WriteAllText($marker, '', (New-Object Text.UTF8Encoding($false))) "
+                    + "}; "
+                    + "if (-not (Wait-SUServiceQuiescent -RuntimeRoot " + PsSingleQuote(root) + " -TimeoutSeconds 15)) { exit 3 }";
+            }
+            else
+            {
+                // Clear only the stop request whose timestamp is recorded in our marker.
+                script += "if ([IO.File]::Exists($marker)) { "
+                    + "try { $global:SULegacyStampFromMarker = ([IO.File]::ReadAllText($marker)).Trim() } catch { $global:SULegacyStampFromMarker = '' }; "
+                    + "[void](Update-SUControl -Mutate { "
+                    + "param($c) "
+                    + "if ($global:SULegacyStampFromMarker -and $c.stopRequested -and [string]$c.stopRequestedAtUtc -eq $global:SULegacyStampFromMarker) { "
+                    + "$c.stopRequested = $false; $c.stopRequestedAtUtc = $null "
+                    + "} }); "
+                    + "[IO.File]::Delete($marker) "
+                    + "}";
+            }
+            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+            string powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+            return ProcessRunner.Run(powershell,
+                "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded, 30000);
+        }
+
+        private static CliResult RunMonitorControl(RuntimeInfo info, string mode)
+        {
+            if (string.Equals(mode, "suspend", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(mode, "resume", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!SupportsDiscreteSuspend(info)) return RunLegacyMonitorControl(info, mode);
+            }
+            string script = Path.Combine(info.ScriptsPath, "set-monitor.ps1");
+            return ProcessRunner.Run(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell\\v1.0\\powershell.exe"),
+                "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Quote(script) + " " + mode, 30000);
+        }
+
+        public CliResult SuspendBackend()
+        {
+            RuntimeInfo info = LocateRuntime();
+            return info.Exists ? RunMonitorControl(info, "suspend") : new CliResult { ExitCode = 0 };
         }
 
         public CliResult ApplyAutoStart(bool enabled, Action<string> log)
@@ -774,10 +1036,7 @@ namespace SilentUpdateTray
             }
 
             // Verify the task's action against this runtime before starting or disabling it.
-            string script = Path.Combine(Runtime.ScriptsPath, "set-monitor.ps1");
-            var task = ProcessRunner.Run(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell\\v1.0\\powershell.exe"),
-                "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Quote(script) +
-                (enabled ? " enable" : " disable"), 30000);
+            CliResult task = RunMonitorControl(Runtime, enabled ? "enable" : "disable");
             if (!enabled) AppEnvironment.DeleteRunValue();
             if (!task.Success) return task;
             string stateError;
@@ -1451,19 +1710,56 @@ namespace SilentUpdateTray
     {
         public static CliResult Run(string fileName, string arguments, int timeoutMilliseconds)
         {
-            return RunCore(fileName, arguments, timeoutMilliseconds, Encoding.Default, false);
+            return RunCore(fileName, arguments, timeoutMilliseconds, Encoding.Default, false, null);
         }
 
         public static CliResult RunUtf8(string fileName, string arguments, int timeoutMilliseconds)
         {
-            return RunCore(fileName, arguments, timeoutMilliseconds, new UTF8Encoding(false), true);
+            return RunCore(fileName, arguments, timeoutMilliseconds, new UTF8Encoding(false), true, null);
         }
 
-        private static CliResult RunCore(string fileName, string arguments, int timeoutMilliseconds, Encoding outputEncoding, bool markUtf8)
+        public static CliResult RunUtf8(string fileName, string arguments, int timeoutMilliseconds, Action<CliProgress> progress)
+        {
+            return RunCore(fileName, arguments, timeoutMilliseconds, new UTF8Encoding(false), true, progress);
+        }
+
+        private static void HandleCapturedLine(string line, bool isError, StringBuilder stdout, StringBuilder stderr,
+            CliResult result, Action<CliProgress> progress, object progressGate)
+        {
+            if (line == null) return;
+            string[] parts = line.Split(new char[] { '\r', '\n' }, StringSplitOptions.None);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string part = parts[i];
+                if (CliProgressProtocol.IsProgressLine(part))
+                {
+                    CliProgress parsed;
+                    if (CliProgressProtocol.TryParse(part, out parsed))
+                    {
+                        lock (progressGate)
+                        {
+                            result.Progress.Add(parsed);
+                            if (progress != null)
+                            {
+                                try { progress(parsed); }
+                                catch { }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (parts.Length > 1 && part.Length == 0) continue;
+                if (isError) stderr.AppendLine(part);
+                else stdout.AppendLine(part);
+            }
+        }
+
+        private static CliResult RunCore(string fileName, string arguments, int timeoutMilliseconds, Encoding outputEncoding, bool markUtf8, Action<CliProgress> progress)
         {
             CliResult result = new CliResult();
             StringBuilder stdout = new StringBuilder();
             StringBuilder stderr = new StringBuilder();
+            object progressGate = new object();
             try
             {
                 ProcessStartInfo start = new ProcessStartInfo(fileName, arguments);
@@ -1489,11 +1785,11 @@ namespace SilentUpdateTray
                     process.StartInfo = start;
                     process.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e)
                     {
-                        if (e.Data != null) stdout.AppendLine(e.Data);
+                        HandleCapturedLine(e.Data, false, stdout, stderr, result, progress, progressGate);
                     };
                     process.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
                     {
-                        if (e.Data != null) stderr.AppendLine(e.Data);
+                        HandleCapturedLine(e.Data, true, stdout, stderr, result, progress, progressGate);
                     };
                     process.Start();
                     process.BeginOutputReadLine();

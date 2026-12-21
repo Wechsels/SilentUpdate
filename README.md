@@ -25,7 +25,7 @@ Requires Windows 10 or 11, .NET Framework 4.8, Windows PowerShell 5.1 and a rece
 
 **Admin mode and startup.** Under **运行计划**, **登录后自动启动** (on by default, saved in `tray.json`) and **以管理员权限运行更新** (off by default, saved in `config.json`) are separate settings. Turning admin mode on or off, or changing launch at sign-in while admin mode is on, requests Windows UAC; cancelling or failing keeps the previous settings. Admin mode runs the background task as `Highest` for confirmed machine-wide apps; the default remains least privilege. If an older version already had admin mode enabled, startup will not elevate automatically after upgrading: open the window and click **授权修复后台** to request UAC explicitly and complete the background upgrade or repair; cancelling leaves the old state and you can retry. SilentUpdate does not store credentials or install an elevated service; UAC prompts, policy restrictions and standard-user limits remain under Windows control.
 
-**Upgrading from 2.1.0 or earlier?** Exit the old tray app and let any active installer finish, then run the new EXE to upgrade in place. Your configuration, history, pending queue and tray settings (including launch at sign-in) carry over; the backend is replaced and the scheduled task is re-registered for 2.2.0. If admin mode is on, the old admin backend is not elevated automatically: click **授权修复后台** in the window to trigger UAC explicitly, or run the new EXE from an elevated terminal; cancelling keeps the previous state and allows retry.
+**Upgrading from 2.2.0 or earlier?** Exit the old tray app and let any active installer finish, then run the new EXE to upgrade in place. Your configuration, history, pending queue and tray settings (including launch at sign-in) carry over; the backend is replaced and the scheduled task is re-registered. If admin mode is on, the old admin backend is not elevated automatically: click **授权修复后台** in the window to trigger UAC explicitly, or run the new EXE from an elevated terminal; cancelling keeps the previous state and allows retry.
 
 ## Choose when and what to update
 
@@ -35,7 +35,7 @@ Requires Windows 10 or 11, .NET Framework 4.8, Windows PowerShell 5.1 and a rece
 | Limit updates to a few apps | In **更新策略 → 仅更新这些 ID**, enter one WinGet ID per line. `*` matches multiple IDs. Leave blank for all eligible apps. Exclusions take priority. |
 | Manually update selected items | On the queue page, tick eligible rows under **待处理** or **检查结果** (or use **全选可更新**), then choose **升级选中项**; from the CLI pass repeated `--id` options with `--json` (up to 200 unique IDs). Selected items still obey permission and scope, source, policy and silent-install protections; unselected items stay in the queue. |
 | Update machine-wide apps | Turn on **以管理员权限运行更新** under **运行计划** and save. Confirm the Windows UAC prompt. Unknown scopes are skipped by default. |
-| Pause automatic updates | Choose 1, 4 or 24 hours, or pause until resumed. Exiting the tray leaves the background monitor running. |
+| Pause updates or quit | Choose 1, 4 or 24 hours, or pause until resumed. **退出托盘程序和后台维护** waits for any active installer, saves the queue and stops background maintenance until you reopen SilentUpdate. Your sign-in preference is preserved. |
 | Run maintenance now | **立即维护** processes queued work or a due discovery. It skips idle, pause and time restrictions while retaining resource and conflict checks. |
 | Investigate a failure | In **历史与日志**, filter by name, ID or outcome. Double-click a row for details or export the filtered history as JSON. |
 

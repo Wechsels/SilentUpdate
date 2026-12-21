@@ -1370,6 +1370,24 @@ try {
         $stateAfterMixed = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'state.json')
         Assert-True (@($stateAfterMixed.queue).Count -eq 1 -and [string]$stateAfterMixed.queue[0].Id -eq 'Fail.App' -and [string]$stateAfterMixed.queue[0].Status -eq 'failed') 'Full partial failure should keep failed item queued.'
     }
+
+    Invoke-Test 'update --progress keeps bare JSON stdout and emits NDJSON progress on stderr' {
+        $progressRuntime = New-UpdateRuntime -Name 'update-progress-json'
+        $progressTrace = Join-Path $progressRuntime 'trace.txt'
+        $progress = Invoke-Cli -Runtime $progressRuntime -Arguments @('update', '--id', 'Mock.One', '--json', '--progress') -ExtraEnvironment @{ SILENTUPDATE_TEST_TRACE = $progressTrace }
+        Assert-True ($progress.ExitCode -eq 0) "update --json --progress failed with $($progress.ExitCode): $($progress.StdErr)"
+        $progressResponse = ConvertFrom-BareJson -Text $progress.StdOut -Label 'update --json --progress'
+        Assert-True ([string]$progressResponse.Outcome -eq 'completed' -and [bool]$progressResponse.Success) 'Progress update JSON outcome mismatch.'
+        Assert-True ($progress.StdOut.TrimStart().StartsWith('{') -and $progress.StdOut -notmatch 'SU-PROGRESS') 'Progress output must not pollute stdout JSON.'
+        $events = @($progress.StdErr -split "`r?`n" | Where-Object { $_.StartsWith('SU-PROGRESS ') } | ForEach-Object { $_.Substring(12) | ConvertFrom-Json })
+        Assert-True (@($events | Where-Object { $_.event -eq 'update_start' -and [int]$_.total -eq 1 }).Count -eq 1) 'update_start progress event missing.'
+        $endEvent = @($events | Where-Object { $_.event -eq 'update_end' })[0]
+        Assert-True ($null -ne $endEvent -and [string]$endEvent.outcome -eq 'completed' -and [int]$endEvent.processed -eq 1) 'update_end progress event missing counts.'
+        $plainRuntime = New-UpdateRuntime -Name 'update-progress-off'
+        $plain = Invoke-Cli -Runtime $plainRuntime -Arguments @('update', '--id', 'Mock.One', '--json')
+        Assert-True ($plain.ExitCode -eq 0 -and $plain.StdErr.Trim().Length -eq 0) "Without --progress stderr must stay empty: $($plain.StdErr)"
+        $null = ConvertFrom-BareJson -Text $plain.StdOut -Label 'update --json without progress'
+    }
 }
 catch {
     $script:Failed++

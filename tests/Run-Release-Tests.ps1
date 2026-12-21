@@ -45,6 +45,28 @@ function Test-ProcessAlive {
     return ($null -ne (Get-Process -Id $Process.Id -ErrorAction SilentlyContinue))
 }
 
+function Read-TestJsonObject {
+    param([string]$Path)
+    try {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+        return (Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json)
+    }
+    catch {
+        return $null
+    }
+}
+
+function Wait-TestMonitorState {
+    param([string]$RuntimeRoot, [bool]$Running, [int]$TimeoutSeconds = 15)
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    while ($watch.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+        $state = Read-TestJsonObject (Join-Path $RuntimeRoot 'state.json')
+        if ($null -ne $state -and $null -ne $state.monitor -and $null -ne $state.monitor.running -and [bool]$state.monitor.running -eq $Running) { return $true }
+        Start-Sleep -Milliseconds 200
+    }
+    return $false
+}
+
 function Invoke-ProcessWithTimeout {
     param(
         [string]$FilePath,
@@ -220,6 +242,7 @@ try {
         -RuntimeRoot $trayRuntime -CommandDirectory $trayCommands -TaskName $trayTask -SkipStart
     $installOk = $LASTEXITCODE -eq 0
     $first = $null
+    $reopened = $null
     try {
         if (-not $installOk) { throw 'Test deployment failed.' }
         # Even on a machine already idle for hours, the test monitor must never install real packages.
@@ -258,11 +281,59 @@ try {
         $shownAgain = $null -ne $firstProcess -and [SilentUpdateTestWindow]::IsWindowVisible($windowHandle)
         Add-Result 'show again after window hide' ($shownBeforeHide -and $hiddenAfterClose -and $secondShow.Exited -and $shownAgain) "shown=$shownBeforeHide hidden=$hiddenAfterClose shownAgain=$shownAgain"
 
-        $exitSignal = Invoke-ProcessWithTimeout -FilePath $exe -Arguments @('--exit', '--test-root', $trayRoot, '--test-task', $trayTask) -TimeoutMilliseconds 10000
-        $firstExited = Wait-ProcessExit -Process $first -TimeoutMilliseconds 15000
-        Add-Result 'graceful tray exit signal' ($exitSignal.Exited -and $exitSignal.ExitCode -eq 0 -and $firstExited) "signalExit=$($exitSignal.ExitCode) firstExited=$firstExited"
+        $monitorWasRunning = Wait-TestMonitorState -RuntimeRoot $trayRuntime -Running $true
+        $marker = Join-Path $trayRuntime 'monitor.suspended'
+        $lockReady = Join-Path $trayRoot 'maintenance-ready'
+        $lockRelease = Join-Path $trayRoot 'maintenance-release'
+        $holderScript = Join-Path $PSScriptRoot 'LockHolder.ps1'
+        $holderModule = Join-Path $trayRuntime 'modules\SilentUpdate\SilentUpdate.psd1'
+        $holder = Start-Process powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$holderScript`"",
+            '-ModulePath', "`"$holderModule`"", '-RootPath', "`"$trayRuntime`"", '-ReadyFile', "`"$lockReady`"",
+            '-ReleaseFile', "`"$lockRelease`"", '-Kind', 'Maintenance', '-MaxSeconds', '35') -PassThru
+        try {
+            $watch.Restart()
+            while (-not (Test-Path -LiteralPath $lockReady) -and (Test-ProcessAlive $holder) -and $watch.Elapsed.TotalSeconds -lt 8) {
+                Start-Sleep -Milliseconds 100
+            }
+            $exitSignal = Invoke-ProcessWithTimeout -FilePath $exe -Arguments @('--exit', '--test-root', $trayRoot, '--test-task', $trayTask) -TimeoutMilliseconds 10000
+            $watch.Restart()
+            while (-not (Test-Path -LiteralPath $marker) -and (Test-ProcessAlive $first) -and $watch.Elapsed.TotalSeconds -lt 8) {
+                Start-Sleep -Milliseconds 100
+            }
+            $waitedForMaintenance = (Test-Path -LiteralPath $lockReady) -and (Test-Path -LiteralPath $marker) -and
+                (Test-ProcessAlive $first) -and (Test-ProcessAlive $holder)
+            Add-Result 'tray exit waits for ongoing maintenance' $waitedForMaintenance 'the exit marker appears while the maintenance lock is still held'
+        }
+        finally {
+            [IO.File]::WriteAllText($lockRelease, '')
+            [void](Wait-ProcessExit -Process $holder -TimeoutMilliseconds 5000)
+        }
+
+        $firstExited = Wait-ProcessExit -Process $first -TimeoutMilliseconds 25000
+        $monitorStopped = $firstExited -and (Wait-TestMonitorState -RuntimeRoot $trayRuntime -Running $false)
+        Add-Result 'tray exit shuts down the running monitor' ($exitSignal.Exited -and $exitSignal.ExitCode -eq 0 -and $monitorWasRunning -and $monitorStopped -and (Test-Path -LiteralPath $marker)) `
+            "signalExit=$($exitSignal.ExitCode) trayExited=$firstExited monitorWasRunning=$monitorWasRunning monitorStopped=$monitorStopped"
+
+        if ($monitorStopped -and (Test-Path -LiteralPath $marker)) {
+            $monitorLog = Join-Path $trayRuntime 'logs\silentupdate.log'
+            $beforeScheduledLaunch = (Get-Item -LiteralPath $monitorLog).Length
+            $hiddenVbs = Join-Path $trayRuntime 'scripts\start-hidden.vbs'
+            $scheduled = Invoke-ProcessWithTimeout -FilePath (Join-Path $env:SystemRoot 'System32\wscript.exe') -Arguments @('//B', '//Nologo', $hiddenVbs) -TimeoutMilliseconds 5000
+            $startSuppressed = $scheduled.Exited -and $scheduled.ExitCode -eq 0 -and (Get-Item -LiteralPath $monitorLog).Length -eq $beforeScheduledLaunch
+            Add-Result 'scheduled launcher stays stopped after tray exit' $startSuppressed "exit=$($scheduled.ExitCode)"
+
+            $reopened = Start-Process -FilePath $exe -ArgumentList @('--tray', '--test-root', "`"$trayRoot`"", '--test-task', $trayTask) -PassThru
+            $monitorRestarted = Wait-TestMonitorState -RuntimeRoot $trayRuntime -Running $true -TimeoutSeconds 25
+            $control = Get-Content -LiteralPath (Join-Path $trayRuntime 'control.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            Add-Result 'reopening resumes monitoring and preserves manual pause' ($monitorRestarted -and $control.manualPaused -and -not (Test-Path -LiteralPath $marker)) `
+                "monitorRestarted=$monitorRestarted manualPaused=$($control.manualPaused)"
+        }
     }
     finally {
+        if ($null -ne $reopened -and (Test-ProcessAlive -Process $reopened)) {
+            [void](Invoke-ProcessWithTimeout -FilePath $exe -Arguments @('--exit', '--test-root', $trayRoot, '--test-task', $trayTask) -TimeoutMilliseconds 10000)
+            [void](Wait-ProcessExit -Process $reopened -TimeoutMilliseconds 25000)
+        }
         if ($null -ne $first -and (Test-ProcessAlive -Process $first)) {
             [void](Wait-ProcessExit -Process $first -TimeoutMilliseconds 5000)
         }
@@ -284,6 +355,250 @@ try {
         }
         if (-not $KeepArtifacts -and (Test-Path -LiteralPath $trayRoot)) {
             Remove-Item -LiteralPath $trayRoot -Recurse -Force
+        }
+    }
+
+    Write-Host "Running legacy 2.2.0 Highest tray exit compatibility..."
+    $legacyRoot = Join-Path ([IO.Path]::GetTempPath()) "SilentUpdate-LegacyTray-$runId"
+    $legacyRuntime = Join-Path $legacyRoot 'LocalAppData\SilentUpdate'
+    $legacyCommands = Join-Path $legacyRoot 'LocalAppData\Microsoft\WindowsApps'
+    $legacyTask = "SilentUpdate-ReleaseLegacy-$PID"
+    $legacyMarker = Join-Path $legacyRuntime 'monitor.suspended'
+    $legacyTrayLog = Join-Path $legacyRuntime 'tray.log'
+    $legacyTray = $null
+    $legacyReopened = $null
+    $legacyMonitor = $null
+    $legacyMonitor2 = $null
+    try {
+        & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $projectRoot 'install.ps1') `
+            -RuntimeRoot $legacyRuntime -CommandDirectory $legacyCommands -TaskName $legacyTask -NoTask -SkipStart
+        if ($LASTEXITCODE -ne 0) { throw 'Legacy fixture install failed.' }
+        $legacyInstallPath = Join-Path $legacyRuntime 'install.json'
+        $legacyInstall = Get-Content -LiteralPath $legacyInstallPath -Raw -Encoding UTF8
+        $legacyInstall = $legacyInstall -replace '("version"\s*:\s*)"[^"]+"', '$1"2.2.0"'
+        $legacyInstall = $legacyInstall -replace '("runLevel"\s*:\s*)"[^"]+"', '$1"Highest"'
+        $legacyInstall = $legacyInstall -replace '("elevated"\s*:\s*)false', '${1}true'
+        $legacyInstall = $legacyInstall -replace '("taskName"\s*:\s*)"[^"]+"', ('$1"' + $legacyTask + '"')
+        Set-Content -LiteralPath $legacyInstallPath -Value $legacyInstall -Encoding UTF8
+        $legacyConfigPath = Join-Path $legacyRuntime 'config.json'
+        $legacyConfig = Get-Content -LiteralPath $legacyConfigPath -Raw -Encoding UTF8
+        $legacyConfig = $legacyConfig -replace '("elevation"\s*:\s*\{\s*"enabled"\s*:\s*)false', '${1}true'
+        Set-Content -LiteralPath $legacyConfigPath -Value $legacyConfig -Encoding UTF8
+        $legacyControlPath = Join-Path $legacyRuntime 'control.json'
+        $legacyControl = Get-Content -LiteralPath $legacyControlPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $legacyControl.manualPaused = $true
+        $legacyControl.pausedAtUtc = [DateTime]::UtcNow.ToString('o')
+        $legacyControl.pauseReason = 'manual'
+        $legacyControl.pauseUntilUtc = $null
+        $legacyControl.stopRequested = $false
+        $legacyControl.stopRequestedAtUtc = $null
+        $legacyControl | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $legacyControlPath -Encoding UTF8
+        $legacySettings = [pscustomobject]@{ schemaVersion = 1; autoStart = $true; hideTray = $false }
+        $legacySettings | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $legacyRuntime 'tray.json') -Encoding UTF8
+        # Simulate the pre-2.2.1 runtime: no suspend/resume support and no monitor.suspended checks.
+        Set-Content -LiteralPath (Join-Path $legacyRuntime 'scripts\set-monitor.ps1') -Encoding ASCII -Value @'
+param([Parameter(Mandatory)][ValidateSet('enable','disable')][string]$Mode)
+exit 0
+'@
+        Set-Content -LiteralPath (Join-Path $legacyRuntime 'modules\SilentUpdate\Private\Monitor.ps1') -Encoding ASCII `
+            -Value '# 2.2.0 fixture: monitor.suspended is not supported'
+        $legacyMonitorScript = Join-Path $legacyRuntime 'scripts\legacy-monitor-fixture.ps1'
+        Set-Content -LiteralPath $legacyMonitorScript -Encoding UTF8 -Value @'
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+Import-Module -Name (Join-Path $root 'modules\SilentUpdate\SilentUpdate.psd1') -Force
+Initialize-SUEnvironment -RootPath $root
+$lock = Enter-SUResourceLock -Kind 'Monitor' -RootPath $root -TimeoutMilliseconds 0
+if ($null -eq $lock) { exit 0 }
+try {
+    [void](Update-SUState -Mutate { param($s) $s.monitor.running = $true; $s.monitor.processId = $PID; $s.phase = 'starting' })
+    while ($true) {
+        Start-Sleep -Milliseconds 200
+        $control = Read-SUControl
+        if ($control.stopRequested) { break }
+    }
+}
+finally {
+    try { [void](Update-SUState -Mutate { param($s) $s.monitor.running = $false; $s.phase = 'stopped' }) } catch { }
+    Exit-SUResourceLock -Lock $lock
+}
+'@
+
+        $legacyMonitorArgs = @('-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', "`"$legacyMonitorScript`"")
+        $legacyMonitor = Start-Process -FilePath 'powershell.exe' -ArgumentList $legacyMonitorArgs -PassThru
+        $legacyMonitorStarted = Wait-TestMonitorState -RuntimeRoot $legacyRuntime -Running $true -TimeoutSeconds 15
+        $legacyTray = Start-Process -FilePath $exe -ArgumentList @('--tray', '--test-root', "`"$legacyRoot`"", '--test-task', $legacyTask) -PassThru
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 250
+            $legacyLogText = if (Test-Path -LiteralPath $legacyTrayLog) { Get-Content -LiteralPath $legacyTrayLog -Raw -Encoding UTF8 } else { '' }
+        } while (($legacyLogText -notmatch 'bootstrap finish ok=False') -and $watch.Elapsed.TotalSeconds -lt 20 -and (Test-ProcessAlive -Process $legacyTray))
+        $legacyExitSignal = Invoke-ProcessWithTimeout -FilePath $exe -Arguments @('--exit', '--test-root', $legacyRoot, '--test-task', $legacyTask) -TimeoutMilliseconds 10000
+        $legacyTrayExited = Wait-ProcessExit -Process $legacyTray -TimeoutMilliseconds 25000
+        $legacyMonitorStopped = -not (Test-ProcessAlive -Process $legacyMonitor)
+        $legacyControlAfterExit = Get-Content -LiteralPath $legacyControlPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $legacyStateAfterExit = Get-Content -LiteralPath (Join-Path $legacyRuntime 'state.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $legacyVersionAfterExit = (Get-Content -LiteralPath $legacyInstallPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
+        $legacyExitOk = $legacyMonitorStarted -and $legacyExitSignal.Exited -and $legacyExitSignal.ExitCode -eq 0 -and
+            $legacyTrayExited -and $legacyMonitorStopped -and (Test-Path -LiteralPath $legacyMarker) -and
+            $legacyControlAfterExit.stopRequested -and $legacyControlAfterExit.manualPaused -and
+            (-not [bool]$legacyStateAfterExit.monitor.running) -and $legacyVersionAfterExit -eq '2.2.0'
+        Add-Result 'legacy 2.2.0 Highest tray exit stops monitor before repair' $legacyExitOk `
+            "monitorStarted=$legacyMonitorStarted signalExit=$($legacyExitSignal.ExitCode) trayExited=$legacyTrayExited monitorStopped=$legacyMonitorStopped marker=$(Test-Path -LiteralPath $legacyMarker) stopRequested=$($legacyControlAfterExit.stopRequested) manualPaused=$($legacyControlAfterExit.manualPaused) version=$legacyVersionAfterExit"
+
+        $legacyFinishCount = @(Select-String -LiteralPath $legacyTrayLog -Pattern 'bootstrap finish ok=False' -ErrorAction SilentlyContinue).Count
+        $legacyReopened = Start-Process -FilePath $exe -ArgumentList @('--tray', '--test-root', "`"$legacyRoot`"", '--test-task', $legacyTask) -PassThru
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 250
+            $legacyLogText = if (Test-Path -LiteralPath $legacyTrayLog) { Get-Content -LiteralPath $legacyTrayLog -Raw -Encoding UTF8 } else { '' }
+            $legacyResumedCount = @(Select-String -LiteralPath $legacyTrayLog -Pattern 'bootstrap finish ok=False' -ErrorAction SilentlyContinue).Count
+            $legacyControlResumed = Read-TestJsonObject $legacyControlPath
+        } while ((($legacyResumedCount -le $legacyFinishCount) -or (Test-Path -LiteralPath $legacyMarker) -or ($null -eq $legacyControlResumed) -or $legacyControlResumed.stopRequested) -and
+            $watch.Elapsed.TotalSeconds -lt 20 -and (Test-ProcessAlive -Process $legacyReopened))
+        $legacyMonitor2 = Start-Process -FilePath 'powershell.exe' -ArgumentList $legacyMonitorArgs -PassThru
+        $legacyMonitor2Started = Wait-TestMonitorState -RuntimeRoot $legacyRuntime -Running $true -TimeoutSeconds 15
+        Start-Sleep -Milliseconds 700
+        $legacyControlReopened = Get-Content -LiteralPath $legacyControlPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $legacyStateReopened = Get-Content -LiteralPath (Join-Path $legacyRuntime 'state.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $legacyReopenOk = (Test-ProcessAlive -Process $legacyReopened) -and (-not (Test-Path -LiteralPath $legacyMarker)) -and
+            (-not $legacyControlReopened.stopRequested) -and $legacyControlReopened.manualPaused -and
+            $legacyMonitor2Started -and (Test-ProcessAlive -Process $legacyMonitor2) -and [bool]$legacyStateReopened.monitor.running
+        Add-Result 'reopening legacy 2.2.0 Highest clears suspension and allows monitor launch' $legacyReopenOk `
+            "trayAlive=$(Test-ProcessAlive -Process $legacyReopened) marker=$(Test-Path -LiteralPath $legacyMarker) stopRequested=$($legacyControlReopened.stopRequested) manualPaused=$($legacyControlReopened.manualPaused) monitorRunning=$(Test-ProcessAlive -Process $legacyMonitor2)"
+
+        # End the normal resumed tray/monitor, then let an external installer replace our stop timestamp.
+        $legacyExit2 = Invoke-ProcessWithTimeout -FilePath $exe -Arguments @('--exit', '--test-root', $legacyRoot, '--test-task', $legacyTask) -TimeoutMilliseconds 10000
+        [void](Wait-ProcessExit -Process $legacyReopened -TimeoutMilliseconds 25000)
+        if ($null -ne $legacyMonitor2) { [void](Wait-ProcessExit -Process $legacyMonitor2 -TimeoutMilliseconds 10000) }
+        $legacyExternalStamp = [DateTime]::UtcNow.AddSeconds(9).ToString('o')
+        $legacyModulePath = Join-Path $legacyRuntime 'modules\SilentUpdate\SilentUpdate.psd1'
+        $legacyEscapedRoot = $legacyRuntime.Replace("'", "''")
+        $legacyEscapedModule = $legacyModulePath.Replace("'", "''")
+        $legacyControlScript = "Import-Module -Name '$legacyEscapedModule' -Force; Initialize-SUEnvironment -RootPath '$legacyEscapedRoot'; " +
+            "Set-SUControlStopState -RuntimeRoot '$legacyEscapedRoot' -StopRequested `$true -StopRequestedAtUtc '$legacyExternalStamp'"
+        $legacyControlEncoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($legacyControlScript))
+        & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $legacyControlEncoded | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to set external legacy stop request.' }
+        $legacyFinishCount = @(Select-String -LiteralPath $legacyTrayLog -Pattern 'bootstrap finish ok=False' -ErrorAction SilentlyContinue).Count
+        $legacyReopened = Start-Process -FilePath $exe -ArgumentList @('--tray', '--test-root', "`"$legacyRoot`"", '--test-task', $legacyTask) -PassThru
+        $watch.Restart()
+        do {
+            Start-Sleep -Milliseconds 250
+            $legacyResumedCount = @(Select-String -LiteralPath $legacyTrayLog -Pattern 'bootstrap finish ok=False' -ErrorAction SilentlyContinue).Count
+        } while ((($legacyResumedCount -le $legacyFinishCount) -or (Test-Path -LiteralPath $legacyMarker)) -and
+            $watch.Elapsed.TotalSeconds -lt 20 -and (Test-ProcessAlive -Process $legacyReopened))
+        $legacyReplacedControl = Get-Content -LiteralPath $legacyControlPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $legacyReplacedOk = (Test-ProcessAlive -Process $legacyReopened) -and (-not (Test-Path -LiteralPath $legacyMarker)) -and
+            $legacyReplacedControl.stopRequested -and ([string]$legacyReplacedControl.stopRequestedAtUtc -eq $legacyExternalStamp) -and
+            $legacyReplacedControl.manualPaused
+        Add-Result 'legacy resume preserves externally replaced stop request' $legacyReplacedOk `
+            "trayAlive=$(Test-ProcessAlive -Process $legacyReopened) marker=$(Test-Path -LiteralPath $legacyMarker) stopRequested=$($legacyReplacedControl.stopRequested) timestampPreserved=$([string]$legacyReplacedControl.stopRequestedAtUtc -eq $legacyExternalStamp) manualPaused=$($legacyReplacedControl.manualPaused)"
+
+        # With an external stop request already active before tray exit, suspend must not overwrite it.
+        $legacyPreSignal = Invoke-ProcessWithTimeout -FilePath $exe -Arguments @('--exit', '--test-root', $legacyRoot, '--test-task', $legacyTask) -TimeoutMilliseconds 10000
+        $legacyPreExited = Wait-ProcessExit -Process $legacyReopened -TimeoutMilliseconds 25000
+        $legacyPreControl = Get-Content -LiteralPath $legacyControlPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $legacyPreMarker = if (Test-Path -LiteralPath $legacyMarker) {
+            $legacyPreMarkerRaw = Get-Content -LiteralPath $legacyMarker -Raw -Encoding UTF8
+            if ($null -eq $legacyPreMarkerRaw) { '' } else { $legacyPreMarkerRaw.Trim() }
+        } else { $null }
+        $legacyPreSuspendOk = $legacyPreSignal.Exited -and $legacyPreSignal.ExitCode -eq 0 -and $legacyPreExited -and
+            ($null -ne $legacyPreMarker) -and ($legacyPreMarker -eq '') -and $legacyPreControl.stopRequested -and
+            ([string]$legacyPreControl.stopRequestedAtUtc -eq $legacyExternalStamp) -and $legacyPreControl.manualPaused
+        Add-Result 'legacy suspend preserves pre-existing stop request' $legacyPreSuspendOk `
+            "signalExit=$($legacyPreSignal.ExitCode) trayExited=$legacyPreExited markerContent='$legacyPreMarker' stopRequested=$($legacyPreControl.stopRequested) timestampPreserved=$([string]$legacyPreControl.stopRequestedAtUtc -eq $legacyExternalStamp)"
+
+        $legacyFinishCount = @(Select-String -LiteralPath $legacyTrayLog -Pattern 'bootstrap finish ok=False' -ErrorAction SilentlyContinue).Count
+        $legacyReopened = Start-Process -FilePath $exe -ArgumentList @('--tray', '--test-root', "`"$legacyRoot`"", '--test-task', $legacyTask) -PassThru
+        $watch.Restart()
+        do {
+            Start-Sleep -Milliseconds 250
+            $legacyResumedCount = @(Select-String -LiteralPath $legacyTrayLog -Pattern 'bootstrap finish ok=False' -ErrorAction SilentlyContinue).Count
+        } while ((($legacyResumedCount -le $legacyFinishCount) -or (Test-Path -LiteralPath $legacyMarker)) -and
+            $watch.Elapsed.TotalSeconds -lt 20 -and (Test-ProcessAlive -Process $legacyReopened))
+        $legacyPreReopenControl = Get-Content -LiteralPath $legacyControlPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $legacyPreReopenOk = (Test-ProcessAlive -Process $legacyReopened) -and (-not (Test-Path -LiteralPath $legacyMarker)) -and
+            $legacyPreReopenControl.stopRequested -and ([string]$legacyPreReopenControl.stopRequestedAtUtc -eq $legacyExternalStamp) -and
+            $legacyPreReopenControl.manualPaused
+        Add-Result 'legacy resume preserves pre-existing stop request' $legacyPreReopenOk `
+            "trayAlive=$(Test-ProcessAlive -Process $legacyReopened) marker=$(Test-Path -LiteralPath $legacyMarker) stopRequested=$($legacyPreReopenControl.stopRequested) timestampPreserved=$([string]$legacyPreReopenControl.stopRequestedAtUtc -eq $legacyExternalStamp) manualPaused=$($legacyPreReopenControl.manualPaused)"
+    }
+    catch {
+        Add-Result 'legacy 2.2.0 tray compatibility harness' $false $_.Exception.Message
+    }
+    finally {
+        if ($null -ne $legacyReopened -and (Test-ProcessAlive -Process $legacyReopened)) {
+            [void](Invoke-ProcessWithTimeout -FilePath $exe -Arguments @('--exit', '--test-root', $legacyRoot, '--test-task', $legacyTask) -TimeoutMilliseconds 10000)
+            if (-not (Wait-ProcessExit -Process $legacyReopened -TimeoutMilliseconds 25000)) {
+                try { Stop-Process -Id $legacyReopened.Id -Force -ErrorAction SilentlyContinue } catch { }
+            }
+        }
+        if ($null -ne $legacyTray -and (Test-ProcessAlive -Process $legacyTray)) {
+            try { Stop-Process -Id $legacyTray.Id -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        foreach ($fixtureMonitor in @($legacyMonitor, $legacyMonitor2)) {
+            if ($null -ne $fixtureMonitor -and (Test-ProcessAlive -Process $fixtureMonitor)) {
+                try { Stop-Process -Id $fixtureMonitor.Id -Force -ErrorAction SilentlyContinue } catch { }
+            }
+        }
+        Remove-ItemProperty -Path 'HKCU:\Software\SilentUpdateTest' -Name 'SilentUpdate' -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $legacyRoot) {
+            Remove-Item -LiteralPath $legacyRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Write-Host "Running tray start/exit race regression..."
+    $raceRoot = Join-Path ([IO.Path]::GetTempPath()) "SilentUpdate-StartExitRace-$runId"
+    $noInstanceRoot = Join-Path ([IO.Path]::GetTempPath()) "SilentUpdate-ExitNoInstance-$runId"
+    $raceRuntime = Join-Path $raceRoot 'LocalAppData\SilentUpdate'
+    $raceCommands = Join-Path $raceRoot 'LocalAppData\Microsoft\WindowsApps'
+    $raceTask = "SilentUpdate-ReleaseRace-$PID"
+    $raceTray = $null
+    try {
+        & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $projectRoot 'install.ps1') `
+            -RuntimeRoot $raceRuntime -CommandDirectory $raceCommands -TaskName $raceTask -SkipStart
+        if ($LASTEXITCODE -ne 0) { throw 'Race fixture install failed.' }
+        & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $raceRuntime 'scripts\silentupdate.ps1') pause | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to pause the race fixture monitor.' }
+        $noInstanceWatch = [Diagnostics.Stopwatch]::StartNew()
+        $noInstanceSignal = Invoke-ProcessWithTimeout -FilePath $exe -Arguments @('--exit', '--test-root', $noInstanceRoot, '--test-task', $raceTask) -TimeoutMilliseconds 10000
+        $noInstanceWatch.Stop()
+        $noInstanceOk = $noInstanceSignal.Exited -and $noInstanceSignal.ExitCode -eq 0 -and $noInstanceWatch.ElapsedMilliseconds -lt 8000
+        Add-Result 'tray exit without instance is idempotent and bounded' $noInstanceOk `
+            "signalExit=$($noInstanceSignal.ExitCode) elapsedMs=$($noInstanceWatch.ElapsedMilliseconds)"
+        $raceTray = Start-Process -FilePath $exe -ArgumentList @('--tray', '--test-root', "`"$raceRoot`"", '--test-task', $raceTask) -PassThru
+        $raceSignalWatch = [Diagnostics.Stopwatch]::StartNew()
+        $raceSignal = Invoke-ProcessWithTimeout -FilePath $exe -Arguments @('--exit', '--test-root', $raceRoot, '--test-task', $raceTask) -TimeoutMilliseconds 10000
+        $raceSignalWatch.Stop()
+        $raceExited = Wait-ProcessExit -Process $raceTray -TimeoutMilliseconds 30000
+        $raceMarker = Join-Path $raceRuntime 'monitor.suspended'
+        $raceControl = Get-Content -LiteralPath (Join-Path $raceRuntime 'control.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $raceState = Get-Content -LiteralPath (Join-Path $raceRuntime 'state.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $raceOk = $raceSignal.Exited -and $raceSignal.ExitCode -eq 0 -and $raceExited -and
+            (Test-Path -LiteralPath $raceMarker) -and $raceControl.manualPaused -and (-not [bool]$raceState.monitor.running)
+        Add-Result 'tray immediate exit during startup stops backend without bootstrap log wait' $raceOk `
+            "signalMs=$($raceSignalWatch.ElapsedMilliseconds) signalExit=$($raceSignal.ExitCode) trayExited=$raceExited marker=$(Test-Path -LiteralPath $raceMarker) manualPaused=$($raceControl.manualPaused) monitorRunning=$([bool]$raceState.monitor.running)"
+    }
+    catch {
+        Add-Result 'tray start/exit race harness' $false $_.Exception.Message
+    }
+    finally {
+        if ($null -ne $raceTray -and (Test-ProcessAlive -Process $raceTray)) {
+            try { Stop-Process -Id $raceTray.Id -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        if (Test-Path -LiteralPath (Join-Path $raceRuntime 'scripts\silentupdate.ps1')) {
+            & powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File (Join-Path $raceRuntime 'scripts\silentupdate.ps1') uninstall | Out-Null
+        }
+        Remove-ItemProperty -Path 'HKCU:\Software\SilentUpdateTest' -Name 'SilentUpdate' -ErrorAction SilentlyContinue
+        Get-ScheduledTask -TaskName $raceTask -ErrorAction SilentlyContinue | ForEach-Object {
+            Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $raceRoot) {
+            Remove-Item -LiteralPath $raceRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $noInstanceRoot) {
+            Remove-Item -LiteralPath $noInstanceRoot -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
 

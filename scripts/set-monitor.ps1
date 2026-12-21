@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][ValidateSet('enable','disable')][string]$Mode)
+param([Parameter(Mandatory)][ValidateSet('enable','disable','suspend','resume')][string]$Mode)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -10,6 +10,19 @@ if (-not (Test-Path -LiteralPath $modulePath -PathType Leaf)) {
     }
 }
 Import-Module $modulePath -Force
+if ($Mode -in @('suspend', 'resume')) {
+    # Suspend/resume must not depend on install metadata so tray exit still works during a partial upgrade.
+    $marker = Join-Path $root 'monitor.suspended'
+    if ($Mode -eq 'resume') {
+        [IO.File]::Delete($marker)
+    }
+    else {
+        # Signal the active monitor and prevent scheduled launches, including Highest tasks.
+        [IO.File]::Open($marker, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write).Dispose()
+        if (-not (Wait-SUServiceQuiescent -RuntimeRoot $root -TimeoutSeconds 15)) { exit 3 }
+    }
+    return
+}
 $metadata = Read-SUInstallMetadataStrict -RuntimeRoot $root
 $name = [string]$metadata.taskName
 if (-not $name -or [Management.Automation.WildcardPattern]::ContainsWildcardCharacters($name)) {

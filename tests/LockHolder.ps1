@@ -4,13 +4,14 @@ param(
     [Parameter(Mandatory = $true)][string]$RootPath,
     [Parameter(Mandatory = $true)][string]$ReadyFile,
     [Parameter(Mandatory = $true)][string]$ReleaseFile,
+    [ValidateSet('Monitor', 'Maintenance')][string]$Kind = 'Monitor',
     [int]$MaxSeconds = 20
 )
 
 $ErrorActionPreference = 'Stop'
 Import-Module -Name $ModulePath -Force
 Initialize-SUEnvironment -RootPath $RootPath
-$lock = Enter-SUResourceLock -Kind 'Monitor' -RootPath $RootPath -TimeoutMilliseconds 0
+$lock = Enter-SUResourceLock -Kind $Kind -RootPath $RootPath -TimeoutMilliseconds 0
 if ($null -eq $lock) {
     exit 2
 }

@@ -39,6 +39,302 @@ function ConvertTo-SUArgumentString {
     return ((@($Arguments) | ForEach-Object { ConvertTo-SUQuotedArgument -Value $_ }) -join ' ')
 }
 
+$script:SUProgressEnabled = $false
+$script:SUProgressPackageStarted = 0
+$script:SUProgressPackageTotal = 0
+
+function Set-SUProgressMode {
+    param([switch]$Enabled)
+    $script:SUProgressEnabled = [bool]$Enabled
+}
+
+function Test-SUProgressEnabled {
+    return [bool]$script:SUProgressEnabled
+}
+
+function Reset-SUProgressPackageCounter {
+    param([int]$Total = 0)
+    $script:SUProgressPackageStarted = 0
+    $script:SUProgressPackageTotal = if ($Total -gt 0) { $Total } else { 0 }
+}
+
+function Write-SUProgressEvent {
+    param(
+        [Parameter(Mandatory = $true)][string]$Event,
+        [hashtable]$Data = @{}
+    )
+    if (-not $script:SUProgressEnabled) { return }
+    $json = $null
+    try {
+        $payload = [ordered]@{ event = $Event }
+        foreach ($key in @($Data.Keys)) {
+            $payload[[string]$key] = $Data[$key]
+        }
+        $json = ConvertTo-Json -InputObject ([pscustomobject]$payload) -Compress -Depth 6
+    }
+    catch { return }
+    if ([string]::IsNullOrWhiteSpace($json)) { return }
+    $line = 'SU-PROGRESS ' + $json
+    $progressFile = [Environment]::GetEnvironmentVariable('SILENTUPDATE_PROGRESS_FILE')
+    if (-not [string]::IsNullOrWhiteSpace($progressFile)) {
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes($line + "`n")
+            $stream = New-Object -TypeName IO.FileStream -ArgumentList @(
+                $progressFile,
+                [IO.FileMode]::Append,
+                [IO.FileAccess]::Write,
+                ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+            )
+            try {
+                $stream.Write($bytes, 0, $bytes.Length)
+                $stream.Flush()
+            }
+            finally { try { $stream.Dispose() } catch { } }
+        }
+        catch { }
+    }
+    try {
+        [Console]::Error.WriteLine($line)
+        [Console]::Error.Flush()
+    }
+    catch { }
+}
+
+function New-SUWingetProgressState {
+    param(
+        [AllowEmptyString()][string]$PackageId,
+        [AllowEmptyString()][string]$Name,
+        [AllowEmptyString()][string]$StdOutPath,
+        [AllowEmptyString()][string]$StdErrPath,
+        [int]$Index = 0,
+        [int]$Total = 0
+    )
+    return [pscustomobject]@{
+        PackageId      = $PackageId
+        Name           = $Name
+        Index          = $Index
+        Total          = $Total
+        Phase          = 'preparing'
+        Indeterminate  = $true
+        Percent        = $null
+        Message        = ''
+        LastSignature  = ''
+        LastEmittedUtc = [DateTime]::MinValue
+        StdOutPath     = $StdOutPath
+        StdErrPath     = $StdErrPath
+        StdOutOffset   = [long]0
+        StdErrOffset   = [long]0
+        StdOutBuffer   = ''
+        StdErrBuffer   = ''
+    }
+}
+
+function Read-SUWingetProgressChunk {
+    param(
+        [AllowEmptyString()][string]$Path,
+        [long]$Offset = 0
+    )
+    if ([string]::IsNullOrEmpty($Path) -or -not (Test-Path -LiteralPath $Path)) {
+        return @{ Text = ''; Offset = $Offset }
+    }
+    $stream = $null
+    try {
+        $stream = New-Object -TypeName IO.FileStream -ArgumentList @(
+            $Path,
+            [IO.FileMode]::Open,
+            [IO.FileAccess]::Read,
+            ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        )
+        $length = $stream.Length
+        if ($Offset -gt $length) { $Offset = $length }
+        if ($length -le $Offset) { return @{ Text = ''; Offset = $Offset } }
+        [void]$stream.Seek($Offset, [IO.SeekOrigin]::Begin)
+        $remaining = [int]([Math]::Min([long]($length - $Offset), [long]65536))
+        if ($remaining -le 0) { return @{ Text = ''; Offset = $Offset } }
+        $buffer = New-Object byte[] $remaining
+        $read = 0
+        while ($read -lt $remaining) {
+            $count = $stream.Read($buffer, $read, $remaining - $read)
+            if ($count -le 0) { break }
+            $read += $count
+        }
+        return @{
+            Text   = [Text.Encoding]::UTF8.GetString($buffer, 0, $read)
+            Offset = $Offset + $read
+        }
+    }
+    catch {
+        return @{ Text = ''; Offset = $Offset }
+    }
+    finally {
+        if ($null -ne $stream) { try { $stream.Dispose() } catch { } }
+    }
+}
+
+function ConvertTo-SUWingetByteProgressPercent {
+    param([AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $null }
+    $match = [regex]::Match(
+        $Text,
+        '^(?:[\u2580-\u259F\s]*)(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|TB)\s*/\s*(\d+(?:\.\d+)?)\s*(B|KB|MB|GB|TB)\s*$',
+        [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if (-not $match.Success) { return $null }
+    $invariant = [Globalization.CultureInfo]::InvariantCulture
+    $current = 0.0
+    $total = 0.0
+    if (-not [double]::TryParse($match.Groups[1].Value, [Globalization.NumberStyles]::Float, $invariant, [ref]$current)) { return $null }
+    if (-not [double]::TryParse($match.Groups[3].Value, [Globalization.NumberStyles]::Float, $invariant, [ref]$total)) { return $null }
+    if ($current -lt 0 -or $total -le 0) { return $null }
+    $factors = @{
+        B = 1.0; KB = 1024.0; MB = 1048576.0; GB = 1073741824.0; TB = 1099511627776.0
+    }
+    $unitCurrent = $match.Groups[2].Value.ToUpperInvariant()
+    $unitTotal = $match.Groups[4].Value.ToUpperInvariant()
+    if (-not $factors.ContainsKey($unitCurrent) -or -not $factors.ContainsKey($unitTotal)) { return $null }
+    $currentBytes = $current * $factors[$unitCurrent]
+    $totalBytes = $total * $factors[$unitTotal]
+    if ($totalBytes -le 0) { return $null }
+    $ratio = $currentBytes / $totalBytes
+    if ([double]::IsNaN($ratio) -or [double]::IsInfinity($ratio)) { return $null }
+    $percent = [int][math]::Floor(($ratio * 100.0) + 0.000001)
+    if ($percent -lt 0) { $percent = 0 }
+    if ($percent -gt 100) { $percent = 100 }
+    return $percent
+}
+
+function Update-SUWingetProgressLine {
+    param(
+        [Parameter(Mandatory = $true)][object]$State,
+        [AllowEmptyString()][string]$Line
+    )
+    if ([string]::IsNullOrEmpty($Line)) { return }
+    $clean = Remove-SUAnsiText -Text $Line
+    $clean = ($clean -replace '[\x00-\x08\x0B\x0C\x0E-\x1F]', '') -replace '\s+', ' '
+    $clean = $clean.Trim()
+    if ([string]::IsNullOrWhiteSpace($clean)) { return }
+    if ($clean -match '^[\-\\|/]+$') { return }
+    if ($clean.Length -gt 200) { $clean = $clean.Substring(0, 200) }
+
+    $phase = [string]$State.Phase
+    $indeterminate = [bool]$State.Indeterminate
+    $percent = $State.Percent
+    $message = $clean
+    $changed = $false
+
+    if ($clean -match '(?i)(successfully installed|successfully upgraded|installed successfully)') {
+        $phase = 'verifying'
+        $indeterminate = $true
+        $percent = $null
+        $changed = $true
+    }
+    elseif ($clean -match '(?i)\b(installing|starting package|starting installer|extracting|configuring|registering)\b') {
+        $phase = 'installing'
+        $indeterminate = $true
+        $percent = $null
+        $changed = $true
+    }
+    elseif ($clean -match '(?i)\b(downloading|download)\b' -or $clean -match '\b\d+(?:\.\d+)?\s*[KMGT]?B\s*/\s*\d+(?:\.\d+)?\s*[KMGT]?B\b') {
+        $phase = 'downloading'
+        $indeterminate = $true
+        $percent = $null
+        $changed = $true
+    }
+
+    $percentMatch = [regex]::Match($clean, '(?<!\d)(\d{1,3})\s*%')
+    if ($percentMatch.Success) {
+        $parsedPercent = [int]$percentMatch.Groups[1].Value
+        if ($parsedPercent -ge 0 -and $parsedPercent -le 100) {
+            if ($phase -eq 'preparing') { $phase = 'downloading' }
+            if ($phase -ne 'verifying') {
+                $indeterminate = $false
+                $percent = $parsedPercent
+                $changed = $true
+            }
+        }
+    }
+    elseif ($null -ne ($bytePercent = ConvertTo-SUWingetByteProgressPercent -Text $clean)) {
+        if ($phase -eq 'preparing') { $phase = 'downloading' }
+        if ($phase -ne 'verifying') {
+            $indeterminate = $false
+            $percent = [int]$bytePercent
+            $changed = $true
+        }
+    }
+    elseif ($clean -notmatch '(?i)(error|failed|0x[0-9a-f]{6,})') {
+        # Plain status lines without a numeric percentage stay indeterminate.
+        if ($changed) {
+            $indeterminate = $true
+            $percent = $null
+        }
+    }
+
+    if (-not $changed) { return }
+    if ($phase -eq [string]$State.Phase -and $indeterminate -eq [bool]$State.Indeterminate -and $null -eq $percent -and $null -eq $State.Percent) {
+        # Same indeterminate phase repeated; avoid noisy duplicate events.
+        return
+    }
+    $signature = $phase + '|' + ([string][bool]$indeterminate) + '|' + $(if ($null -eq $percent) { '' } else { [string]$percent })
+    if ($signature -eq [string]$State.LastSignature) { return }
+    $now = [DateTime]::UtcNow
+    $phaseChanged = ($phase -ne [string]$State.Phase) -or ($indeterminate -ne [bool]$State.Indeterminate) -or ($percent -ne $State.Percent)
+    if (-not $phaseChanged -and (($now - $State.LastEmittedUtc).TotalMilliseconds -lt 150)) { return }
+
+    $State.Phase = $phase
+    $State.Indeterminate = $indeterminate
+    $State.Percent = $percent
+    $State.Message = $message
+    $State.LastSignature = $signature
+    $State.LastEmittedUtc = $now
+    Write-SUProgressEvent -Event 'package_progress' -Data @{
+        packageId     = [string]$State.PackageId
+        name          = [string]$State.Name
+        phase         = $phase
+        indeterminate = [bool]$indeterminate
+        percent       = $percent
+        message       = $message
+        index         = [int]$State.Index
+        total         = [int]$State.Total
+    }
+}
+
+function Read-SUWingetProgressOutput {
+    param(
+        [AllowNull()][object]$State,
+        [switch]$Flush
+    )
+    if ($null -eq $State -or -not $script:SUProgressEnabled) { return }
+    foreach ($streamName in @('StdOut', 'StdErr')) {
+        $pathProperty = $streamName + 'Path'
+        $offsetProperty = $streamName + 'Offset'
+        $bufferProperty = $streamName + 'Buffer'
+        $path = [string]$State.$pathProperty
+        $offset = [long]$State.$offsetProperty
+        $chunk = Read-SUWingetProgressChunk -Path $path -Offset $offset
+        if ($chunk.Offset -ne $offset) { $State.$offsetProperty = [long]$chunk.Offset }
+        $buffer = [string]$State.$bufferProperty
+        if (-not [string]::IsNullOrEmpty($chunk.Text)) {
+            $buffer += [string]$chunk.Text
+            $parts = [regex]::Split($buffer, "\r\n|\r|\n")
+            if ($parts.Count -le 1) {
+                $State.$bufferProperty = $buffer
+            }
+            else {
+                for ($i = 0; $i -lt ($parts.Count - 1); $i++) {
+                    Update-SUWingetProgressLine -State $State -Line ([string]$parts[$i])
+                }
+                $State.$bufferProperty = [string]$parts[$parts.Count - 1]
+            }
+        }
+        if ($Flush) {
+            $pending = [string]$State.$bufferProperty
+            if (-not [string]::IsNullOrWhiteSpace($pending)) {
+                Update-SUWingetProgressLine -State $State -Line $pending
+            }
+            $State.$bufferProperty = ''
+        }
+    }
+}
+
 function Invoke-SUProcessCapture {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
@@ -1623,8 +1919,11 @@ function Get-SUErrorSummary {
     param([AllowEmptyString()][string]$Text)
     if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
     $lineSource = Remove-SUAnsiText -Text $Text
-    $lines = @($lineSource -split "`r?`n" | ForEach-Object { ($_ -replace '[\x00-\x1F]', '').Trim() } | Where-Object {
-        $_ -and $_ -notmatch '^[\-\\|/ ]+$' -and $_ -notmatch '^\s*[\d\.]+ [KMGT]?B\s+'
+    $lines = @($lineSource -split '[\r\n]+' | ForEach-Object { ($_ -replace '[\x00-\x1F]', '').Trim() } | Where-Object {
+        $_ -and $_ -notmatch '^[\-\\|/ ]+$' -and $_ -notmatch '^\s*[\d\.]+ [KMGT]?B\s+' -and
+        $_ -notmatch '^\s*\d+(?:\.\d+)?\s*[KMGT]?B\s*(?:/\s*\d+(?:\.\d+)?\s*[KMGT]?B)?\s*(?:\[[#=\-\.\s]*\])?\s*\d{1,3}%\s*$' -and
+        -not ($_ -match '(?i)^(Downloading|Installing|Starting|Extracting|Configuring|Registering|Successfully|Found |Searching|Loading|Initializing)\b' -and
+              $_ -notmatch '(?i)(error|failed|failure|unable|cannot|refused|0x[0-9a-f]{6,})')
     })
     if ($lines.Count -eq 0) { return '' }
     $summary = ($lines | Select-Object -Last 3) -join ' | '
@@ -1919,15 +2218,35 @@ function Invoke-SUPackageUpdate {
     $stdoutPath = Join-Path (Get-SUPath 'temp') "winget-$id.out"
     $stderrPath = Join-Path (Get-SUPath 'temp') "winget-$id.err"
     $argumentString = ConvertTo-SUArgumentString -Arguments $args
+    $progressFromVersion = ''
+    if ($null -ne $Package.PSObject.Properties['FromVersion'] -and $null -ne $Package.FromVersion) { $progressFromVersion = ConvertTo-SUOptionalText $Package.FromVersion }
+    $progressToVersion = ''
+    if ($null -ne $Package.PSObject.Properties['ToVersion'] -and $null -ne $Package.ToVersion) { $progressToVersion = ConvertTo-SUOptionalText $Package.ToVersion }
+    $script:SUProgressPackageStarted = [int]$script:SUProgressPackageStarted + 1
+    $progressIndex = [int]$script:SUProgressPackageStarted
+    $progressTotal = [int]$script:SUProgressPackageTotal
+    Write-SUProgressEvent -Event 'package_start' -Data @{
+        packageId = $packageId; name = $packageName; fromVersion = $progressFromVersion; toVersion = $progressToVersion
+        index = $progressIndex; total = $progressTotal
+    }
+    $progressState = $null
     $process = $null
     try {
         $process = Start-SUWingetProcess -FilePath $winget -ArgumentList $argumentString `
             -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
         try { [void]$process.Handle } catch { }
+        if (Test-SUProgressEnabled) {
+            $progressState = New-SUWingetProgressState -PackageId $packageId -Name $packageName -StdOutPath $stdoutPath -StdErrPath $stderrPath -Index $progressIndex -Total $progressTotal
+        }
     }
     catch {
+        $startError = Get-SUErrorSummary -Text ([string]$_.Exception.Message)
         Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
-        return (New-SUFailedPackageUpdateResult -Package $Package -ErrorCode 'winget_failed' -ErrorText (Get-SUErrorSummary -Text ([string]$_.Exception.Message)) -StartedAtUtc $startedAt -Watch $watch)
+        Write-SUProgressEvent -Event 'package_end' -Data @{
+            packageId = $packageId; name = $packageName; status = 'failed'; errorCode = 'winget_failed'
+            errorText = $startError; afterVersion = $null; index = $progressIndex; total = $progressTotal
+        }
+        return (New-SUFailedPackageUpdateResult -Package $Package -ErrorCode 'winget_failed' -ErrorText $startError -StartedAtUtc $startedAt -Watch $watch)
     }
     $pollMs = [math]::Max(100, [int]$Config.interruption.pollIntervalMilliseconds)
     $timeoutSeconds = [double]$Config.winget.packageTimeoutMinutes * 60.0
@@ -1939,6 +2258,7 @@ function Invoke-SUPackageUpdate {
     $safeCancelIds = @($Config.interruption.safeCancelPackageIds)
 
     while ($true) {
+        if ($null -ne $progressState) { try { Read-SUWingetProgressOutput -State $progressState } catch { } }
         try { [void]$process.Refresh() } catch { }
         if ($process.HasExited) { break }
         if ($watch.Elapsed.TotalSeconds -ge $timeoutSeconds) {
@@ -1990,12 +2310,14 @@ function Invoke-SUPackageUpdate {
         }
         catch { $exitCode = $null }
         Start-Sleep -Milliseconds 150
+        if ($null -ne $progressState) { try { Read-SUWingetProgressOutput -State $progressState -Flush } catch { } }
         $stdout = Read-SUTextFileAuto -Path $stdoutPath
         $stderr = Read-SUTextFileAuto -Path $stderrPath
         $combined = ($stdout + "`n" + $stderr).Trim()
         Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
     }
     else {
+        if ($null -ne $progressState) { try { Read-SUWingetProgressOutput -State $progressState -Flush } catch { } }
         $combined = (Read-SUTextFileAuto -Path $stdoutPath) + "`n" + (Read-SUTextFileAuto -Path $stderrPath)
     }
     $endedAt = Get-SUNowUtcString
@@ -2083,17 +2405,25 @@ function Invoke-SUPackageUpdate {
     $processId = $null
     try { $processId = $process.Id } catch { }
     try { $process.Dispose() } catch { }
+    $resultErrorText = if ($status -eq 'success') { '' } else { Get-SUErrorSummary -Text $combined }
+    $durationSeconds = [math]::Round($watch.Elapsed.TotalSeconds, 1)
+    Write-SUProgressEvent -Event 'package_end' -Data @{
+        packageId = $packageId; name = $packageName; status = $status; errorCode = $errorCode
+        errorText = $resultErrorText; fromVersion = $fromVersion; afterVersion = $afterVersion
+        exitCode = $exitCode; timedOut = [bool]$timedOut; durationSeconds = $durationSeconds
+        index = $progressIndex; total = $progressTotal
+    }
     return [pscustomobject]@{
         Status              = $status
         ExitCode            = $exitCode
         ExitCodeHex         = if ($null -ne $exitCode) { Get-SUExitCodeHex -ExitCode $exitCode } else { $null }
         ErrorCode           = $errorCode
-        ErrorText           = if ($status -eq 'success') { '' } else { Get-SUErrorSummary -Text $combined }
+        ErrorText           = $resultErrorText
         FromVersion         = $fromVersion
         AfterVersion        = $afterVersion
         StartedAtUtc        = $startedAt
         EndedAtUtc          = $endedAt
-        DurationSeconds     = [math]::Round($watch.Elapsed.TotalSeconds, 1)
+        DurationSeconds     = $durationSeconds
         TimedOut            = $timedOut
         LeavingProcess      = $timedOut
         ProcessId           = $processId

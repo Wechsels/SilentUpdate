@@ -835,7 +835,7 @@ function Invoke-SUQueue {
 
     while ($pending.Count -gt 0) {
         $control = & $getControlHook $root
-        if ($null -ne $control -and $control.stopRequested) {
+        if (($null -ne $control -and $control.stopRequested) -or (Test-SUMonitorSuspended)) {
             return [pscustomobject]@{
                 Outcome = 'interrupted'; Reason = 'stop_requested'; Reasons = @('stop_requested'); Queue = @($deferred.ToArray()) + @($pending.ToArray())
                 Results = @($results.ToArray()); Processed = $processed; Succeeded = $succeeded; Failed = $failed
@@ -917,7 +917,7 @@ function Invoke-SUQueue {
         }
 
         $controlBeforeStart = & $getControlHook $root
-        if ($null -ne $controlBeforeStart -and $controlBeforeStart.stopRequested) {
+        if (($null -ne $controlBeforeStart -and $controlBeforeStart.stopRequested) -or (Test-SUMonitorSuspended)) {
             return [pscustomobject]@{
                 Outcome = 'interrupted'; Reason = 'stop_requested'; Reasons = @('stop_requested'); Queue = @($deferred.ToArray()) + @($pending.ToArray())
                 Results = @($results.ToArray()); Processed = $processed; Succeeded = $succeeded; Failed = $failed
@@ -1048,7 +1048,7 @@ function Invoke-SUQueue {
         $interruptReason = $null
         if (-not $Manual) {
             $controlAfter = & $getControlHook $root
-            if ($null -ne $controlAfter -and $controlAfter.stopRequested) { $interruptReason = 'stop_requested' }
+            if (($null -ne $controlAfter -and $controlAfter.stopRequested) -or (Test-SUMonitorSuspended)) { $interruptReason = 'stop_requested' }
             elseif ($null -ne $controlAfter -and $controlAfter.manualPaused) { $interruptReason = 'pause_requested' }
             elseif ([bool]$Config.safety.requireIdle) {
                 $idleAfter = & $getIdleHook
@@ -1340,8 +1340,10 @@ function Invoke-SUMaintenance {
     $runStarted = Get-SUNowUtcString
     try {
         $control = Read-SUControl
-        if ($control.stopRequested) {
-            [void](Update-SUState -Mutate { param($s) $s.phase = 'stopping'; $s.lastPauseReasons = @('stop_requested') })
+        if ($control.stopRequested -or (Test-SUMonitorSuspended)) {
+            if ($control.stopRequested) {
+                [void](Update-SUState -Mutate { param($s) $s.phase = 'stopping'; $s.lastPauseReasons = @('stop_requested') })
+            }
             $pendingCount = @((Read-SUState).queue | Where-Object { $null -ne $_ }).Count
             return [pscustomobject]@{ RunId = $runId; Outcome = 'paused'; Reason = 'stop_requested'; Reasons = @('stop_requested'); Processed = 0; Succeeded = 0; Failed = 0; Pending = $pendingCount }
         }

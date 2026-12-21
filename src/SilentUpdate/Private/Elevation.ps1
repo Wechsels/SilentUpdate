@@ -87,6 +87,39 @@ function Test-SUUninstallNeedsElevation {
     return $false
 }
 
+function Read-SUElevationProgressOutput {
+    param(
+        [AllowEmptyString()][string]$Path,
+        [Parameter(Mandatory = $true)][object]$State,
+        [switch]$Flush
+    )
+    if ([string]::IsNullOrEmpty($Path)) { return }
+    try {
+        $offset = [long]$State.Offset
+        $chunk = Read-SUWingetProgressChunk -Path $Path -Offset $offset
+        if ([long]$chunk.Offset -ne $offset) { $State.Offset = [long]$chunk.Offset }
+        $text = [string]$State.Buffer
+        if (-not [string]::IsNullOrEmpty([string]$chunk.Text)) { $text += [string]$chunk.Text }
+        if ([string]::IsNullOrEmpty($text)) { return }
+        $parts = [regex]::Split($text, "\r\n|\r|\n")
+        $limit = $parts.Count - 1
+        if ($Flush) { $limit = $parts.Count }
+        for ($i = 0; $i -lt $limit; $i++) {
+            $line = ([string]$parts[$i]).TrimEnd("`r")
+            if ($line.StartsWith('SU-PROGRESS ', [StringComparison]::Ordinal)) {
+                try {
+                    [Console]::Error.WriteLine($line)
+                    [Console]::Error.Flush()
+                }
+                catch { }
+            }
+        }
+        if ($Flush) { $State.Buffer = '' }
+        else { $State.Buffer = [string]$parts[$parts.Count - 1] }
+    }
+    catch { }
+}
+
 function Invoke-SUSelfElevate {
     param(
         [Parameter(Mandatory = $true)][string]$Command,
@@ -95,10 +128,21 @@ function Invoke-SUSelfElevate {
     )
 
     $script:SULastElevationCancelled = $false
+    $progressRequested = $false
+    if (([string]$Command).Trim() -ieq 'update') {
+        foreach ($argument in @($Arguments)) {
+            $argumentText = [string]$argument
+            if ($argumentText -ieq '--progress' -or $argumentText -ieq '-progress') {
+                $progressRequested = $true
+                break
+            }
+        }
+    }
     $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('SilentUpdate-elevate-' + [Guid]::NewGuid().ToString('N'))
     $wrapperPath = Join-Path $tempRoot 'run-elevated.ps1'
     $outputPath = Join-Path $tempRoot 'output.txt'
     $exitPath = Join-Path $tempRoot 'exit.txt'
+    $progressPath = Join-Path $tempRoot 'progress.log'
 
     $quoteLiteral = {
         param([string]$Value)
@@ -110,17 +154,30 @@ function Invoke-SUSelfElevate {
     $argumentListLiteral = if ($argumentLiterals.Count -gt 0) { '@(' + ($argumentLiterals -join ', ') + ')' } else { '@()' }
     $outputLiteral = & $quoteLiteral $outputPath
     $exitLiteral = & $quoteLiteral $exitPath
+    $progressLiteral = & $quoteLiteral $progressPath
 
+    $progressWrapperLines = @()
+    if ($progressRequested) {
+        $progressWrapperLines = @("`$env:SILENTUPDATE_PROGRESS_FILE = $progressLiteral")
+    }
     $wrapperLines = @(
         "`$ErrorActionPreference = 'Continue'"
         "`$env:SILENTUPDATE_ELEVATED_CHILD = '1'"
         '$code = 1'
+        # The CLI writes JSON with [Console]::Out.WriteLine, which bypasses PowerShell
+        # pipeline redirection. Capture the console writer too so elevated output survives.
+        '$originalOut = [Console]::Out'
+        '$consoleWriter = New-Object System.IO.StringWriter'
+        '[Console]::SetOut($consoleWriter)'
         'try {'
         "    `$lines = New-Object 'System.Collections.Generic.List[string]'"
         "    `$cliArguments = $argumentListLiteral"
         "    & $scriptLiteral $commandLiteral @cliArguments *>&1 | ForEach-Object { `$lines.Add(`$_.ToString()) }"
         '    $code = $LASTEXITCODE'
         '    if ($null -eq $code) { $code = 0 }'
+        '    $consoleWriter.Flush()'
+        '    $consoleText = $consoleWriter.ToString()'
+        '    if (-not [string]::IsNullOrEmpty($consoleText)) { $lines.Add($consoleText.TrimEnd("`r", "`n")) }'
         '    [IO.File]::WriteAllLines(' + $outputLiteral + ', $lines.ToArray(), (New-Object Text.UTF8Encoding($false)))'
         '}'
         'catch {'
@@ -130,9 +187,15 @@ function Invoke-SUSelfElevate {
         '    }'
         '    catch { }'
         '}'
+        'finally {'
+        '    try { [Console]::SetOut($originalOut) } catch { }'
+        '}'
         'if ($null -eq $code) { $code = 1 }'
         '    [IO.File]::WriteAllText(' + $exitLiteral + ', [string][int]$code, (New-Object Text.UTF8Encoding($false)))'
     )
+    if ($progressWrapperLines.Count -gt 0) {
+        $wrapperLines = @($wrapperLines[0], $wrapperLines[1]) + $progressWrapperLines + @($wrapperLines[2..($wrapperLines.Count - 1)])
+    }
 
     try {
         [void](New-Item -ItemType Directory -Path $tempRoot -Force)
@@ -140,6 +203,9 @@ function Invoke-SUSelfElevate {
         # which corrupts non-ASCII script paths and arguments on Chinese systems.
         [IO.File]::WriteAllText($wrapperPath, ($wrapperLines -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding($true)))
         [IO.File]::WriteAllText($outputPath, '', (New-Object Text.UTF8Encoding($false)))
+        if ($progressRequested) {
+            [IO.File]::WriteAllText($progressPath, '', (New-Object Text.UTF8Encoding($false)))
+        }
 
         $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         if (-not (Test-Path -LiteralPath $powerShell)) {
@@ -151,7 +217,12 @@ function Invoke-SUSelfElevate {
         $previousMarker = $env:SILENTUPDATE_ELEVATED_CHILD
         $env:SILENTUPDATE_ELEVATED_CHILD = '1'
         try {
-            $process = Invoke-SUStartProcess -FilePath $powerShell -ArgumentList $processArgument -Verb 'RunAs' -Wait -PassThru
+            if ($progressRequested) {
+                $process = Invoke-SUStartProcess -FilePath $powerShell -ArgumentList $processArgument -Verb 'RunAs' -PassThru
+            }
+            else {
+                $process = Invoke-SUStartProcess -FilePath $powerShell -ArgumentList $processArgument -Verb 'RunAs' -Wait -PassThru
+            }
         }
         catch {
             $cancelled = $false
@@ -172,6 +243,22 @@ function Invoke-SUSelfElevate {
         finally {
             if ($null -eq $previousMarker) { Remove-Item Env:\SILENTUPDATE_ELEVATED_CHILD -ErrorAction SilentlyContinue }
             else { $env:SILENTUPDATE_ELEVATED_CHILD = $previousMarker }
+        }
+
+        if ($progressRequested) {
+            $progressState = @{ Offset = [long]0; Buffer = '' }
+            if ($null -ne $process) {
+                while ($true) {
+                    Read-SUElevationProgressOutput -Path $progressPath -State $progressState
+                    try { [void]$process.Refresh() } catch { }
+                    $exited = $true
+                    try { $exited = [bool]$process.HasExited } catch { $exited = $true }
+                    if ($exited) { break }
+                    Start-Sleep -Milliseconds 100
+                }
+                try { [void]$process.WaitForExit() } catch { }
+            }
+            Read-SUElevationProgressOutput -Path $progressPath -State $progressState -Flush
         }
 
         $exitCode = $null

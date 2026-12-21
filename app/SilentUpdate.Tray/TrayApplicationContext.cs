@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -17,6 +18,7 @@ namespace SilentUpdateTray
         private readonly ToolStripMenuItem autoStartItem;
         private readonly ToolStripMenuItem checkItem;
         private readonly ToolStripMenuItem updateItem;
+        private readonly ToolStripMenuItem exitItem;
         private readonly List<ToolStripMenuItem> pauseDurationItems = new List<ToolStripMenuItem>();
         private readonly System.Windows.Forms.Timer statusTimer;
         private readonly EventWaitHandle showEvent;
@@ -30,7 +32,11 @@ namespace SilentUpdateTray
         private Font menuBoldFont;
         private bool ownsIcon;
         private bool autoStartBusy;
+        private bool autoStartApplyFailed;
         private bool lastCommandBusy;
+        private bool exitRequested;
+        private bool stoppingBackend;
+        private bool backendStopped;
         private volatile bool exiting = false;
         private volatile bool bootstrapDone = false;
         private volatile bool bootstrapOk = false;
@@ -97,10 +103,14 @@ namespace SilentUpdateTray
             autoStartItem.CheckOnClick = false;
             autoStartItem.Click += delegate
             {
-                if (exiting || autoStartBusy || !bootstrapDone || !bootstrapOk || IsCommandBusy()) return;
+                if (exiting || exitRequested || autoStartBusy || !bootstrapDone || !bootstrapOk || IsCommandBusy()) return;
                 autoStartBusy = true;
                 UpdateMenuState();
-                TraySettings next = new TraySettings { AutoStart = !settings.AutoStart, HideTray = settings.HideTray };
+                // A failed non-admin apply keeps the saved preference; the next click retries that
+                // same preference instead of silently flipping it to the opposite value.
+                TraySettings next = autoStartApplyFailed
+                    ? new TraySettings { AutoStart = settings.AutoStart, HideTray = settings.HideTray }
+                    : new TraySettings { AutoStart = !settings.AutoStart, HideTray = settings.HideTray };
                 bool adminMode = backend.IsElevationEnabled();
                 byte[] previousTrayBytes = FileSnapshot.ReadBytesOrNull(AppEnvironment.SettingsPath);
                 ThreadPool.QueueUserWorkItem(delegate
@@ -139,6 +149,7 @@ namespace SilentUpdateTray
                     {
                         autoStartBusy = false;
                         if (exiting) return;
+                        autoStartApplyFailed = committed && !adminMode && (result == null || !result.Success);
                         if (committed)
                         {
                             settings = next;
@@ -151,17 +162,26 @@ namespace SilentUpdateTray
                         UpdateMenuState();
                         if (result == null || !result.Success)
                         {
-                            string message = result == null ? "开机自启设置失败。" : result.Combined;
-                            if (string.IsNullOrEmpty(message)) message = "开机自启设置失败。";
-                            MessageBox.Show("开机自启设置警告：" + message, "SilentUpdate");
+                            string detail = result == null ? "后台未返回结果。" : (result.Combined ?? "").Trim();
+                            if (detail.Length == 0) detail = result == null ? "开机自启设置失败。" : ("退出码 " + result.ExitCode + "。");
+                            if (committed && !adminMode)
+                            {
+                                MessageBox.Show("偏好已保存，但系统开机自启未生效或未完全生效。\r\n" + detail +
+                                    "\r\n\r\n可点击菜单中的“开机自启（系统未生效，点击重试）”重试，或在设置窗口重新保存；若仍失败请检查后台任务和权限。",
+                                    "SilentUpdate", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            }
+                            else
+                            {
+                                MessageBox.Show("开机自启设置警告：" + detail, "SilentUpdate", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            }
                         }
                     });
                 });
             };
             menu.Items.Add(autoStartItem);
             menu.Items.Add(new ToolStripSeparator());
-            ToolStripMenuItem exitItem = new ToolStripMenuItem("退出托盘程序（后台维护继续）");
-            exitItem.Click += delegate { ExitApplication(); };
+            exitItem = new ToolStripMenuItem("退出托盘程序和后台维护");
+            exitItem.Click += delegate { RequestFullExit(); };
             menu.Items.Add(exitItem);
             Theme.StyleMenu(menu);
             menuBoldFont = new Font(menu.Font, FontStyle.Bold);
@@ -183,6 +203,11 @@ namespace SilentUpdateTray
             statusTimer.Interval = 2500;
             statusTimer.Tick += delegate
             {
+                if (exitRequested)
+                {
+                    ContinueFullExit();
+                    return;
+                }
                 bool busy = IsCommandBusy();
                 if (busy != lastCommandBusy) UpdateMenuState();
                 UpdateTrayStatus();
@@ -225,6 +250,7 @@ namespace SilentUpdateTray
                     if (target != null && !target.IsDisposed) target.OnBootstrapCompleted(ok, final);
                 }
                 catch (Exception ex) { AppEnvironment.WriteTrayLog("bootstrap ui update failed: " + ex); }
+                if (exitRequested) ContinueFullExit();
                 UpdateMenuState();
                 UpdateTrayStatus();
             });
@@ -292,6 +318,7 @@ namespace SilentUpdateTray
                 return;
             }
             settings = newSettings;
+            autoStartApplyFailed = false;
             try
             {
                 if (notifyIcon != null) notifyIcon.Visible = !settings.HideTray;
@@ -337,7 +364,7 @@ namespace SilentUpdateTray
 
         private void InvokeTrayAction(bool showWindow, Action<SettingsForm> action)
         {
-            if (exiting || action == null) return;
+            if (exiting || exitRequested || action == null) return;
             if (!OnUiThread)
             {
                 PostToUi(delegate { InvokeTrayAction(showWindow, action); });
@@ -372,8 +399,7 @@ namespace SilentUpdateTray
                 if (index == 1)
                 {
                     AppEnvironment.WriteTrayLog("exit signal received");
-                    PostToUi(new Action(ExitApplication));
-                    return;
+                    PostToUi(new Action(RequestFullExit));
                 }
                 if (index == 0)
                 {
@@ -398,20 +424,26 @@ namespace SilentUpdateTray
                 lastCommandBusy = commandBusy;
                 string phase = JsonUtil.GetString(state, "phase", "");
                 string phaseText;
-                if (!bootstrapDone) phaseText = bootstrapText;
+                if (exitRequested) phaseText = "正在退出，等待正在进行的维护安全结束…";
+                else if (!bootstrapDone) phaseText = bootstrapText;
                 else if (!bootstrapOk) phaseText = string.IsNullOrEmpty(bootstrapText) ? "后台组件初始化失败" : bootstrapText;
                 else if (commandBusy) phaseText = "正在执行命令，请稍候…";
                 else phaseText = paused ? "已手动暂停" : TranslatePhase(phase, state);
                 statusItem.Text = "状态：" + (string.IsNullOrEmpty(phaseText) ? "准备中" : phaseText);
                 pauseItem.Text = paused ? "恢复自动维护" : "暂停自动维护";
                 autoStartItem.Checked = settings.AutoStart;
+                autoStartItem.Text = autoStartApplyFailed ? "开机自启（系统未生效，点击重试）" : "开机自启";
+                autoStartItem.ToolTipText = autoStartApplyFailed
+                    ? "偏好已保存，但系统开机自启未生效或未完全生效；点击重试当前偏好。"
+                    : "切换登录后自动启动偏好并应用到系统。";
                 bool ready = bootstrapDone && bootstrapOk;
-                bool canRunCommand = ready && !commandBusy;
+                bool canRunCommand = ready && !commandBusy && !exitRequested;
                 checkItem.Enabled = canRunCommand;
                 updateItem.Enabled = canRunCommand;
                 pauseItem.Enabled = canRunCommand;
                 foreach (ToolStripMenuItem item in pauseDurationItems) item.Enabled = canRunCommand;
                 autoStartItem.Enabled = canRunCommand && !autoStartBusy;
+                exitItem.Enabled = !exitRequested;
             }
             catch { }
         }
@@ -468,6 +500,81 @@ namespace SilentUpdateTray
                 case "config_error": return "配置错误";
                 default: return "准备中";
             }
+        }
+
+        private void RequestFullExit()
+        {
+            if (exiting || exitRequested) return;
+            exitRequested = true;
+            if (form != null && !form.IsDisposed) form.Enabled = false;
+            UpdateMenuState();
+            SetTrayText("SilentUpdate · 正在退出");
+            if (notifyIcon.Visible)
+                notifyIcon.ShowBalloonTip(3000, "SilentUpdate 正在退出", "正在停止后台维护；已经开始的安装会安全结束。", ToolTipIcon.Info);
+            ContinueFullExit();
+        }
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetLastActivePopup(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowEnabled(IntPtr hWnd);
+
+        private bool HasActiveDialog()
+        {
+            try
+            {
+                SettingsForm target = form;
+                if (target == null || target.IsDisposed || !target.Visible || !target.IsHandleCreated) return false;
+                IntPtr popup = GetLastActivePopup(target.Handle);
+                return popup != IntPtr.Zero && popup != target.Handle && IsWindowEnabled(popup);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void ContinueFullExit()
+        {
+            if (exiting || !bootstrapDone || stoppingBackend) return;
+            if (backendStopped)
+            {
+                if (!autoStartBusy && !IsCommandBusy() && !HasActiveDialog()) ExitApplication();
+                return;
+            }
+            stoppingBackend = true;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                CliResult result;
+                try { result = backend.SuspendBackend(); }
+                catch (Exception ex) { result = new CliResult { ExitCode = 1, Error = ex.Message }; }
+                PostToUi(delegate
+                {
+                    stoppingBackend = false;
+                    if (result.Success)
+                    {
+                        backendStopped = true;
+                        ContinueFullExit();
+                    }
+                    else if (result.ExitCode == 3 && !result.TimedOut)
+                    {
+                        AppEnvironment.WriteTrayLog("backend still busy; waiting for ongoing maintenance to finish");
+                        SetTrayText("SilentUpdate · 等待维护安全结束");
+                    }
+                    else
+                    {
+                        exitRequested = false;
+                        if (form != null && !form.IsDisposed) form.Enabled = true;
+                        UpdateMenuState();
+                        UpdateTrayStatus();
+                        string detail = string.IsNullOrWhiteSpace(result.Combined) ? "退出码 " + result.ExitCode : result.Combined;
+                        AppEnvironment.WriteTrayLog("backend stop failed: " + detail);
+                        MessageBox.Show("未能确认后台维护已停止，可以重试。\r\n" + detail,
+                            "SilentUpdate", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                });
+            });
         }
 
         public void ExitApplication()

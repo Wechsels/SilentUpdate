@@ -16,7 +16,7 @@ namespace SilentUpdateTray
         private DataGridView recent, historyGrid, queueGrid;
         private TextBox historySearch, logBox;
         private ComboBox historyFilter;
-        private Label historyCount, queueNote, queueSelection, aboutInfo;
+        private Label historyCount, queueNote, queueSelection, queueProgress, aboutInfo;
         private CommandButton queueTab, previewTab, queueUpdateButton;
         private CheckBox queueSelectAll;
         private DateTime historyStamp, previewTime;
@@ -306,6 +306,10 @@ namespace SilentUpdateTray
                 SetAllSelectable(!AllSelectableSelected());
             };
             queueSelection = Place(page, Theme.Label("", 13, Theme.Muted), 140, 46, 270, 32);
+            queueProgress = Place(page, Theme.Label("", 13, Theme.Blue), 420, 46, 404, 32, RightTop);
+            queueProgress.AutoEllipsis = true;
+            queueProgress.TextAlign = ContentAlignment.MiddleRight;
+            queueProgress.AccessibleName = "升级进度";
             queueNote = Place(page, Theme.Label("", 13, Theme.Muted), 0, 82, 824, 36, Stretch);
             queueNote.AutoEllipsis = false;
             queueNote.TextAlign = ContentAlignment.MiddleLeft;
@@ -786,8 +790,164 @@ namespace SilentUpdateTray
             if (MessageBox.Show(this, prompt, "升级选中项", MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
                 MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
             ClearQueueChecks();
-            RunCommand(command, "正在升级选中的 " + rows.Count + " 项…", 86400);
+            StartSelectedQueueUpdate(command, rows.Count);
             UpdateQueueSelectionState();
+        }
+
+        private static string ProgressLabel(CliProgress progress)
+        {
+            if (progress == null) return "当前软件";
+            string label = (progress.Name ?? "").Trim();
+            if (label.Length == 0) label = (progress.PackageId ?? "").Trim();
+            if (label.Length == 0) label = "当前软件";
+            return label.Replace("\r", " ").Replace("\n", " ").Trim();
+        }
+
+        private static string TrimProgressDetail(string text, int maxLength)
+        {
+            string value = (text ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+            if (value.Length <= maxLength) return value;
+            return value.Substring(0, Math.Max(0, maxLength - 1)) + "…";
+        }
+
+        private static string FormatUpdateProgressText(CliProgress progress)
+        {
+            if (progress == null) return "";
+            string position = progress.Index > 0 && progress.Total > 0
+                ? "[" + progress.Index + "/" + progress.Total + "] " : "";
+            string label = ProgressLabel(progress);
+            switch ((progress.Event ?? "").Trim().ToLowerInvariant())
+            {
+                case "update_start":
+                    return progress.Total > 0 ? "正在准备升级（共 " + progress.Total + " 项）…" : "正在准备升级…";
+                case "package_start":
+                    return position + "正在准备升级 " + label + "…";
+                case "package_progress":
+                    string phase;
+                    switch ((progress.Phase ?? "").Trim().ToLowerInvariant())
+                    {
+                        case "downloading": phase = "正在下载"; break;
+                        case "installing": phase = "正在安装"; break;
+                        case "verifying": phase = "正在校验"; break;
+                        case "preparing": phase = "正在准备"; break;
+                        default: phase = "正在处理"; break;
+                    }
+                    if (progress.HasPercent)
+                        return position + phase + " " + label + " " + progress.Percent.Value + "%";
+                    return position + phase + " " + label + "…";
+                case "package_end":
+                    if (string.Equals(progress.Status, "success", StringComparison.OrdinalIgnoreCase))
+                        return position + label + " 升级完成";
+                    string detail = (progress.ErrorText ?? "").Trim();
+                    if (detail.Length == 0) detail = (progress.ErrorCode ?? "").Trim();
+                    if (detail.Length == 0) detail = "WinGet 未返回明确原因";
+                    return position + label + " 升级失败：" + TrimProgressDetail(detail, 90);
+                case "update_end":
+                    if (progress.Outcome == "completed") return "升级完成，正在整理结果…";
+                    if (progress.Outcome == "partial_success" || progress.Outcome == "failed" || progress.Outcome == "discovery_failed")
+                        return "升级未全部成功，正在整理结果…";
+                    if (progress.Outcome == "blocked") return "安全检查未通过，正在整理结果…";
+                    if (progress.Outcome == "paused" || progress.Outcome == "interrupted") return "升级已中断，正在整理结果…";
+                    return "升级已结束，正在整理结果…";
+                default:
+                    return "";
+            }
+        }
+
+        internal void ShowUpdateProgress(CliProgress update)
+        {
+            if (update == null || IsDisposed || Disposing) return;
+            if (InvokeRequired)
+            {
+                PostToUi(delegate { ShowUpdateProgress(update); });
+                return;
+            }
+            if (!busy) return;
+            string text = FormatUpdateProgressText(update);
+            if (string.IsNullOrEmpty(text)) return;
+            status.Text = text;
+            status.ForeColor = Theme.Blue;
+            if (queueProgress != null)
+            {
+                queueProgress.Text = text;
+                queueProgress.ForeColor = Theme.Blue;
+            }
+            try
+            {
+                if (progress != null)
+                {
+                    progress.Visible = true;
+                    if (update.HasPercent)
+                    {
+                        progress.Style = ProgressBarStyle.Continuous;
+                        progress.Minimum = 0;
+                        progress.Maximum = 100;
+                        progress.Value = Math.Max(0, Math.Min(100, update.Percent.Value));
+                    }
+                    else
+                    {
+                        progress.Style = ProgressBarStyle.Marquee;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        internal void ResetUpdateProgressUi()
+        {
+            if (IsDisposed || Disposing) return;
+            if (InvokeRequired)
+            {
+                PostToUi(ResetUpdateProgressUi);
+                return;
+            }
+            if (queueProgress != null) queueProgress.Text = "";
+            try
+            {
+                if (progress != null && progress.Style != ProgressBarStyle.Marquee)
+                {
+                    progress.Value = 0;
+                    progress.Style = ProgressBarStyle.Marquee;
+                }
+            }
+            catch { }
+        }
+
+        private void StartSelectedQueueUpdate(string command, int count)
+        {
+            if (!CheckCanStartCommand()) return;
+            if (string.IsNullOrWhiteSpace(command)) return;
+            ClearCommandNotice();
+            string initial = "正在准备升级选中的 " + count + " 项…";
+            SetBusy(true, initial);
+            if (queueProgress != null)
+            {
+                queueProgress.Text = initial;
+                queueProgress.ForeColor = Theme.Blue;
+            }
+            try
+            {
+                backend.RunCliAsync(command, 86400,
+                    delegate(CliResult result)
+                    {
+                        PostToUi(delegate
+                        {
+                            try { CompleteCommand(command, result); }
+                            finally { ResetUpdateProgressUi(); }
+                        });
+                    },
+                    delegate(CliProgress progress)
+                    {
+                        PostToUi(delegate { ShowUpdateProgress(progress); });
+                    });
+            }
+            catch (Exception ex)
+            {
+                SetBusy(false, "");
+                ResetUpdateProgressUi();
+                RefreshCurrent();
+                Warn("无法启动操作：" + ex.Message);
+            }
         }
 
         internal void RefreshQueueAfterOperation()
@@ -849,10 +1009,10 @@ namespace SilentUpdateTray
         private void RefreshHistory()
         {
             string path = backend.Runtime.HistoryPath;
-            historyStamp = File.GetLastWriteTimeUtc(path);
-            recent.Rows.Clear();
             try
             {
+                historyStamp = File.GetLastWriteTimeUtc(path);
+                recent.Rows.Clear();
                 history = Items(JsonUtil.ReadObject(path), "entries").Reverse().ToList();
                 recent.Tag = "尚无更新记录。点击“检查更新”查看可用版本。";
                 RedrawHistory();
@@ -860,6 +1020,7 @@ namespace SilentUpdateTray
             catch (Exception ex)
             {
                 history.Clear();
+                recent.Rows.Clear();
                 historyGrid.Rows.Clear();
                 historyCount.Text = "0 / 0 条";
                 recent.Tag = historyGrid.Tag = "无法读取历史：" + ex.Message;
@@ -1156,8 +1317,24 @@ namespace SilentUpdateTray
             {
                 if (string.IsNullOrWhiteSpace(path)) { Warn("路径不可用。"); return; }
                 if (string.Equals(path, backend.Runtime.ConfigPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!File.Exists(path)) { Warn("配置文件尚不存在，请先完成后台初始化或修复后台。"); return; }
                     Process.Start(Path.Combine(Environment.SystemDirectory, "notepad.exe"), BackendService.Quote(path));
-                else Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+                    return;
+                }
+                if (!File.Exists(path) && !Directory.Exists(path))
+                {
+                    if (string.Equals(path, backend.Runtime.LogsPath, StringComparison.OrdinalIgnoreCase) && backend.Runtime.Exists)
+                    {
+                        Directory.CreateDirectory(path);
+                    }
+                    else
+                    {
+                        Warn("目标路径不存在：" + path);
+                        return;
+                    }
+                }
+                Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
             }
             catch (Exception ex) { Warn(ex.Message); }
         }

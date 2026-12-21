@@ -707,8 +707,16 @@ namespace SilentUpdateTray
                 outcome.Committed = true;
                 if (needsAutoStart)
                 {
-                    CliResult result = backend.ApplyAutoStart(next.AutoStart, delegate { });
-                    if (!result.Success) outcome.Error = "开机自启设置未完全生效：" + result.Combined;
+                    try
+                    {
+                        CliResult result = backend.ApplyAutoStart(next.AutoStart, delegate { });
+                        if (result == null || !result.Success)
+                            outcome.Error = "开机自启设置未完全生效：" + (result == null ? "后台未返回结果。" : result.Combined);
+                    }
+                    catch (Exception ex)
+                    {
+                        outcome.Error = "开机自启设置未完全生效：" + ex.Message;
+                    }
                 }
             }
             return outcome;
@@ -722,11 +730,29 @@ namespace SilentUpdateTray
             if (loadedConfig == null) { Warn("请先修复 config.json 并重新载入。"); return; }
             SetBusy(true, "正在验证设置…");
             foreach (var view in editors) view.Enabled = false;
-            var candidate = Candidate();
-            var next = NextTraySettings();
+            Data candidate;
+            TraySettings next;
+            try
+            {
+                candidate = Candidate();
+                next = NextTraySettings();
+            }
+            catch (Exception ex)
+            {
+                foreach (var view in editors) if (!view.IsDisposed) view.Enabled = true;
+                SetBusy(false, "");
+                Warn("无法读取待保存的设置：" + ex.Message);
+                return;
+            }
             ThreadPool.QueueUserWorkItem(delegate
             {
-                SaveOutcome outcome = SaveCore(candidate, next);
+                SaveOutcome outcome;
+                try { outcome = SaveCore(candidate, next); }
+                catch (Exception ex)
+                {
+                    outcome = new SaveOutcome();
+                    outcome.Error = "保存过程异常：" + ex.Message;
+                }
                 if (trayContext == null)
                 {
                     PostToUi(delegate { FinishSave(outcome, next); });

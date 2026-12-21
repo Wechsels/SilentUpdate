@@ -159,7 +159,7 @@
   "update.counts_line": "处理 {0} 项，成功 {1} 项，失败 {2} 项，剩余队列 {3} 项。",
   "update.reasons_line": "原因：{0}",
   "update.paused": "自动维护当前已暂停，请先运行 silentupdate resume，再手动触发更新。",
-  "update.stop_requested": "当前部署正在停止或卸载，无法触发维护。",
+  "update.stop_requested": "后台已退出或正在停止，无法触发维护。重新打开 SilentUpdate 后可重试。",
 
   "pause.done": "已请求暂停：不会启动新的软件更新；正在运行的安装会等待自然结束并被记录。",
   "pause.done_timed": "已暂停自动维护，截止时间：{0}（到点后自动恢复）。正在运行的安装会等待自然结束并被记录。",

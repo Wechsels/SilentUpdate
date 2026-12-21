@@ -1177,6 +1177,111 @@ try {
         }
     }
 
+    Invoke-TestCase 'Progress parser converts unambiguous byte sizes and rejects unsupported units' {
+        Set-SUProgressMode -Enabled:$false
+        $bar = ([string][char]0x2588) * 8
+        $state = New-SUWingetProgressState -PackageId 'Demo.App' -Name 'Demo App' -Index 1 -Total 1
+        Update-SUWingetProgressLine -State $state -Line ($bar + ' 23.1 MB / 30.1 MB')
+        Assert-True ($state.Phase -eq 'downloading' -and $state.Indeterminate -eq $false -and [int]$state.Percent -eq 76) "Byte progress MB/MB should convert to 76%, got phase=$($state.Phase) indeterminate=$($state.Indeterminate) percent=$($state.Percent)."
+        $state = New-SUWingetProgressState -PackageId 'Demo.App' -Name 'Demo App'
+        Update-SUWingetProgressLine -State $state -Line ($bar + ' 1024 KB / 2.00 MB')
+        Assert-True ($state.Indeterminate -eq $false -and [int]$state.Percent -eq 50) "Byte progress KB->MB should convert using binary units, got percent=$($state.Percent)."
+        $state = New-SUWingetProgressState -PackageId 'Demo.App' -Name 'Demo App'
+        Update-SUWingetProgressLine -State $state -Line ($bar + ' 0.00 B / 305 MB')
+        Assert-True ($state.Indeterminate -eq $false -and [int]$state.Percent -eq 0) 'Zero byte progress should be a valid 0%.'
+        $state = New-SUWingetProgressState -PackageId 'Demo.App' -Name 'Demo App'
+        Update-SUWingetProgressLine -State $state -Line ($bar + ' 305 MB / 305 MB')
+        Assert-True ($state.Indeterminate -eq $false -and [int]$state.Percent -eq 100) 'Completed byte progress should clamp to 100%.'
+        foreach ($invalid in @(
+            ($bar + ' 23.1 M / 30.1 M'),
+            ($bar + ' 23.1 MB / 0 MB'),
+            ($bar + ' 0.00 B / 0.00 B'),
+            ($bar + ' 1.2 GiB / 2.4 GiB'),
+            ($bar + ' 23.1 MB / 30.1 MB trailing')
+        )) {
+            $state = New-SUWingetProgressState -PackageId 'Demo.App' -Name 'Demo App'
+            Update-SUWingetProgressLine -State $state -Line $invalid
+            Assert-True ($state.Indeterminate -eq $true -and $null -eq $state.Percent) "Unsupported or ambiguous byte size must stay indeterminate: $invalid -> percent=$($state.Percent)."
+        }
+        $state = New-SUWingetProgressState -PackageId 'Demo.App' -Name 'Demo App'
+        Update-SUWingetProgressLine -State $state -Line 'Downloading Demo App'
+        Update-SUWingetProgressLine -State $state -Line 'Successfully verified installer hash'
+        Assert-True ($state.Phase -eq 'downloading' -and $state.Indeterminate -eq $true) "Hash verification before install must not report installing, got phase=$($state.Phase)."
+        Update-SUWingetProgressLine -State $state -Line 'Starting package install...'
+        Assert-True ($state.Phase -eq 'installing' -and $state.Indeterminate -eq $true) "Starting package install should report installing, got phase=$($state.Phase)."
+        Update-SUWingetProgressLine -State $state -Line 'Successfully installed'
+        Assert-True ($state.Phase -eq 'verifying' -and $state.Indeterminate -eq $true) "Completed install should still report verifying, got phase=$($state.Phase)."
+    }
+
+    Invoke-TestCase 'Streaming package update tails CR byte progress before exit and keeps stderr/success' {
+        $originalWriteProgress = Get-ModuleFunctionBody 'Write-SUProgressEvent'
+        $originalPackageArgs = Get-ModuleFunctionBody 'Get-SUPackageUpdateArguments'
+        $originalInstalledVersion = Get-ModuleFunctionBody 'Get-SUInstalledVersionForPackage'
+        $originalStartProcess = Get-ModuleFunctionBody 'Start-SUWingetProcess'
+        $fixture = Join-Path $tempRoot 'stream-fixture.ps1'
+        $stampPath = Join-Path $tempRoot 'stream-exit.txt'
+        try {
+            if (Test-Path -LiteralPath $stampPath) { Remove-Item -LiteralPath $stampPath -Force }
+            $fixtureCode = @'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$out = [Console]::Out
+$err = [Console]::Error
+$bar = ([string][char]0x2588) * 8
+$out.Write("Downloading Demo App`r"); $out.Flush(); Start-Sleep -Milliseconds 250
+$out.Write($bar + " 1024 KB / 2.00 MB`r"); $out.Flush(); Start-Sleep -Milliseconds 1200
+$err.Write("Installing Demo App`r"); $err.Flush(); Start-Sleep -Milliseconds 250
+$out.Write("Successfully installed`r`n"); $out.Flush()
+[IO.File]::WriteAllText('__STAMP__', [DateTime]::UtcNow.ToString('o'))
+exit 0
+'@
+            $fixtureCode = $fixtureCode.Replace('__STAMP__', $stampPath.Replace("'", "''"))
+            [IO.File]::WriteAllText($fixture, $fixtureCode, (New-Object Text.UTF8Encoding($false)))
+            $global:SUProgressTestEvents = New-Object 'System.Collections.Generic.List[object]'
+            $global:SUWingetStreamFixture = $fixture
+            Set-ModuleFunction 'Write-SUProgressEvent' {
+                param([Parameter(Mandatory = $true)][string]$Event, [hashtable]$Data = @{})
+                $copy = @{}
+                foreach ($key in @($Data.Keys)) { $copy[$key] = $Data[$key] }
+                [void]$global:SUProgressTestEvents.Add([pscustomobject]@{ At = [DateTime]::UtcNow; Event = $Event; Data = $copy })
+            }
+            Set-ModuleFunction 'Get-SUWingetExecutable' { return (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') }
+            Set-ModuleFunction 'Get-SUPackageUpdateArguments' {
+                param([object]$Package, [object]$Config)
+                return @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File', $global:SUWingetStreamFixture)
+            }
+            Set-ModuleFunction 'Get-SUInstalledVersionForPackage' { param([object]$Package, [object]$Config) return '2.0' }
+            Set-ModuleFunction 'Start-SUWingetProcess' {
+                param([string]$FilePath, [string]$ArgumentList, [string]$RedirectStandardOutput, [string]$RedirectStandardError)
+                return (Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WindowStyle Hidden -PassThru -RedirectStandardOutput $RedirectStandardOutput -RedirectStandardError $RedirectStandardError -ErrorAction Stop)
+            }
+            Set-SUProgressMode -Enabled
+            $config = Get-SUDefaultConfig
+            $config.interruption.pollIntervalMilliseconds = 100
+            $result = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+                Id = 'Demo.App'; Name = 'Demo App'; Source = 'winget'; Scope = 'User'; FromVersion = '1.0'; ToVersion = '2.0'
+            }) -Config $config -Manual
+            Set-SUProgressMode -Enabled:$false
+            Assert-True ($result.Status -eq 'success' -and $result.ErrorCode -eq $null) "Streaming package update should succeed, got status=$($result.Status) error=$($result.ErrorCode) detail=$($result.ErrorText)."
+            $progressEvents = @($global:SUProgressTestEvents | Where-Object { $_.Event -eq 'package_progress' })
+            $download = @($progressEvents | Where-Object { $_.Data['phase'] -eq 'downloading' -and $null -ne $_.Data['percent'] })[0]
+            $eventSummary = @($global:SUProgressTestEvents | ForEach-Object { $ev = $_; $pairs = @(); if ($null -ne $ev.Data) { $pairs = @($ev.Data.Keys | ForEach-Object { $k = $_; "$k=$($ev.Data[$k])" }) }; $ev.Event + '(' + ($pairs -join ',') + ')' }) -join '; '
+            Assert-True ($null -ne $download -and [int]$download.Data['percent'] -eq 50 -and $download.Data['indeterminate'] -eq $false) ("CR byte progress on stdout should emit a 50% downloading event. events=" + $eventSummary)
+            $install = @($progressEvents | Where-Object { $_.Data['phase'] -eq 'installing' })[0]
+            Assert-True ($null -ne $install -and $install.Data['indeterminate'] -eq $true -and $null -eq $install.Data['percent']) 'CR progress on stderr should emit an indeterminate installing event.'
+            $exitAt = [DateTime]::Parse([IO.File]::ReadAllText($stampPath).Trim(), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+            $leadMs = ($exitAt - $download.At).TotalMilliseconds
+            Assert-True ($leadMs -gt 300) "Byte progress must be observed before child exit, lead=${leadMs}ms."
+        }
+        finally {
+            Set-SUProgressMode -Enabled:$false
+            Set-ModuleFunction 'Write-SUProgressEvent' $originalWriteProgress
+            Set-ModuleFunction 'Get-SUPackageUpdateArguments' $originalPackageArgs
+            Set-ModuleFunction 'Get-SUInstalledVersionForPackage' $originalInstalledVersion
+            Set-ModuleFunction 'Start-SUWingetProcess' $originalStartProcess
+            Remove-Variable -Name SUProgressTestEvents, SUWingetStreamFixture -Scope Global -ErrorAction SilentlyContinue
+        }
+    }
+
     Write-Host ("All Winget tests passed: " + $script:Passed)
 }
 finally {

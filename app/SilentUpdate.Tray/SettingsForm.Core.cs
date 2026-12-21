@@ -1120,7 +1120,14 @@ namespace SilentUpdateTray
             else if (detail != null && !detail.IsDisposed)
                 detail.ForeColor = Color.FromArgb(228, 238, 255);
             if (current == 1 && !showPreview) ShowQueue(queue);
-            if ((current == 0 || current == 2) && File.GetLastWriteTimeUtc(info.HistoryPath) != historyStamp) RefreshHistory();
+            if (current == 0 || current == 2)
+            {
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(info.HistoryPath) != historyStamp) RefreshHistory();
+                }
+                catch { }
+            }
             currentElevationEnabled = ReadElevationEnabled(config);
             UpdateScopeNotice();
         }
@@ -1230,7 +1237,17 @@ namespace SilentUpdateTray
             {
                 backend.RunCliAsync(command, timeout, delegate(CliResult result)
                 {
-                    PostToUi(delegate { CompleteCommand(command, result); });
+                    PostToUi(delegate
+                    {
+                        try { CompleteCommand(command, result); }
+                        finally { if (IsUpdateCommand(command)) ResetUpdateProgressUi(); }
+                    });
+                }, delegate(CliProgress progress)
+                {
+                    PostToUi(delegate
+                    {
+                        if (IsUpdateCommand(command)) ShowUpdateProgress(progress);
+                    });
                 });
             }
             catch (Exception ex)
@@ -1527,7 +1544,8 @@ namespace SilentUpdateTray
             lines.Add(countsLine);
 
             var reasons = new List<string>();
-            foreach (string code in JsonUtil.GetStringList(data, "Reasons"))
+            var reasonCodes = JsonUtil.GetStringList(data, "Reasons");
+            foreach (string code in reasonCodes)
             {
                 string label = ReasonLabel(code);
                 if (label.Length > 0 && !reasons.Contains(label)) reasons.Add(label);
@@ -1535,6 +1553,14 @@ namespace SilentUpdateTray
             string singleReason = ReasonLabel(JsonUtil.GetString(data, "Reason", ""));
             if (singleReason.Length > 0 && !reasons.Contains(singleReason)) reasons.Add(singleReason);
             if (reasons.Count > 0) lines.Add("原因：" + string.Join("；", reasons.Take(4)) + (reasons.Count > 4 ? " 等" : ""));
+            if (lowerOutcome == "blocked" && processed == 0)
+            {
+                lines[0] = (selectedUpdate ? "升级未开始：" : "维护未开始：") + (reasons.Count > 0 ? reasons[0] : outcomeText);
+                if (reasonCodes.Contains("cpu_high") || reasonCodes.Contains("disk_high"))
+                    lines.Add("等电脑负载下降后重试，可在“安全条件”页查看阈值。");
+                else if (reasonCodes.Contains("installer_conflict"))
+                    lines.Add("等 Windows 更新或其他安装程序结束后重试。");
+            }
 
             var skipped = new List<string>();
             int skippedTotal = 0;
@@ -1636,7 +1662,24 @@ namespace SilentUpdateTray
             return feedback;
         }
 
-        private void Warn(string text) { MessageBox.Show(this, text, "SilentUpdate", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        private void Warn(string text)
+        {
+            bool visibleOwner = false;
+            try
+            {
+                if (!IsDisposed && (!Visible || WindowState == FormWindowState.Minimized))
+                {
+                    if (trayContext != null) trayContext.ShowSettings();
+                    if (!IsDisposed && !Visible) Show();
+                    if (!IsDisposed && WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                    if (!IsDisposed) Activate();
+                }
+                visibleOwner = !IsDisposed && Visible && WindowState != FormWindowState.Minimized;
+            }
+            catch { visibleOwner = false; }
+            if (visibleOwner) MessageBox.Show(this, text, "SilentUpdate", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            else MessageBox.Show(text, "SilentUpdate", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
         public int AutomationPageCount { get { return pages.Count; } }
         public string AutomationOverviewPathText { get { return backend.Runtime.RootPath; } }
         public void ShowPageForAutomation(int index) { SelectPage(index); Application.DoEvents(); }

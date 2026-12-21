@@ -4,6 +4,7 @@ function Wait-SUControlAware {
         [string]$RootPath
     )
     if ($Seconds -le 0) { return 'elapsed' }
+    if (Test-SUMonitorSuspended) { return 'stop' }
     $initial = Read-SUControl
     $initialStamp = [string]$initial.updatedAtUtc
     $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -11,7 +12,7 @@ function Wait-SUControlAware {
         $remainingMs = [int](($Seconds - $watch.Elapsed.TotalSeconds) * 1000)
         Start-Sleep -Milliseconds ([math]::Max(50, [math]::Min(500, $remainingMs)))
         $current = Read-SUControl
-        if ($current.stopRequested) { return 'stop' }
+        if ($current.stopRequested -or (Test-SUMonitorSuspended)) { return 'stop' }
         if ([string]$current.updatedAtUtc -ne $initialStamp) { return 'changed' }
     }
     return 'elapsed'
@@ -24,7 +25,7 @@ function Invoke-SUMonitorCycle {
 
     $now = Get-SUNowUtcString
     $control = Read-SUControl
-    if ($control.stopRequested) {
+    if ($control.stopRequested -or (Test-SUMonitorSuspended)) {
         [void](Update-SUState -Mutate {
             param($s)
             $s.phase = 'stopping'
@@ -140,6 +141,10 @@ function Start-SUMonitor {
         Write-SULog -Event 'monitor_already_running' -Level 'WARN'
         return 0
     }
+    if (Test-SUMonitorSuspended) {
+        Exit-SUResourceLock -Lock $lock
+        return 0
+    }
 
     $exitCode = 0
     $config = $null
@@ -151,7 +156,8 @@ function Start-SUMonitor {
             $bootTime = (Get-CimInstance -ClassName 'Win32_OperatingSystem' -ErrorAction Stop).LastBootUpTime.ToUniversalTime().ToString('o')
         }
         catch {
-            $bootTime = [DateTime]::UtcNow.AddMilliseconds(-[Environment]::TickCount64).ToString('o')
+            # Windows PowerShell 5.1 does not expose Environment.TickCount64.
+            $bootTime = $null
         }
 
         Write-SULog -Event 'monitor_started' -Config $config -Data @{

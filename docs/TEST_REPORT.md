@@ -31,7 +31,17 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Run-Release-Test
 | `Test-TrayLifecycle.ps1`（独立脚本） | 编译托盘测试宿主并验证隔离根下的启动、托盘菜单、窗口隐藏/重建、后台显示回调与退出行为 |
 | `Test-WindowScale.ps1`（独立脚本） | 隔离根下检查基线、微缩放、还原、最大化和恢复五个阶段的字体有效性、绘制失败与线程异常 |
 
-## 2.2.0 实际测试结果
+## 2.2.1 实际测试结果
+
+2026-12-21 在 Windows 桌面会话执行，全部通过：
+
+- 发布与桌面：`tests\Run-Release-Tests.ps1 -SkipBackendTests -CheckWindowPaint` 退出码 `0`，`Release checks passed: 31 / 31; failed: 0`。包含两次构建、产物与校验和、自检、界面冒烟、低完整性与临时目录诊断、托盘单实例、退出等待正在进行的维护、退出后停止监控且计划启动器不再拉起、重开恢复并保留手动暂停、旧版 2.2.0 `Highest` 退出的停止请求归属、启动期间立即 `--exit` 和无实例 `--exit`。产物为未签名的 2.2.1 构建。
+- 后端：`tests\Run-Tests.ps1 -SkipLiveEnvironment` 退出码 `0`，`Tests passed: 16; failed: 0`；Policy 24 项、CLI 25 项、Winget 13 项、WingetSources 7 项、提权透传与监控 10 项、Upgrade、Validator、手动集成 8 项。`-SkipLiveEnvironment` 按预期跳过实时电源/网络/WinGet 探测和需要真实临时任务的后端集成组。
+- 界面：`--ui-qa --test-root --check-window-paint` 退出码 `0`，21 项检查全部通过，`windowPaint=true`，`scale=2.683239`。`Test-TrayLifecycle.ps1` 15 项、`Test-WindowScale.ps1` 五阶段均通过，绘制失败、无效字体和线程异常均为 0。
+- 实时进度：隔离 `winget` 替身探针 10 / 10；首个下载事件在替身启动后约 209 ms 到达，早于替身结束约 2257 ms。提权路径同样验证了进度在子进程结束前到达。
+- 验证边界：真实 UAC 确认/取消对话框、真实 `Highest` 计划任务注册与登录运行、真实管理员模式下更新机器级软件、旧版管理员后台点击「授权修复后台」后的真实 UAC 升级流程及宿主真实软件升级均未执行。上述验证使用隔离测试根、替身与模拟 CLI，未弹出真实 UAC，未升级任何第三方软件，未改动本机配置、自启注册表或既有计划任务。
+
+## 2.2.0 实际测试结果（历史记录）
 
 2026-12-21 执行 `powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests\Run-Tests.ps1 -SkipLiveEnvironment`，退出码 `0`：
 

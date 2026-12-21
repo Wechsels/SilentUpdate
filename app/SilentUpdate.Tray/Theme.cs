@@ -76,6 +76,7 @@ namespace SilentUpdateTray
             public bool FontFixed;
             public bool RepaintOnly;
             public bool ComboPrepared;
+            public bool GridCheckBoxMousePrepared;
         }
 
         private sealed class RoleSnapshot
@@ -775,8 +776,51 @@ namespace SilentUpdateTray
             }
             EnsureFontMeta(grid, meta);
             ApplyFont(grid, meta);
+            PrepareGridCheckBoxMouse(grid, meta);
             ApplyNative(grid);
             grid.Invalidate();
+        }
+
+        private static void PrepareGridCheckBoxMouse(DataGridView grid, ControlMeta meta)
+        {
+            if (meta.GridCheckBoxMousePrepared) return;
+            meta.GridCheckBoxMousePrepared = true;
+            DataGridViewCell pressedCell = null;
+            object pressedValue = null;
+            grid.CellMouseDown += delegate(object sender, DataGridViewCellMouseEventArgs e)
+            {
+                pressedCell = null;
+                pressedValue = null;
+                if (e.Button != MouseButtons.Left || e.RowIndex < 0 || e.ColumnIndex < 0) return;
+                DataGridViewCell cell = grid.Rows[e.RowIndex].Cells[e.ColumnIndex];
+                if (!(cell is DataGridViewCheckBoxCell) || grid.ReadOnly || cell.ReadOnly) return;
+                pressedCell = cell;
+                pressedValue = cell.Value;
+            };
+            grid.CellMouseUp += delegate(object sender, DataGridViewCellMouseEventArgs e)
+            {
+                DataGridViewCell cell = pressedCell;
+                object before = pressedValue;
+                pressedCell = null;
+                pressedValue = null;
+                if (cell == null || e.Button != MouseButtons.Left || e.RowIndex < 0 || e.ColumnIndex < 0) return;
+                DataGridViewCell released = grid.Rows[e.RowIndex].Cells[e.ColumnIndex];
+                if (!ReferenceEquals(released, cell)) return;
+                CompleteGridCheckBoxClick(grid, cell, before);
+            };
+        }
+
+        internal static bool CompleteGridCheckBoxClick(DataGridView grid, DataGridViewCell cell, object beforeValue)
+        {
+            if (grid == null || grid.IsDisposed || cell == null || cell.DataGridView != grid) return false;
+            if (!(cell is DataGridViewCheckBoxCell) || grid.ReadOnly || cell.ReadOnly) return false;
+            // The native glyph only receives clicks when the pointer hits the unscaled
+            // 13px hit box, while high-DPI visual styles paint a larger checkbox. If the
+            // native click did not toggle the cell, treat the rest of the cell as the target.
+            if (!object.Equals(cell.Value, beforeValue)) return false;
+            cell.Value = !(beforeValue is bool && (bool)beforeValue);
+            try { grid.EndEdit(); } catch { }
+            return true;
         }
 
         private static void RemapStyle(DataGridViewCellStyle style, RoleSnapshot oldRoles)
@@ -966,7 +1010,7 @@ namespace SilentUpdateTray
             Cursor = Cursors.Hand;
             Font = Theme.Face(14);
             DoubleBuffered = true;
-            Click += delegate { action(); };
+            if (action != null) Click += delegate { action(); };
             Theme.RegisterCustomPaint(this);
         }
 

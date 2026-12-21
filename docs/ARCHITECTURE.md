@@ -2,7 +2,7 @@
 
 ## 进程边界
 
-`SilentUpdate.exe` 是 .NET Framework 4.8 的 WinForms 托盘程序，内嵌 Windows PowerShell 模块、脚本和消息资源。界面读取本地 JSON，检查更新、手动维护、暂停和卸载共用部署后的 CLI。关闭窗口会隐藏它，退出托盘后计划任务仍能运行。
+`SilentUpdate.exe` 是 .NET Framework 4.8 的 WinForms 托盘程序，内嵌 Windows PowerShell 模块、脚本和消息资源。界面读取本地 JSON，检查更新、手动维护、暂停和卸载共用部署后的 CLI。关闭窗口只隐藏界面；退出托盘会通过 `monitor.suspended` 停止接手新维护，等待维护锁和监控锁释放后关闭。已有计划任务在标记存在时直接返回；重新打开程序移除标记，保留原登录自启和暂停设置。
 
 | 入口 | 用途 |
 | --- | --- |

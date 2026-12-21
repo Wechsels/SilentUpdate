@@ -58,6 +58,10 @@ function Get-SUPath {
     throw "Unknown SilentUpdate path name: $Name"
 }
 
+function Test-SUMonitorSuspended {
+    return [IO.File]::Exists((Join-Path (Get-SURootPath) 'monitor.suspended'))
+}
+
 function Initialize-SUDirectories {
     $root = Get-SURootPath
     foreach ($dir in @($root, (Get-SUPath 'logs'), (Get-SUPath 'temp'))) {

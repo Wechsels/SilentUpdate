@@ -74,6 +74,71 @@ namespace SilentUpdateTray
                 AddCheck(checks, "json_roundtrip", false, ex.Message);
             }
 
+            try
+            {
+                using (var grid = new DataGridView())
+                {
+                    grid.ReadOnly = false;
+                    grid.Columns.Add(new DataGridViewCheckBoxColumn { ReadOnly = false });
+                    grid.Columns.Add(new DataGridViewTextBoxColumn { ReadOnly = true });
+                    grid.Rows.Add(false, "sample");
+                    Theme.ApplyTheme(grid);
+                    DataGridViewCell cell = grid.Rows[0].Cells[0];
+                    bool toggledOn = Theme.CompleteGridCheckBoxClick(grid, cell, false) &&
+                        cell.Value is bool && (bool)cell.Value;
+                    bool noDoubleToggle = !Theme.CompleteGridCheckBoxClick(grid, cell, false) &&
+                        cell.Value is bool && (bool)cell.Value;
+                    bool toggledOff = Theme.CompleteGridCheckBoxClick(grid, cell, true) &&
+                        cell.Value is bool && !(bool)cell.Value;
+                    cell.ReadOnly = true;
+                    bool readOnlyIgnored = !Theme.CompleteGridCheckBoxClick(grid, cell, false) &&
+                        cell.Value is bool && !(bool)cell.Value;
+                    AddCheck(checks, "grid_checkbox_click_target", toggledOn && noDoubleToggle && toggledOff && readOnlyIgnored,
+                        "wide checkbox cell toggles once; native toggle is not doubled; read-only cells stay unchanged");
+                }
+            }
+            catch (Exception ex)
+            {
+                AddCheck(checks, "grid_checkbox_click_target", false, ex.Message);
+            }
+
+            try
+            {
+                Action<string, string> originalPresenter = Program.UiErrorPresenter;
+                Program.ResetUiErrorStateForTests();
+                List<string> prompts = new List<string>();
+                Program.UiErrorPresenter = delegate(string message, string title)
+                {
+                    prompts.Add(title + "\n" + message);
+                };
+                try
+                {
+                    Program.HandleUiThreadException(new InvalidOperationException("selftest-ui-error"));
+                    Program.HandleUiThreadException(new InvalidOperationException("selftest-ui-error"));
+                    bool deduped = prompts.Count == 1;
+                    bool actionable = prompts.Count > 0 &&
+                        prompts[0].IndexOf("重试", StringComparison.Ordinal) >= 0 &&
+                        prompts[0].IndexOf("tray-error.log", StringComparison.Ordinal) >= 0 &&
+                        prompts[0].IndexOf("selftest-ui-error", StringComparison.Ordinal) >= 0;
+                    Program.HandleUiThreadException(new ArgumentException("selftest-ui-other"));
+                    bool distinctShown = prompts.Count == 2;
+                    AddCheck(checks, "ui_exception_prompt", deduped && actionable && distinctShown,
+                        "deduped=" + deduped + " actionable=" + actionable + " distinct=" + distinctShown + " prompts=" + prompts.Count);
+                }
+                finally
+                {
+                    Program.UiErrorPresenter = originalPresenter;
+                    Program.ResetUiErrorStateForTests();
+                }
+            }
+            catch (Exception ex)
+            {
+                AddCheck(checks, "ui_exception_prompt", false, ex.Message);
+            }
+
+            string signalInitDetail;
+            AddCheck(checks, "instance_signal_startup_retry", VerifyInstanceSignalStartupRetry(out signalInitDetail), signalInitDetail);
+
             string motwFile = Path.Combine(AppEnvironment.TestRoot, "motw-selftest.exe");
             try
             {
@@ -691,6 +756,89 @@ namespace SilentUpdateTray
             catch { return 1; }
         }
 
+        private static bool VerifyInstanceSignalStartupRetry(out string detail)
+        {
+            detail = "";
+            string root = Path.Combine(AppEnvironment.TestRoot, "signal-init-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            string scope = AppEnvironment.HashText(Path.GetFullPath(root)).Substring(0, 12);
+            string mutexName = "Local\\SilentUpdate.Tray.Instance." + scope;
+            string showName = "Local\\SilentUpdate.Tray.Show." + scope;
+            string exitName = "Local\\SilentUpdate.Tray.Exit." + scope;
+            Process exitChild = null;
+            Process showChild = null;
+            Process noInstanceChild = null;
+            try
+            {
+                Directory.CreateDirectory(root);
+                string baseArgs = "--test-root " + BackendService.Quote(root);
+
+                exitChild = StartIsolatedSelf(baseArgs + " --exit");
+                Thread.Sleep(250);
+                bool exitWaitedForMutex = exitChild != null && !exitChild.HasExited;
+                bool exitWaitedForEvent;
+                bool exitSignaled;
+                bool exitExited;
+                int exitCode;
+                using (Mutex instance = new Mutex(true, mutexName))
+                {
+                    Thread.Sleep(250);
+                    exitWaitedForEvent = !exitChild.HasExited;
+                    using (EventWaitHandle exitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, exitName))
+                    {
+                        exitSignaled = exitEvent.WaitOne(5000);
+                        exitExited = exitChild.WaitForExit(5000);
+                        exitCode = exitExited ? exitChild.ExitCode : -1;
+                    }
+                }
+
+                bool showWaitedForEvent;
+                bool showSignaled;
+                bool showExited;
+                int showCode;
+                using (Mutex instance = new Mutex(true, mutexName))
+                {
+                    showChild = StartIsolatedSelf(baseArgs + " --show");
+                    Thread.Sleep(250);
+                    showWaitedForEvent = showChild != null && !showChild.HasExited;
+                    using (EventWaitHandle showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, showName))
+                    {
+                        showSignaled = showEvent.WaitOne(5000);
+                        showExited = showChild.WaitForExit(5000);
+                        showCode = showExited ? showChild.ExitCode : -1;
+                    }
+                }
+
+                Stopwatch noInstanceWatch = Stopwatch.StartNew();
+                noInstanceChild = StartIsolatedSelf(baseArgs + " --exit");
+                bool noInstanceExited = noInstanceChild != null && noInstanceChild.WaitForExit(8000);
+                noInstanceWatch.Stop();
+                int noInstanceCode = noInstanceExited ? noInstanceChild.ExitCode : -1;
+                bool noInstanceOk = noInstanceExited && noInstanceCode == 0 && noInstanceWatch.ElapsedMilliseconds < 8000;
+
+                detail = "exitBeforeMutex=" + exitWaitedForMutex + " exitBeforeEvent=" + exitWaitedForEvent +
+                    " exitSignaled=" + exitSignaled + " exitCode=" + exitCode +
+                    " showBeforeEvent=" + showWaitedForEvent + " showSignaled=" + showSignaled + " showCode=" + showCode +
+                    " noInstanceMs=" + noInstanceWatch.ElapsedMilliseconds + " noInstanceCode=" + noInstanceCode;
+                return exitWaitedForMutex && exitWaitedForEvent && exitSignaled && exitExited && exitCode == 0 &&
+                    showWaitedForEvent && showSignaled && showExited && showCode == 0 && noInstanceOk;
+            }
+            catch (Exception ex)
+            {
+                detail = ex.GetType().Name + ": " + ex.Message;
+                return false;
+            }
+            finally
+            {
+                foreach (Process child in new Process[] { exitChild, showChild, noInstanceChild })
+                {
+                    if (child == null) continue;
+                    try { if (!child.HasExited) child.Kill(); } catch { }
+                    try { child.Dispose(); } catch { }
+                }
+                try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+            }
+        }
+
         private static Process StartIsolatedSelf(string arguments)
         {
             ProcessStartInfo start = new ProcessStartInfo();
@@ -1137,6 +1285,35 @@ namespace SilentUpdateTray
                 form.Hide();
                 Application.DoEvents();
                 if (form.Visible) throw new InvalidDataException("Settings form did not hide.");
+                bool hiddenPauseOk;
+                bool hiddenResumeOk;
+                List<string> hiddenPauseDialogs = new List<string>();
+                Dictionary<string, int> hiddenPauseButtons = new Dictionary<string, int>();
+                hiddenPauseButtons["SilentUpdate"] = 1;
+                using (DialogAutoPump auto = new DialogAutoPump(hiddenPauseButtons, null, outputDirectory))
+                {
+                    if (refreshTrayMenu != null) refreshTrayMenu.Invoke(tray, null);
+                    Application.DoEvents();
+                    PumpUntil(delegate { return pauseItem.Enabled; }, 3000);
+                    pauseItem.PerformClick();
+                    hiddenPauseOk = PumpUntil(delegate
+                    {
+                        return SettingsForm.IsPaused(JsonUtil.ReadObject(runtime.ControlPath)) && !IsFormBusy(form) && pauseButton.Text == "恢复";
+                    }, 15000) && !form.Visible;
+                    if (refreshTrayMenu != null) refreshTrayMenu.Invoke(tray, null);
+                    Application.DoEvents();
+                    PumpUntil(delegate { return pauseItem.Enabled; }, 3000);
+                    pauseItem.PerformClick();
+                    hiddenResumeOk = PumpUntil(delegate
+                    {
+                        return !SettingsForm.IsPaused(JsonUtil.ReadObject(runtime.ControlPath)) && !IsFormBusy(form) && pauseButton.Text == "暂停";
+                    }, 15000) && !form.Visible;
+                    hiddenPauseDialogs.AddRange(auto.Captured);
+                }
+                if (!hiddenPauseOk || !hiddenResumeOk || hiddenPauseDialogs.Count != 0)
+                    throw new InvalidDataException("Normal hidden tray pause/resume failed or showed a dialog: pause=" + hiddenPauseOk +
+                        " resume=" + hiddenResumeOk + " visible=" + form.Visible + " dialogs=" + hiddenPauseDialogs.Count);
+                AddCheck(checks, "tray_hidden_pause_no_popup", true, "hidden normal tray pause/resume completed without showing the window or dialogs");
                 Stopwatch restoreWatch = Stopwatch.StartNew();
                 tray.ShowSettings();
                 bool restored = PumpUntil(delegate { return form.Visible && form.WindowState != FormWindowState.Minimized; }, 5000);
@@ -1542,6 +1719,53 @@ namespace SilentUpdateTray
                 if (!IsFormReady(form) || !AllActionButtonsEnabled(form))
                     throw new InvalidDataException("Form did not recover after bootstrap failure.");
                 AddCheck(checks, "error_states_render", true, "config_error, load error and bootstrap failure rendered and recovered");
+
+                form.Hide();
+                Application.DoEvents();
+                if (form.Visible) throw new InvalidDataException("Settings form did not hide before hidden warning check.");
+                MethodInfo warnMethod = FindMethod(typeof(SettingsForm), "Warn", 1, false);
+                if (warnMethod == null) throw new MissingMethodException("SettingsForm.Warn was not found.");
+                Dictionary<string, int> warnButtons = new Dictionary<string, int>();
+                warnButtons["SilentUpdate"] = 1;
+                Dictionary<string, string> warnHints = new Dictionary<string, string>();
+                warnHints["SilentUpdate"] = "QA_HIDDEN_WARN_VISIBLE";
+                List<string> warnDialogs = new List<string>();
+                using (DialogAutoPump auto = new DialogAutoPump(warnButtons, warnHints, outputDirectory))
+                {
+                    warnMethod.Invoke(form, new object[] { "QA_HIDDEN_WARN_VISIBLE：隐藏窗口警告应恢复可见窗口" });
+                    warnDialogs.AddRange(auto.Captured);
+                }
+                bool warningRestored = form.Visible && form.WindowState != FormWindowState.Minimized;
+                bool warningCaptured = warnDialogs.Count == 1 && warnDialogs[0].IndexOf("QA_HIDDEN_WARN_VISIBLE", StringComparison.Ordinal) >= 0;
+                if (!warningRestored || !warningCaptured)
+                    throw new InvalidDataException("Hidden warning was not visible: visible=" + form.Visible + " dialogs=" + warnDialogs.Count);
+                AddCheck(checks, "hidden_warning_restores_owner", true, "hidden form restored before showing the warning dialog");
+
+                form.ShowPageForAutomation(0);
+                Application.DoEvents();
+                MethodInfo readStatusMethod = FindMethod(typeof(SettingsForm), "ReadStatus", 0, false);
+                if (readStatusMethod == null) throw new MissingMethodException("SettingsForm.ReadStatus was not found.");
+                string originalRoot = runtime.RootPath;
+                string badRoot = originalRoot + "\0invalid";
+                bool invalidHistoryPathThrows = false;
+                try { File.GetLastWriteTimeUtc(Path.Combine(badRoot, "history.json")); }
+                catch { invalidHistoryPathThrows = true; }
+                try
+                {
+                    runtime.RootPath = badRoot;
+                    try { readStatusMethod.Invoke(form, null); }
+                    catch (TargetInvocationException tie)
+                    {
+                        throw new InvalidDataException("ReadStatus escaped invalid history timestamp: " +
+                            (tie.InnerException == null ? tie.Message : tie.InnerException.Message));
+                    }
+                }
+                finally { runtime.RootPath = originalRoot; }
+                form.ShowPageForAutomation(0);
+                Application.DoEvents();
+                if (!invalidHistoryPathThrows)
+                    throw new InvalidDataException("Invalid history path did not reproduce a timestamp exception.");
+                AddCheck(checks, "history_timestamp_timer_safe", true, "invalid history timestamp stayed contained in ReadStatus");
 
                 string signalDetail;
                 bool signalOk = VerifySecondInstanceSignals(out signalDetail);

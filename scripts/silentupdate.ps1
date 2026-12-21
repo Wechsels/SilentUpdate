@@ -39,7 +39,11 @@ if (-not (Test-Path -LiteralPath $modulePath)) {
 try {
     Import-Module -Name $modulePath -Force -ErrorAction Stop
     Initialize-SUEnvironment -RootPath $root
-    $elevationExitCode = Invoke-SUCommandElevation -Command $Command -Arguments @($CommandArguments) -ScriptPath $PSCommandPath
+    $elevationExitCode = $null
+    $commandText = ([string]$Command).Trim()
+    if (-not ($commandText -ieq 'update' -and (Test-SUMonitorSuspended))) {
+        $elevationExitCode = Invoke-SUCommandElevation -Command $Command -Arguments @($CommandArguments) -ScriptPath $PSCommandPath
+    }
     if ($null -ne $elevationExitCode) { exit ([int]$elevationExitCode) }
     $exitCode = Invoke-SUCommand -Name $Command -Arguments @($CommandArguments)
     exit ([int]$exitCode)

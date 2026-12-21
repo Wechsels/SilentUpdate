@@ -11,6 +11,37 @@ $script:Failed = 0
 $script:Failures = New-Object 'System.Collections.Generic.List[string]'
 $tempBase = Join-Path ([IO.Path]::GetTempPath()) ("SilentUpdateElevationTests-{0}-{1}" -f $PID, [Guid]::NewGuid().ToString('N'))
 
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+public sealed class SUProgressCaptureWriter : TextWriter {
+    public List<DateTime> Times = new List<DateTime>();
+    public List<string> Lines = new List<string>();
+    private StringBuilder current = new StringBuilder();
+    public override Encoding Encoding { get { return Encoding.UTF8; } }
+    public override void Write(char value) {
+        if (value == '\n') FlushLine();
+        else if (value != '\r') current.Append(value);
+    }
+    public override void Write(string value) {
+        if (value == null) return;
+        foreach (char c in value) Write(c);
+    }
+    public override void WriteLine(string value) {
+        if (value != null) Write(value);
+        FlushLine();
+    }
+    private void FlushLine() {
+        string line = current.ToString();
+        current.Length = 0;
+        Times.Add(DateTime.UtcNow);
+        Lines.Add(line);
+    }
+}
+'@
+
 function Assert-True {
     param([bool]$Condition, [string]$Message)
     if (-not $Condition) { throw $Message }
@@ -85,7 +116,9 @@ try {
     Set-ModuleFunction 'Invoke-SUStartProcess' {
         param([string]$FilePath, [string]$ArgumentList, [string]$Verb, [switch]$Wait, [switch]$PassThru)
         $global:SUElevMock.Calls++
-        return (Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -WindowStyle Hidden -Wait -PassThru)
+        $startParams = @{ FilePath = $FilePath; ArgumentList = $ArgumentList; WindowStyle = 'Hidden'; PassThru = $true }
+        if ($Wait) { $startParams['Wait'] = $true }
+        return (Start-Process @startParams)
     }
 
     Invoke-IsolatedTest 'Elevated wrapper passes no arguments for plain update' {
@@ -117,6 +150,76 @@ try {
             Assert-True (($result[0..($result.Count - 2)] -join "`n") -match 'CHILD-OUT:update:--id,Vendor\.App') 'Child output was not propagated.'
         }
         finally { Remove-Item Env:\SU_TEST_ELEV_EXIT -ErrorAction SilentlyContinue }
+    }
+
+    Invoke-IsolatedTest 'Elevated wrapper preserves Console.Out JSON output from the child CLI' {
+        $jsonScript = Join-Path $root 'fake-json-cli.ps1'
+        $jsonLines = @(
+            'param([string]$Command = "", [Parameter(ValueFromRemainingArguments=$true)][string[]]$Rest = @())'
+            'Write-Host "HOST-BEFORE-JSON"'
+            '[Console]::Out.WriteLine(''{'')'
+            '[Console]::Out.WriteLine(''  "Outcome": "blocked",'')'
+            '[Console]::Out.WriteLine(''  "Reason": "cpu_high",'')'
+            '[Console]::Out.WriteLine(''  "Reasons": ["cpu_high"]'')'
+            '[Console]::Out.WriteLine(''}'')'
+            'exit 0'
+        )
+        [IO.File]::WriteAllText($jsonScript, ($jsonLines -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding($true)))
+        $result = @(Invoke-SUCommandElevation -Command 'update' -Arguments @('--id', 'Vendor.App', '--json') -ScriptPath $jsonScript 6>&1)
+        $code = [int]$result[-1]
+        $output = @($result[0..($result.Count - 2)] | ForEach-Object { $_.ToString() }) -join "`n"
+        Assert-True ($code -eq 0) "Console.Out JSON wrapper should keep exit code 0, got $code."
+        Assert-True ($output -match 'HOST-BEFORE-JSON') "Write-Host output was lost: $output"
+        Assert-True ($output -match '"Outcome"\s*:\s*"blocked"') "Console.Out JSON was lost: $output"
+        Assert-True ($output -match '"Reasons"\s*:\s*\[\s*"cpu_high"\s*\]') "Console.Out JSON reason was lost: $output"
+    }
+
+    Invoke-IsolatedTest 'Admin RunAs wrapper streams first download progress before elevated child exits' {
+        $progressScript = Join-Path $root 'fake-progress-cli.ps1'
+        $exitStampPath = Join-Path $root 'progress-exit.txt'
+        if (Test-Path -LiteralPath $exitStampPath) { Remove-Item -LiteralPath $exitStampPath -Force }
+        $moduleLiteral = $modulePath.Replace("'", "''")
+        $exitLiteralValue = $exitStampPath.Replace("'", "''")
+        $progressLines = @(
+            'param([string]$Command = "", [Parameter(ValueFromRemainingArguments=$true)][string[]]$Rest = @())'
+            "Import-Module '$moduleLiteral' -Force"
+            'Set-SUProgressMode -Enabled'
+            'Write-SUProgressEvent -Event ''package_start'' -Data @{ packageId = ''Demo.App''; name = ''Demo App''; index = 1; total = 1 }'
+            'Start-Sleep -Milliseconds 250'
+            'Write-SUProgressEvent -Event ''package_progress'' -Data @{ packageId = ''Demo.App''; name = ''Demo App''; phase = ''downloading''; indeterminate = $false; percent = 42; index = 1; total = 1 }'
+            'Start-Sleep -Milliseconds 1100'
+            "[IO.File]::WriteAllText('$exitLiteralValue', [DateTime]::UtcNow.ToString('o'))"
+            'Write-Host ''PROGRESS-CHILD-DONE'''
+            'exit 0'
+        )
+        [IO.File]::WriteAllText($progressScript, ($progressLines -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding($true)))
+        $capture = New-Object SUProgressCaptureWriter
+        $originalError = [Console]::Error
+        [Console]::SetError($capture)
+        try {
+            $result = @(Invoke-SUCommandElevation -Command 'update' -Arguments @('--id', 'Demo.App', '--json', '--progress') -ScriptPath $progressScript 6>&1)
+        }
+        finally {
+            [Console]::SetError($originalError)
+        }
+        $code = [int]$result[-1]
+        Assert-True ($code -eq 0) "Progress wrapper should exit 0, got $code."
+        Assert-True (Test-Path -LiteralPath $exitStampPath) 'Elevated stub did not write its exit timestamp.'
+        $downloadIndex = -1
+        $downloadEvent = $null
+        for ($i = 0; $i -lt $capture.Lines.Count; $i++) {
+            $line = [string]$capture.Lines[$i]
+            if ($line.StartsWith('SU-PROGRESS ', [StringComparison]::Ordinal) -and $line -match '"phase":"downloading"') {
+                $downloadIndex = $i
+                $downloadEvent = $line.Substring(12) | ConvertFrom-Json
+                break
+            }
+        }
+        Assert-True ($downloadIndex -ge 0 -and $null -ne $downloadEvent) ("Elevated download progress was not forwarded. stderr=[" + ($capture.Lines -join ' | ') + "]")
+        Assert-True ([int]$downloadEvent.percent -eq 42 -and $downloadEvent.indeterminate -eq $false) 'Elevated download event lost its explicit percent.'
+        $exitAt = [DateTime]::Parse([IO.File]::ReadAllText($exitStampPath).Trim(), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+        $leadMs = ($exitAt - $capture.Times[$downloadIndex]).TotalMilliseconds
+        Assert-True ($leadMs -gt 400) "First admin download event must arrive before elevated child exits, lead=${leadMs}ms"
     }
 
     Invoke-IsolatedTest 'Non-cancellation exit code 2 is propagated and does not suppress later prompts' {
