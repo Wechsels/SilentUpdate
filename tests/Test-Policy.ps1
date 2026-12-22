@@ -917,6 +917,8 @@ try {
             $highestUninstall = Invoke-SUCommandElevation -Command 'uninstall' -ScriptPath $fakeScript 4>$null
             Assert-True ($highestUninstall -eq 7) "Highest uninstall should elevate and propagate exit code 7, got $highestUninstall."
             Assert-True ($global:SUPolicyElevMock.Calls.Count -eq 2) 'Highest uninstall must start an elevated process.'
+            Set-ModuleFunction 'Get-SURootPath' $originalRootPath
+            Set-ModuleFunction 'Test-SUAdminProtectedRuntimeForHighestTask' $originalProtectedRuntime
 
             Set-ModuleFunction 'Test-SUElevated' { return $true }
             Assert-True ($null -eq (Invoke-SUCommandElevation -Command 'update' -ScriptPath $fakeScript 4>$null)) 'Already elevated process must not request elevation.'
