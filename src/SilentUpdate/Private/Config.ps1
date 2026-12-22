@@ -7,7 +7,8 @@
     "startupDelaySeconds": 5,
     "taskRepeatMinutes": 15,
     "maintenanceLockWaitSeconds": 5,
-    "maxDeferralHours": 72
+    "maxDeferralHours": 72,
+    "suspendMaxHours": 168
   },
   "safety": {
     "requireAcPower": true,
@@ -75,6 +76,7 @@
     "conflicts": {
       "enabled": true,
       "wuauservRequiresActiveInstall": true,
+      "msiserverRequiresActiveInstall": true,
       "processNames": [
         "msiexec",
         "trustedinstaller",
@@ -428,6 +430,7 @@ function Test-SUConfig {
         Test-SUConfigIntegerField -Object $monitor -Name 'taskRepeatMinutes' -Path 'monitor.taskRepeatMinutes' -Minimum 1 -Errors $errors
         Test-SUConfigIntegerField -Object $monitor -Name 'maintenanceLockWaitSeconds' -Path 'monitor.maintenanceLockWaitSeconds' -Minimum 0 -Errors $errors
         Test-SUConfigNumberField -Object $monitor -Name 'maxDeferralHours' -Path 'monitor.maxDeferralHours' -Minimum 0 -Errors $errors
+        Test-SUConfigNumberField -Object $monitor -Name 'suspendMaxHours' -Path 'monitor.suspendMaxHours' -Minimum 0 -Errors $errors
     }
 
     $safetyProp = Get-SUConfigFieldProperty -Object $Config -Name 'safety'
@@ -543,6 +546,7 @@ function Test-SUConfig {
             }
             Test-SUConfigStringArrayField -Object $conflicts -Name 'serviceNames' -Path 'safety.conflicts.serviceNames' -Errors $errors -NonBlank
             Test-SUConfigBooleanField -Object $conflicts -Name 'wuauservRequiresActiveInstall' -Path 'safety.conflicts.wuauservRequiresActiveInstall' -Errors $errors
+            Test-SUConfigBooleanField -Object $conflicts -Name 'msiserverRequiresActiveInstall' -Path 'safety.conflicts.msiserverRequiresActiveInstall' -Errors $errors
             Test-SUConfigBooleanField -Object $conflicts -Name 'detectWingetCommandLine' -Path 'safety.conflicts.detectWingetCommandLine' -Errors $errors
         }
     }

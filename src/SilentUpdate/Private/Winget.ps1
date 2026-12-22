@@ -335,6 +335,32 @@ function Read-SUWingetProgressOutput {
     }
 }
 
+function Stop-SUWingetProcessTree {
+    param([object]$Process)
+    if ($null -eq $Process) { return $false }
+    $processId = 0
+    try { $processId = [int]$Process.Id } catch { $processId = 0 }
+    try {
+        if (Get-Command -Name 'Stop-SUProcessTree' -ErrorAction SilentlyContinue) {
+            Stop-SUProcessTree -Process $Process
+        }
+    }
+    catch { }
+    if ($processId -gt 0) {
+        try {
+            if (-not $Process.HasExited) {
+                $taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+                if (Test-Path -LiteralPath $taskkill -PathType Leaf) {
+                    & $taskkill /PID $processId /T /F 2>&1 | Out-Null
+                }
+            }
+        }
+        catch { }
+    }
+    try { [void]$Process.WaitForExit(5000) } catch { }
+    try { [void]$Process.Refresh(); return (-not [bool]$Process.HasExited) } catch { return $false }
+}
+
 function Invoke-SUProcessCapture {
     param(
         [Parameter(Mandatory = $true)][string]$FilePath,
@@ -378,7 +404,12 @@ function Invoke-SUProcessCapture {
             Start-Sleep -Milliseconds 100
             try { [void]$process.Refresh() } catch { }
         }
-        if (-not $timedOut) {
+        $leaking = $false
+        if ($timedOut) {
+            $stillRunning = Stop-SUWingetProcessTree -Process $process
+            $leaking = [bool]$stillRunning
+        }
+        else {
             try { $process.WaitForExit() } catch { }
         }
         $stdout = Read-SUTextFileAuto -Path $stdoutPath
@@ -403,8 +434,8 @@ function Invoke-SUProcessCapture {
             StdErr         = $stderr
             Combined       = ($stdout + "`n" + $stderr).Trim()
             TimedOut       = $timedOut
-            ProcessId      = $process.Id
-            LeakingProcess = $timedOut
+            ProcessId      = if ($leaking) { $process.Id } else { $null }
+            LeakingProcess = $leaking
             Error          = $captureError
         }
     }
@@ -1208,6 +1239,107 @@ function Compare-SUVersionText {
     return 0
 }
 
+function ConvertTo-SUNormalizedFileVersionText {
+    param([AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+    $match = [regex]::Match($Text.Trim(), '^[^\d]*(\d+(?:\.\d+){1,3})')
+    if ($match.Success) { return $match.Groups[1].Value }
+    return ''
+}
+
+function Test-SUFileVersionCoversTarget {
+    param([AllowEmptyString()][string]$FileVersion, [AllowEmptyString()][string]$TargetVersion)
+    $fileText = ConvertTo-SUNormalizedFileVersionText -Text $FileVersion
+    $targetText = ConvertTo-SUOptionalText $TargetVersion
+    if ([string]::IsNullOrWhiteSpace($fileText) -or [string]::IsNullOrWhiteSpace($targetText)) { return $false }
+    if ($targetText.Equals('Unknown', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    $comparison = Compare-SUVersionText -Left $fileText -Right $targetText
+    if ($null -ne $comparison -and $comparison -ge 0) { return $true }
+    $fileParts = ConvertTo-SUVersionParts -Text $fileText
+    $targetParts = ConvertTo-SUVersionParts -Text $targetText
+    if ($null -eq $fileParts -or $null -eq $targetParts) { return $false }
+    $f = @($fileParts.Parts)
+    $t = @($targetParts.Parts)
+    if ($f.Count -lt 3 -or $t.Count -lt 3) { return $false }
+    return ([long]$f[0] -eq [long]$t[0] -and [long]$f[1] -eq [long]$t[1] -and [long]$f[2] -eq [long]$t[2])
+}
+
+function Get-SUPackageInstalledFileVersionStrings {
+    param(
+        [AllowEmptyString()][string]$Name,
+        [object[]]$ArpEntries = @()
+    )
+    $versions = New-Object 'System.Collections.Generic.List[string]'
+    if ([string]::IsNullOrWhiteSpace($Name)) { return @() }
+    $filePaths = New-Object 'System.Collections.Generic.List[string]'
+    $seenPaths = @{}
+    try {
+        $matched = @(Find-SUMatchingArpEntries -DisplayName $Name -Version '' -ArpEntries @($ArpEntries) -Publisher '')
+        foreach ($entry in $matched) {
+            if ($null -ne $entry.PSObject.Properties['DisplayIcon'] -and -not [string]::IsNullOrWhiteSpace([string]$entry.DisplayIcon)) {
+                $iconPath = ConvertTo-SUFilePathFromIcon -Text ([string]$entry.DisplayIcon)
+                if (-not [string]::IsNullOrWhiteSpace($iconPath) -and (Test-Path -LiteralPath $iconPath -PathType Leaf)) {
+                    $key = $iconPath.ToLowerInvariant()
+                    if (-not $seenPaths.ContainsKey($key)) { $seenPaths[$key] = $true; $filePaths.Add($iconPath) }
+                }
+            }
+            if ($null -ne $entry.PSObject.Properties['InstallLocation'] -and -not [string]::IsNullOrWhiteSpace([string]$entry.InstallLocation)) {
+                $loc = ([string]$entry.InstallLocation).Trim()
+                if (Test-Path -LiteralPath $loc -PathType Container) {
+                    try {
+                        $topFiles = @(Get-ChildItem -LiteralPath $loc -File -ErrorAction SilentlyContinue | Select-Object -First 200)
+                        foreach ($file in $topFiles) {
+                            $ext = ([string]$file.Extension).ToLowerInvariant()
+                            if ($ext -ne '.exe' -and $ext -ne '.dll') { continue }
+                            $key = ([string]$file.FullName).ToLowerInvariant()
+                            if (-not $seenPaths.ContainsKey($key)) { $seenPaths[$key] = $true; $filePaths.Add([string]$file.FullName) }
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+    }
+    catch { }
+    foreach ($filePath in $filePaths) {
+        if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) { continue }
+        try {
+            $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($filePath)
+            foreach ($candidateVersion in @($versionInfo.ProductVersion, $versionInfo.FileVersion)) {
+                $versionText = ConvertTo-SUNormalizedFileVersionText -Text ([string]$candidateVersion)
+                if ([string]::IsNullOrWhiteSpace($versionText)) { continue }
+                if (-not $versions.Contains($versionText)) { $versions.Add($versionText) }
+            }
+        }
+        catch { }
+    }
+    return @($versions.ToArray())
+}
+
+function Test-SUPackageStaleArpAlreadyUpdated {
+    param(
+        [Parameter(Mandatory = $true)][object]$Package,
+        [object[]]$ArpEntries = @(),
+        [object]$Config
+    )
+    $name = Get-SUSelectionValue -Object $Package -Name 'Name' -Default ''
+    $id = Get-SUSelectionValue -Object $Package -Name 'Id' -Default ''
+    $fromVersion = [string](Get-SUSelectionValue -Object $Package -Name 'Version' -Default '')
+    if ([string]::IsNullOrWhiteSpace($fromVersion)) { $fromVersion = [string](Get-SUSelectionValue -Object $Package -Name 'FromVersion' -Default '') }
+    $targetVersion = [string](Get-SUSelectionValue -Object $Package -Name 'Available' -Default '')
+    if ([string]::IsNullOrWhiteSpace($targetVersion)) { $targetVersion = [string](Get-SUSelectionValue -Object $Package -Name 'ToVersion' -Default '') }
+    if ([string]::IsNullOrWhiteSpace($name) -or [string]::IsNullOrWhiteSpace($targetVersion)) { return $false }
+    $fromUnknown = ([string]::IsNullOrWhiteSpace($fromVersion) -or $fromVersion.Equals('Unknown', [StringComparison]::OrdinalIgnoreCase))
+    foreach ($fileVersion in @(Get-SUPackageInstalledFileVersionStrings -Name $name -ArpEntries $ArpEntries)) {
+        if (-not $fromUnknown) {
+            $ahead = Compare-SUVersionText -Left ([string]$fileVersion) -Right $fromVersion
+            if ($null -eq $ahead -or $ahead -le 0) { continue }
+        }
+        if (Test-SUFileVersionCoversTarget -FileVersion ([string]$fileVersion) -TargetVersion $targetVersion) { return $true }
+    }
+    return $false
+}
+
 function Test-SUVersionDowngradeBlocked {
     param([AllowEmptyString()][string]$FromVersion, [AllowEmptyString()][string]$ToVersion)
     if ([string]::IsNullOrWhiteSpace($FromVersion) -or [string]::IsNullOrWhiteSpace($ToVersion)) { return $false }
@@ -1775,6 +1907,8 @@ function Get-SUUpgradePlan {
             DiscoverySucceeded = $false
             DiscoveryErrorCode = $discovery.ErrorCode
             DiscoveryErrorText = $discovery.ErrorText
+            PartialDiscovery   = $false
+            FailedSources      = @()
             All                 = @()
             Eligible            = @()
             Skipped             = @()
@@ -1819,6 +1953,14 @@ function Get-SUUpgradePlan {
 
         if (Test-SUVersionDowngradeBlocked -FromVersion ([string]$item.Version) -ToVersion ([string]$item.Available)) {
             $item.ReasonCode = 'downgrade_blocked'
+            $item.Reason = Get-SUReasonTextSafe -Code $item.ReasonCode
+            $all.Add($item)
+            $skipped.Add($item)
+            continue
+        }
+
+        if (Test-SUPackageStaleArpAlreadyUpdated -Package $item -ArpEntries $arp -Config $Config) {
+            $item.ReasonCode = 'already_updated_stale_arp'
             $item.Reason = Get-SUReasonTextSafe -Code $item.ReasonCode
             $all.Add($item)
             $skipped.Add($item)
@@ -1906,10 +2048,13 @@ function Get-SUUpgradePlan {
         $eligible.Add($item)
     }
 
+    $planSourceFailure = Get-SUPlanSourceFailure -Plan ([pscustomobject]@{ DiscoveryErrorText = $discovery.ErrorText; FailedSources = @() }) -Config $Config
     return [pscustomobject]@{
         DiscoverySucceeded = $true
         DiscoveryErrorCode = $null
         DiscoveryErrorText = $discovery.ErrorText
+        PartialDiscovery   = [bool]$planSourceFailure.HasPartialFailure
+        FailedSources      = @($planSourceFailure.FailedSources)
         All                 = @($all.ToArray())
         Eligible            = @($eligible.ToArray())
         Skipped             = @($skipped.ToArray())
@@ -1973,12 +2118,12 @@ function Get-SUErrorSummary {
     })
     # WinGet prints these license and agreement notices on every run; they never explain a failure.
     $lines = @($lines | Where-Object {
-        $_ -notmatch '(?i)^(This application is licensed to you by its owner|Microsoft is not responsible for, nor does it grant any licenses|The following package requires you to accept its license|By accepting you agree to|Do you agree to all the terms)' -and
-        $_ -notmatch '^(\u6B64\u5E94\u7528\u7A0B\u5E8F\u7531\u5176\u6240\u6709\u8005\u6388\u6743\u7ED9\u4F60|Microsoft \u5BF9\u7B2C\u4E09\u65B9\u7A0B\u5E8F\u5305\u6982\u4E0D\u8D1F\u8D23)'
+        $_ -notmatch '(?i)(This application is licensed to you by its owner|Microsoft is not responsible for, nor does it grant any licenses|The following package requires you to accept its license|By accepting you agree to|Do you agree to all the terms)' -and
+        $_ -notmatch '(\u6B64\u5E94\u7528\u7A0B\u5E8F\u7531\u5176\u6240\u6709\u8005\u6388\u6743\u7ED9\u4F60|Microsoft \u5BF9\u7B2C\u4E09\u65B9\u7A0B\u5E8F\u5305\u6982\u4E0D\u8D1F\u8D23)'
     })
     $errorLines = @($lines | Where-Object {
-        $_ -match '(?i)(error|failed|failure|unable|cannot|refused|denied|0x[0-9a-f]{6,}|\u9519\u8BEF|\u5931\u8D25|\u65E0\u6CD5|\u62D2\u7EDD)' -or
-        $_ -match '(?i)(no installed package found|requires? interaction|interactive.*required|requires? user (input|action)|agreement (not|was not|is not) accepted|accept.*(source|package)?\s*agreement|agreement.*required|network (reset|timeout|unreachable)|connection reset|reset by peer|timed out|timeout|administrator privileges|requires? elevation|elevation required|run as administrator|not found|no matching package)'
+        $_ -match '(?i)(error|failed|failure|unable|cannot|refused|denied|abandoned|0x[0-9a-f]{6,}|\u9519\u8BEF|\u5931\u8D25|\u65E0\u6CD5|\u62D2\u7EDD)' -or
+        $_ -match '(?i)(no installed package found|requires? interaction|interactive.*required|requires? user (input|action)|agreement (not|was not|is not) accepted|accept.*(source|package)?\s*agreement|agreement.*required|network (reset|timeout|unreachable)|connection reset|reset by peer|timed out|timeout|administrator privileges|requires? elevation|elevation required|run as administrator|not found|no matching package|reboot required|restart required|must be closed|another installation|hash mismatch|signature.*(invalid|failed))'
     })
     if ($errorLines.Count -eq 0) { return '' }
     $summary = ($errorLines | Select-Object -Last 3) -join ' | '
@@ -2351,6 +2496,7 @@ function Get-SUStaleArpEvidence {
     $evidence = New-Object 'System.Collections.Generic.List[string]'
     $fileVersions = New-Object 'System.Collections.Generic.List[string]'
     $filesChecked = 0
+    $targetVersionReached = $false
     if ($OutputText -match '(?i)0 changes to ARP were observed') { $evidence.Add('winget_arp_unchanged') }
     if ($null -ne $VerificationDetail) {
         $arp = ''
@@ -2410,10 +2556,18 @@ function Get-SUStaleArpEvidence {
                     $versionText = ([string]$candidateVersion).Trim()
                     if ([string]::IsNullOrWhiteSpace($versionText)) { continue }
                     if ($null -eq (ConvertTo-SUVersionParts -Text $versionText)) { continue }
-                    if (-not $fileVersions.Contains($versionText)) { $fileVersions.Add($versionText) }
-                    if (-not [string]::IsNullOrWhiteSpace($FromVersion)) {
-                        $fileCompare = Compare-SUVersionText -Left $versionText -Right $FromVersion
+                    $normalizedFileVersion = ConvertTo-SUNormalizedFileVersionText -Text $versionText
+                    if ([string]::IsNullOrWhiteSpace($normalizedFileVersion)) { continue }
+                    if (-not $fileVersions.Contains($normalizedFileVersion)) { $fileVersions.Add($normalizedFileVersion) }
+                    $aheadOfFrom = $true
+                    $fromIsUnknown = ([string]::IsNullOrWhiteSpace($FromVersion) -or $FromVersion.Trim().Equals('Unknown', [StringComparison]::OrdinalIgnoreCase))
+                    if (-not $fromIsUnknown) {
+                        $fileCompare = Compare-SUVersionText -Left $normalizedFileVersion -Right $FromVersion
                         if ($null -ne $fileCompare -and $fileCompare -gt 0) { $evidence.Add('file_version_ahead') }
+                        if ($null -eq $fileCompare -or $fileCompare -le 0) { $aheadOfFrom = $false }
+                    }
+                    if ($aheadOfFrom -and (Test-SUFileVersionCoversTarget -FileVersion $normalizedFileVersion -TargetVersion $ToVersion)) {
+                        $targetVersionReached = $true
                     }
                 }
             }
@@ -2432,10 +2586,11 @@ function Get-SUStaleArpEvidence {
     catch { }
     $uniqueEvidence = @($evidence.ToArray() | Select-Object -Unique)
     return [pscustomobject]@{
-        Suspected    = ($uniqueEvidence.Count -gt 0)
-        Evidence     = $uniqueEvidence
-        FileVersions = @($fileVersions.ToArray())
-        FilesChecked = $filesChecked
+        Suspected           = ($uniqueEvidence.Count -gt 0)
+        Evidence            = $uniqueEvidence
+        FileVersions        = @($fileVersions.ToArray())
+        FilesChecked        = $filesChecked
+        TargetVersionReached = [bool]$targetVersionReached
     }
 }
 
@@ -2537,12 +2692,20 @@ function Invoke-SUPackageUpdate {
         }
     }
 
-    $winget = Get-SUWingetExecutable
+    $winget = $null
+    $args = $null
     try {
+        $winget = Get-SUWingetExecutable
         $args = @(Get-SUPackageUpdateArguments -Package $Package -Config $Config)
     }
     catch {
-        return (New-SUFailedPackageUpdateResult -Package $Package -ErrorCode 'winget_failed' -ErrorText (Get-SUErrorSummary -Text ([string]$_.Exception.Message)) -StartedAtUtc $startedAt -Watch $watch)
+        $rawError = ([string]$_.Exception.Message) -replace '[\r\n]+', ' '
+        $rawError = $rawError.Trim()
+        $failureCode = 'winget_failed'
+        if ($rawError -match '(?i)untrusted|outside the trusted WindowsApps|allowUntrustedPath') { $failureCode = 'winget_untrusted_path' }
+        elseif ($rawError -match '(?i)winget\.exe.*(not found|missing)|not be found|missing.*winget') { $failureCode = 'winget_missing' }
+        if ([string]::IsNullOrWhiteSpace($rawError)) { $rawError = Get-SUReasonTextSafe -Code $failureCode }
+        return (New-SUFailedPackageUpdateResult -Package $Package -ErrorCode $failureCode -ErrorText $rawError -StartedAtUtc $startedAt -Watch $watch)
     }
     $id = [Guid]::NewGuid().ToString('N')
     $stdoutPath = Join-Path (Get-SUPath 'temp') "winget-$id.out"
@@ -2597,6 +2760,8 @@ function Invoke-SUPackageUpdate {
     $idleThresholdSeconds = [double]$Config.monitor.idleThresholdMinutes * 60.0
     $interrupted = $false
     $interruptReason = $null
+    $loggedInterruptReason = $null
+    $safeCancelAttempted = $false
     $timedOut = $false
     $safeCancelRequested = $false
     $safeCancelIds = @($Config.interruption.safeCancelPackageIds)
@@ -2628,10 +2793,14 @@ function Invoke-SUPackageUpdate {
                 }
             }
             if ($interrupted) {
-                Write-SULog -Event 'user_interrupt_waiting' -Config $Config -Data @{
-                    package_id = $Package.Id; process_id = $process.Id; reason = $interruptReason
+                if ($loggedInterruptReason -ne $interruptReason) {
+                    $loggedInterruptReason = $interruptReason
+                    Write-SULog -Event 'user_interrupt_waiting' -Config $Config -Data @{
+                        package_id = $Package.Id; process_id = $process.Id; reason = $interruptReason
+                    }
                 }
-                if (($safeCancelIds -contains [string]$Package.Id)) {
+                if (-not $safeCancelAttempted -and ($safeCancelIds -contains [string]$Package.Id)) {
+                    $safeCancelAttempted = $true
                     $requested = $false
                     try { $requested = $process.CloseMainWindow() } catch { }
                     if ($requested) {
@@ -2648,6 +2817,7 @@ function Invoke-SUPackageUpdate {
     $combined = ''
     $rawStdOut = ''
     $rawStdErr = ''
+    $timedOutProcessLeaking = $false
     if (-not $timedOut) {
         try { $process.WaitForExit() } catch { }
         try {
@@ -2663,10 +2833,12 @@ function Invoke-SUPackageUpdate {
         Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue
     }
     else {
+        $timedOutProcessLeaking = [bool](Stop-SUWingetProcessTree -Process $process)
         if ($null -ne $progressState) { try { Read-SUWingetProgressOutput -State $progressState -Flush } catch { } }
         $rawStdOut = Read-SUTextFileAuto -Path $stdoutPath
         $rawStdErr = Read-SUTextFileAuto -Path $stderrPath
         $combined = $rawStdOut + "`n" + $rawStdErr
+        if (-not $timedOutProcessLeaking) { Remove-Item -LiteralPath $stdoutPath, $stderrPath -Force -ErrorAction SilentlyContinue }
     }
     $endedAt = Get-SUNowUtcString
 
@@ -2698,6 +2870,7 @@ function Invoke-SUPackageUpdate {
     $verificationEvidence = @()
     $staleArpSuspected = $false
     $staleArpAccepted = $false
+    $staleArpTargetReached = $false
     $acceptedStaleErrorCode = $null
     if ($null -ne $installDetail) {
         if ($null -ne $installDetail.PSObject.Properties['Basis'] -and -not [string]::IsNullOrWhiteSpace([string]$installDetail.Basis)) {
@@ -2714,14 +2887,16 @@ function Invoke-SUPackageUpdate {
     $afterText = if ($null -ne $afterVersion) { ConvertTo-SUOptionalText $afterVersion } else { '' }
     $normalizedCombined = Remove-SUAnsiText -Text ([string]$combined)
 
+    $noApplicableText = ($normalizedCombined -match '(?i)No applicable (update|installer) found|No installed package found matching input criteria|No package found matching input criteria')
+    $noApplicableExit = ($null -ne $exitCode -and [int]$exitCode -eq -1978335189)
     if ($timedOut) {
         $errorCode = 'package_timeout'
     }
+    elseif ($noApplicableText -or $noApplicableExit) {
+        $errorCode = 'no_applicable_update'
+        $status = 'skipped'
+    }
     elseif ($exitCode -eq 0) {
-        if ($normalizedCombined -match '(?i)No applicable (update|installer) found') {
-            $errorCode = 'no_applicable_update'
-        }
-        else {
             $fromIsUnknown = ([string]::IsNullOrWhiteSpace($fromVersion) -or $fromVersion.Equals('Unknown', [StringComparison]::OrdinalIgnoreCase))
             $toIsUnknown = ([string]::IsNullOrWhiteSpace($toVersion) -or $toVersion.Equals('Unknown', [StringComparison]::OrdinalIgnoreCase))
 
@@ -2749,8 +2924,17 @@ function Invoke-SUPackageUpdate {
                         if ($null -ne $staleEvidenceResult) {
                             $verificationEvidence = @($staleEvidenceResult.Evidence)
                             if ([bool]$staleEvidenceResult.Suspected) { $staleArpSuspected = $true }
+                            if ($null -ne $staleEvidenceResult.PSObject.Properties['TargetVersionReached'] -and [bool]$staleEvidenceResult.TargetVersionReached) {
+                                $staleArpTargetReached = $true
+                            }
                         }
-                        if ($staleArpSuspected) { $errorCode = 'version_unverified_stale_arp' }
+                        if ($staleArpTargetReached) {
+                            $status = 'success'
+                            $verification = 'stale_arp_file_version'
+                            $verificationBasis = 'stale_arp_file_version'
+                            $errorCode = $null
+                        }
+                        elseif ($staleArpSuspected) { $errorCode = 'version_unverified_stale_arp' }
                         else { $errorCode = 'version_not_changed' }
                     }
                     else {
@@ -2782,7 +2966,6 @@ function Invoke-SUPackageUpdate {
                     $errorCode = 'version_unverified'
                 }
             }
-        }
     }
     else {
         $errorCode = 'winget_failed'
@@ -2799,6 +2982,8 @@ function Invoke-SUPackageUpdate {
 
     $processId = $null
     try { $processId = $process.Id } catch { }
+    $leavingProcess = [bool]($timedOut -and $timedOutProcessLeaking)
+    if ($timedOut -and -not $timedOutProcessLeaking) { $processId = $null }
     try { $process.Dispose() } catch { }
     $reasonText = ''
     if (-not [string]::IsNullOrWhiteSpace($errorCode)) { $reasonText = Get-SUReasonTextSafe -Code $errorCode }
@@ -2842,6 +3027,7 @@ function Invoke-SUPackageUpdate {
     [void]$transcript.AppendLine("verification_raw_list=$verificationRawList")
     [void]$transcript.AppendLine("verification_evidence=$(@($verificationEvidence) -join ',')")
     [void]$transcript.AppendLine("stale_arp_suspected=$([bool]$staleArpSuspected)")
+    [void]$transcript.AppendLine("stale_arp_target_reached=$([bool]$staleArpTargetReached)")
     [void]$transcript.AppendLine("stale_arp_accepted=$([bool]$staleArpAccepted)")
     [void]$transcript.AppendLine("accepted_stale_arp_error_code=$(if ($null -ne $acceptedStaleErrorCode) { $acceptedStaleErrorCode } else { '' })")
     [void]$transcript.AppendLine("running_processes_before=$(@($runningProcessesBefore) -join ',')")
@@ -2860,6 +3046,7 @@ function Invoke-SUPackageUpdate {
         verification = $verification; verification_basis = $verificationBasis
         verification_evidence = (@($verificationEvidence) -join ',')
         stale_arp_suspected = [bool]$staleArpSuspected; stale_arp_accepted = [bool]$staleArpAccepted
+        stale_arp_target_reached = [bool]$staleArpTargetReached
         running_processes_before = (@($runningProcessesBefore) -join ',')
         reason_text = $reasonText
     }
@@ -2883,7 +3070,7 @@ function Invoke-SUPackageUpdate {
         EndedAtUtc          = $endedAt
         DurationSeconds     = $durationSeconds
         TimedOut            = $timedOut
-        LeavingProcess      = $timedOut
+        LeavingProcess      = $leavingProcess
         ProcessId           = $processId
         UserInterrupted     = $interrupted
         InterruptReason     = $interruptReason
@@ -2896,6 +3083,7 @@ function Invoke-SUPackageUpdate {
         RunningProcessesBefore = @($runningProcessesBefore)
         StaleArpSuspected   = [bool]$staleArpSuspected
         StaleArpAccepted    = [bool]$staleArpAccepted
+        StaleArpTargetReached = [bool]$staleArpTargetReached
         AcceptedStaleArpErrorCode = $acceptedStaleErrorCode
     }
 }

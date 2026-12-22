@@ -99,6 +99,7 @@ function Remove-TestTree {
 $originalElevated = Get-ModuleFunctionBody 'Test-SUElevated'
 $originalStart = Get-ModuleFunctionBody 'Invoke-SUStartProcess'
 $originalAdminSid = Get-ModuleFunctionBody 'Get-SUAdministratorsSid'
+$originalRuntimeAllowed = Get-ModuleFunctionBody 'Test-SUElevationRuntimeAllowed'
 $originalCancelFile = $env:SILENTUPDATE_ELEVATION_CANCEL_FILE
 $originalCancelTtl = $env:SILENTUPDATE_ELEVATION_CANCEL_TTL_SECONDS
 $originalChildTimeout = $env:SILENTUPDATE_CLI_ELEVATION_TIMEOUT_SECONDS
@@ -116,6 +117,11 @@ try {
     $fakeScript = Join-Path $root 'fake-cli.ps1'
     [IO.File]::WriteAllText($fakeScript, "param([string]`$Command='',[Parameter(ValueFromRemainingArguments=`$true)][string[]]`$Rest=@())`r`nWrite-Host ('CHILD:' + `$Command)`r`nexit 0`r`n", (New-Object Text.UTF8Encoding($false)))
 
+    Invoke-SecurityTest 'Unprotected user-writable runtime is never allowed to self-elevate' {
+        Assert-True (-not (Test-SUElevationRuntimeAllowed -RuntimeRoot $root -ScriptPath $fakeScript)) 'User-writable temp runtime was accepted for self-elevation.'
+    }
+
+    Set-ModuleFunction 'Test-SUElevationRuntimeAllowed' { param([string]$RuntimeRoot, [string]$ScriptPath) return $true }
     Set-ModuleFunction 'Test-SUElevated' { return $false }
     $global:SUSecMock = @{ Calls = 0; LastArgumentList = ''; Tampers = 0; ThrowCancel = $false; SleepMs = 0 }
 
@@ -248,6 +254,32 @@ try {
         }
     }
 
+    Invoke-SecurityTest 'Staged code tree stays protected when reinstalling with admin mode off' {
+        $srcRoot = Join-Path $tempBase 'protect-src'
+        $runtimeRoot = Join-Path $tempBase 'protect-runtime'
+        [void](New-Item -ItemType Directory -Path (Join-Path $srcRoot 'src\SilentUpdate\Private') -Force)
+        [void](New-Item -ItemType Directory -Path (Join-Path $srcRoot 'scripts') -Force)
+        [void](New-Item -ItemType Directory -Path (Join-Path $srcRoot 'resources') -Force)
+        [void](New-Item -ItemType Directory -Path (Join-Path $runtimeRoot 'scripts') -Force)
+        [void](New-Item -ItemType Directory -Path (Join-Path $runtimeRoot 'modules') -Force)
+        [void](New-Item -ItemType Directory -Path (Join-Path $runtimeRoot 'resources') -Force)
+        [IO.File]::WriteAllText((Join-Path $srcRoot 'src\SilentUpdate\Private\Cli.ps1'), 'x', (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText((Join-Path $srcRoot 'scripts\start-hidden.vbs'), 'x', (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText((Join-Path $srcRoot 'resources\messages.json'), '{}', (New-Object Text.UTF8Encoding($false)))
+        Set-ModuleFunction 'Get-SUAdministratorsSid' { return [Security.Principal.WindowsIdentity]::GetCurrent().User }
+        try {
+            Set-SUAdminProtectedRuntimeAcl -RuntimeRoot $runtimeRoot
+            Copy-SURuntimeFiles -SourceRoot $srcRoot -RuntimeRoot $runtimeRoot -ProtectCodeTree
+            Assert-True (Test-SUPathTreeAclPolicy -Root (Join-Path $runtimeRoot 'modules\SilentUpdate') -Mode 'Code') 'Reinstalled modules tree lost code ACL protection.'
+            Assert-True (Test-SUPathTreeAclPolicy -Root (Join-Path $runtimeRoot 'scripts') -Mode 'Code') 'Reinstalled scripts tree lost code ACL protection.'
+            Assert-True (Test-SUPathTreeAclPolicy -Root (Join-Path $runtimeRoot 'resources') -Mode 'Code') 'Reinstalled resources tree lost code ACL protection.'
+            Assert-True (Test-SUAdminProtectedRuntimeForHighestTask -RuntimeRoot $runtimeRoot) 'Protected runtime failed verification after reinstall.'
+        }
+        finally {
+            Set-ModuleFunction 'Get-SUAdministratorsSid' $originalAdminSid
+        }
+    }
+
     Invoke-SecurityTest 'BackendService compiles with C# 5 and enforces elevation guards' {
         $csc = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
         if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) {
@@ -360,6 +392,7 @@ finally {
     Set-ModuleFunction 'Test-SUElevated' $originalElevated
     Set-ModuleFunction 'Invoke-SUStartProcess' $originalStart
     Set-ModuleFunction 'Get-SUAdministratorsSid' $originalAdminSid
+    Set-ModuleFunction 'Test-SUElevationRuntimeAllowed' $originalRuntimeAllowed
     Remove-Variable -Name SUSecMock -Scope Global -ErrorAction SilentlyContinue
     if ($null -eq $originalCancelFile) { Remove-Item Env:\SILENTUPDATE_ELEVATION_CANCEL_FILE -ErrorAction SilentlyContinue }
     else { $env:SILENTUPDATE_ELEVATION_CANCEL_FILE = $originalCancelFile }

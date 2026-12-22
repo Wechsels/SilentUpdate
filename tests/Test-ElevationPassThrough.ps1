@@ -89,11 +89,13 @@ function New-TestRoot {
 $originalElevated = Get-ModuleFunctionBody 'Test-SUElevated'
 $originalStart = Get-ModuleFunctionBody 'Invoke-SUStartProcess'
 $originalCycle = Get-ModuleFunctionBody 'Invoke-SUMonitorCycle'
+$originalRuntimeAllowed = Get-ModuleFunctionBody 'Test-SUElevationRuntimeAllowed'
 $originalCancelFile = $env:SILENTUPDATE_ELEVATION_CANCEL_FILE
 
 try {
     [void](New-Item -ItemType Directory -Path $tempBase -Force)
     $env:SILENTUPDATE_ELEVATION_CANCEL_FILE = Join-Path $tempBase 'cancel-cache.json'
+    Set-ModuleFunction 'Test-SUElevationRuntimeAllowed' { param([string]$RuntimeRoot, [string]$ScriptPath) return $true }
 
     $root = New-TestRoot 'elevation'
     $config = Read-SUConfig
@@ -310,6 +312,7 @@ finally {
     Set-ModuleFunction 'Test-SUElevated' $originalElevated
     Set-ModuleFunction 'Invoke-SUStartProcess' $originalStart
     Set-ModuleFunction 'Invoke-SUMonitorCycle' $originalCycle
+    Set-ModuleFunction 'Test-SUElevationRuntimeAllowed' $originalRuntimeAllowed
     Remove-Variable -Name SUCycleMock -Scope Global -ErrorAction SilentlyContinue
     Remove-Item Env:\SU_TEST_ELEV_EXIT -ErrorAction SilentlyContinue
     if ($null -eq $originalCancelFile) { Remove-Item Env:\SILENTUPDATE_ELEVATION_CANCEL_FILE -ErrorAction SilentlyContinue }

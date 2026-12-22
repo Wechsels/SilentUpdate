@@ -1349,16 +1349,18 @@ namespace SilentUpdateTray
             lock (runtimeLock) runtime = info;
             adminModeEnabled = IsElevationEnabledAt(info.ConfigPath);
 
-            if (adminModeEnabled && !processElevated && !AppEnvironment.TestMode)
+            bool requiresProtectedRuntime = !processElevated && !AppEnvironment.TestMode &&
+                (adminModeEnabled || IsExpectedAdminRuntimeRoot(info.RootPath));
+            if (requiresProtectedRuntime)
             {
                 string protectionError = null;
-                if (!IsExpectedAdminRuntimeRoot(info.RootPath))
+                if (adminModeEnabled && !IsExpectedAdminRuntimeRoot(info.RootPath))
                 {
                     protectionError = "管理员模式后台目录必须位于受保护的系统目录：" + info.RootPath;
                 }
                 else if (!PathAclGuard.IsRuntimeAdminProtected(info.RootPath))
                 {
-                    protectionError = "管理员模式后台目录权限未受保护，需要管理员授权修复：" + info.RootPath;
+                    protectionError = (adminModeEnabled ? "管理员模式后台目录权限未受保护，需要管理员授权修复：" : "后台目录权限未受保护，需要管理员授权修复：") + info.RootPath;
                 }
                 if (protectionError != null)
                 {
@@ -1492,7 +1494,7 @@ namespace SilentUpdateTray
             }
         }
 
-        internal CliResult InstallEmbedded(string runtimeRoot, string seedConfigPath, string seedDataRoot, Action<string> log, string taskNameOverride)
+        internal CliResult InstallEmbedded(string runtimeRoot, string seedConfigPath, string seedDataRoot, Action<string> log, string taskNameOverride, string previousRuntimeRoot = null)
         {
             // Elevated installs must never load scripts from a user-writable directory.
             bool elevatedInstall = ElevationHelper.IsProcessElevated() && !AppEnvironment.TestMode;
@@ -1573,6 +1575,7 @@ namespace SilentUpdateTray
                     + " -UserId " + Quote(user) + " -SkipStart";
                 if (!string.IsNullOrEmpty(seedConfigPath)) args += " -SeedConfigPath " + Quote(seedConfigPath);
                 if (!string.IsNullOrEmpty(seedDataRoot)) args += " -SeedDataRoot " + Quote(seedDataRoot);
+                if (!string.IsNullOrEmpty(previousRuntimeRoot)) args += " -PreviousRuntimeRoot " + Quote(previousRuntimeRoot);
                 if (AppEnvironment.TestMode)
                 {
                     // Scheduler integration is tested separately with an isolated task.
@@ -2958,10 +2961,12 @@ namespace SilentUpdateTray
                 originalRunValue = AppEnvironment.GetRunValue();
                 hasOriginalMetadata = BackendService.TryReadOriginalAdminMetadata(info, out originalMetadataRunLevel, out originalMetadataElevated);
                 hadRepairMarker = BackendService.HasAdminRepairMarker(info.RootPath);
+                string previousRuntimeRoot = null;
+                if (!string.Equals(installRoot, info.RootPath, StringComparison.OrdinalIgnoreCase)) previousRuntimeRoot = info.RootPath;
                 CliResult install = service.InstallEmbedded(installRoot, seedConfigPath, seedDataRoot, delegate(string text)
                 {
                     AppEnvironment.WriteTrayLog("elevation helper install: " + text);
-                }, helperTaskName);
+                }, helperTaskName, previousRuntimeRoot);
                 if (!install.Success)
                 {
                     string detail = (install.Combined ?? "").Trim();
@@ -2975,9 +2980,11 @@ namespace SilentUpdateTray
                     throw new InvalidOperationException("后台运行时未就绪。");
                 }
                 enabled = BackendService.IsElevationEnabledAt(refreshed.ConfigPath);
-                if (enabled && !AppEnvironment.TestMode && !PathAclGuard.IsRuntimeAdminProtected(refreshed.RootPath))
+                if (!AppEnvironment.TestMode &&
+                    (enabled || BackendService.IsExpectedAdminRuntimeRoot(refreshed.RootPath)) &&
+                    !PathAclGuard.IsRuntimeAdminProtected(refreshed.RootPath))
                 {
-                    throw new InvalidOperationException("管理员模式后台目录权限未受保护：" + refreshed.RootPath);
+                    throw new InvalidOperationException("后台目录权限未受保护：" + refreshed.RootPath);
                 }
                 string metadataError;
                 if (!BackendService.VerifyInstallMetadata(refreshed, enabled, out metadataError))
@@ -3083,6 +3090,22 @@ namespace SilentUpdateTray
                     name.IndexOf("pwsh", StringComparison.OrdinalIgnoreCase) >= 0;
             }
             catch { return false; }
+        }
+
+        private static string BuildWindowsPowerShellModulePath()
+        {
+            List<string> parts = new List<string>();
+            try
+            {
+                string documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                if (!string.IsNullOrEmpty(documents)) parts.Add(Path.Combine(documents, "WindowsPowerShell\\Modules"));
+                string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                if (!string.IsNullOrEmpty(programFiles)) parts.Add(Path.Combine(programFiles, "WindowsPowerShell\\Modules"));
+                string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                if (!string.IsNullOrEmpty(windows)) parts.Add(Path.Combine(windows, "system32\\WindowsPowerShell\\v1.0\\Modules"));
+            }
+            catch { }
+            return string.Join(";", parts.ToArray());
         }
 
         public static CliResult Run(string fileName, string arguments, int timeoutMilliseconds)
@@ -3311,6 +3334,16 @@ namespace SilentUpdateTray
                 start.RedirectStandardOutput = true;
                 start.RedirectStandardError = true;
                 if (markUtf8 || preferUtf8) start.EnvironmentVariables["SILENTUPDATE_UTF8"] = "1";
+                try
+                {
+                    string exeName = Path.GetFileName(fileName) ?? "";
+                    if (exeName.Equals("powershell.exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string defaultModulePath = BuildWindowsPowerShellModulePath();
+                        if (!string.IsNullOrEmpty(defaultModulePath)) start.EnvironmentVariables["PSModulePath"] = defaultModulePath;
+                    }
+                }
+                catch { }
                 try
                 {
                     string processTemp = AppEnvironment.TestMode ? Path.Combine(AppEnvironment.TestRoot, ".process-temp") : Path.GetTempPath();

@@ -12,7 +12,8 @@ function Register-SUMonitorTask {
         [Parameter(Mandatory = $true)][string]$RuntimeRoot,
         [Parameter(Mandatory = $true)][string]$TaskName,
         [Parameter(Mandatory = $true)][object]$Config,
-        [string]$UserId = "$env:USERDOMAIN\$env:USERNAME"
+        [string]$UserId = "$env:USERDOMAIN\$env:USERNAME",
+        [string]$PreviousRuntimeRoot
     )
 
     $root = [IO.Path]::GetFullPath($RuntimeRoot).TrimEnd('\')
@@ -46,7 +47,13 @@ function Register-SUMonitorTask {
 
     $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
     if ($existing -and -not (Test-SUMonitorTaskOwner -Task $existing -RuntimeRoot $root)) {
-        throw "Refusing to overwrite an unrelated scheduled task: $TaskName"
+        $ownedByPrevious = $false
+        if (-not [string]::IsNullOrWhiteSpace($PreviousRuntimeRoot)) {
+            try { $ownedByPrevious = Test-SUMonitorTaskOwner -Task $existing -RuntimeRoot $PreviousRuntimeRoot } catch { $ownedByPrevious = $false }
+        }
+        if (-not $ownedByPrevious) {
+            throw "Refusing to overwrite an unrelated scheduled task: $TaskName"
+        }
     }
     Register-ScheduledTask -TaskName $TaskName -TaskPath '\' -Action $action `
         -Trigger @($logonTrigger, $repeatTrigger) -Settings $settings -Principal $principal `

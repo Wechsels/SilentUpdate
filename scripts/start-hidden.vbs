@@ -5,10 +5,6 @@ Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
-markerPath = fso.BuildPath(fso.GetParentFolderName(scriptDir), "monitor.suspended")
-If fso.FileExists(markerPath) Then
-    If IsSuspendedValid(markerPath) Then WScript.Quit 0
-End If
 powershell = shell.ExpandEnvironmentStrings("%SystemRoot%") & "\System32\WindowsPowerShell\v1.0\powershell.exe"
 monitorScript = scriptDir & "\monitor.ps1"
 

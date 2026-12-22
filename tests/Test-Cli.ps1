@@ -1045,7 +1045,9 @@ try {
         Assert-True ($null -ne $failAfter -and [string]$failAfter.Status -eq 'failed' -and [int]$failAfter.AttemptsToday -eq 1 -and [int]$failAfter.TotalAttempts -eq 1) 'Failed selected item should remain queued with updated attempts.'
         Assert-True ([string]$failAfter.LastErrorText -eq 'mock package failure' -and [string]$failAfter.Source -eq 'winget') 'Failed selected item should retain source and error.'
         $history = Read-JsonFileForTest -Path (Join-Path $updateRuntime 'history.json')
-        Assert-True (@($history.entries).Count -eq 2) 'Failure selection should record success and failure history entries.'
+        $historyEntries = @($history.entries)
+        Assert-True ($historyEntries.Count -eq 3) "Failure selection should record success, failure and rejected-selection history entries, got $($historyEntries.Count)."
+        Assert-True (@($historyEntries | Where-Object { [string]$_.Status -eq 'skipped' -and [string]$_.PackageId -eq 'Unknown.App' -and [string]$_.ReasonCode -eq 'unknown_id' }).Count -eq 1) 'Rejected manual selection must be recorded as a skipped history entry.'
     }
 
     Invoke-Test 'update reports blocked safety and discovery failure without errors or queue changes' {

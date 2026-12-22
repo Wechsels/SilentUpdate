@@ -21,6 +21,22 @@ function Test-SUPathSameOrChild {
     return $childPath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
 }
 
+function Test-SUMachineWidePath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $full = Get-SUNormalizedPath -Path $Path
+    foreach ($root in @(
+            [Environment]::GetFolderPath('CommonApplicationData'),
+            [Environment]::GetFolderPath('ProgramFiles'),
+            [Environment]::GetFolderPath('ProgramFilesX86'),
+            [Environment]::GetFolderPath('Windows'))) {
+        if ([string]::IsNullOrWhiteSpace($root)) { continue }
+        $normalizedRoot = Get-SUNormalizedPath -Path $root
+        if ($full.Equals($normalizedRoot, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        if ($full.StartsWith($normalizedRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
 function Assert-SUProtectedRuntimePath {
     param([Parameter(Mandatory = $true)][string]$RuntimeRoot)
 
@@ -178,11 +194,12 @@ function Wait-SUServiceQuiescent {
         [int]$TimeoutSeconds = 45
     )
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    while ($watch.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+    while ($true) {
         if ((Test-SUResourceLockAvailable -Kind 'Monitor' -RootPath $RuntimeRoot) -and
             (Test-SUResourceLockAvailable -Kind 'Maintenance' -RootPath $RuntimeRoot)) {
             return $true
         }
+        if ($TimeoutSeconds -le 0 -or $watch.Elapsed.TotalSeconds -ge $TimeoutSeconds) { break }
         Start-Sleep -Milliseconds 500
     }
     return $false
@@ -249,7 +266,8 @@ function Write-SUCliShim {
 function Copy-SURuntimeFiles {
     param(
         [Parameter(Mandatory = $true)][string]$SourceRoot,
-        [Parameter(Mandatory = $true)][string]$RuntimeRoot
+        [Parameter(Mandatory = $true)][string]$RuntimeRoot,
+        [switch]$ProtectCodeTree
     )
     $source = Get-SUNormalizedPath -Path $SourceRoot
     $runtime = Get-SUNormalizedPath -Path $RuntimeRoot
@@ -313,6 +331,20 @@ function Copy-SURuntimeFiles {
         Copy-Item -Path (Join-Path $sourceScripts '*') -Destination (Join-Path $staging 'scripts') -Recurse -Force
         Copy-Item -Path (Join-Path $sourceResources '*') -Destination (Join-Path $staging 'resources') -Recurse -Force
         Assert-SUNoReparsePoints -Path $staging
+        if ($ProtectCodeTree) {
+            # Protect the staged code before it is moved into the live tree so the replacement
+            # never leaves a window where an unprivileged user can tamper with module files.
+            $protectAdmin = Get-SUAdministratorsSid
+            $protectSystem = Get-SUSystemSid
+            $protectUser = Get-SUInteractiveUserSid
+            if ($null -eq $protectUser) { throw 'Unable to determine the interactive user SID.' }
+            foreach ($stagedName in @('SilentUpdate', 'scripts', 'resources')) {
+                $stagedRoot = Join-Path $staging $stagedName
+                if (Test-Path -LiteralPath $stagedRoot) {
+                    Set-SUCodeTreeAcl -Root $stagedRoot -AdminSid $protectAdmin -SystemSid $protectSystem -UserSid $protectUser
+                }
+            }
+        }
 
         [void](New-Item -ItemType Directory -Path $backup -Force)
         $pairs = @(
@@ -442,7 +474,10 @@ function Set-SUExplicitPathAcl {
         try { $acl.SetOwner([System.Security.Principal.SecurityIdentifier]$Owner) }
         catch { throw ("Unable to set owner on '{0}': {1}" -f $Path, $_.Exception.Message) }
     }
-    try { Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop }
+    try {
+        if ($IsDirectory) { (New-Object IO.DirectoryInfo($Path)).SetAccessControl($acl) }
+        else { (New-Object IO.FileInfo($Path)).SetAccessControl($acl) }
+    }
     catch { throw ("Unable to set ACL on '{0}': {1}" -f $Path, $_.Exception.Message) }
 }
 
@@ -714,7 +749,8 @@ function Install-SUDeployment {
         [switch]$NoTask,
         [switch]$SkipStart,
         [string]$SeedConfigPath,
-        [string]$SeedDataRoot
+        [string]$SeedDataRoot,
+        [string]$PreviousRuntimeRoot
     )
 
     $source = Get-SUNormalizedPath -Path $SourceRoot
@@ -735,10 +771,22 @@ function Install-SUDeployment {
         }
     }
     Assert-SUInstallTarget -RuntimeRoot $runtime
+    $previousRuntime = $null
+    if (-not [string]::IsNullOrWhiteSpace($PreviousRuntimeRoot)) {
+        $previousRuntime = Get-SUNormalizedPath -Path $PreviousRuntimeRoot
+        if ($previousRuntime.Equals($runtime, [StringComparison]::OrdinalIgnoreCase) -or
+            (Test-SUPathSameOrChild -Parent $runtime -Child $previousRuntime) -or
+            (Test-SUPathSameOrChild -Parent $previousRuntime -Child $runtime)) {
+            throw 'PreviousRuntimeRoot must be a separate runtime directory.'
+        }
+    }
     if (-not $NoTask) {
         $task = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
         if ($task -and -not (Test-SUMonitorTaskOwner -Task $task -RuntimeRoot $runtime)) {
-            throw "Refusing to overwrite an unrelated scheduled task: $TaskName"
+            $ownedByPrevious = ($null -ne $previousRuntime) -and (Test-SUMonitorTaskOwner -Task $task -RuntimeRoot $previousRuntime)
+            if (-not $ownedByPrevious) {
+                throw "Refusing to overwrite an unrelated scheduled task: $TaskName"
+            }
         }
     }
 
@@ -748,6 +796,15 @@ function Install-SUDeployment {
         Assert-SUCliShimTarget -CommandDirectory $CommandDirectory
     }
 
+    $elevatedInstall = Test-SUElevated
+    $machineWideRuntime = Test-SUMachineWidePath -Path $runtime
+    $existingProtectedRuntime = $false
+    if (Test-Path -LiteralPath $runtime) {
+        try { $existingProtectedRuntime = Test-SUPathAclPolicy -Path $runtime -IsDirectory $true -Mode 'Root' } catch { $existingProtectedRuntime = $false }
+    }
+    if (-not $NoTask -and $machineWideRuntime -and $existingProtectedRuntime -and -not $elevatedInstall) {
+        throw (Get-SUText 'error.elevation_required_install')
+    }
     $metadataPath = Join-Path $runtime 'install.json'
     $existingMetadata = $null
     $existingConfig = $null
@@ -758,13 +815,38 @@ function Install-SUDeployment {
         Initialize-SUEnvironment -RootPath $runtime
         $existingConfig = Read-SUConfig
     }
-    if (-not $NoTask -and $null -ne $existingConfig -and (Test-SUAdminModeEnabled -Config $existingConfig) -and -not (Test-SUElevated)) {
+    $seedRequiresElevation = $false
+    $validatedSeedConfigText = $null
+    if ($null -eq $existingMetadata -and -not [string]::IsNullOrWhiteSpace($SeedConfigPath) -and (Test-Path -LiteralPath $SeedConfigPath -PathType Leaf)) {
+        try {
+            $seedText = [IO.File]::ReadAllText($SeedConfigPath, (New-Object Text.UTF8Encoding($false)))
+            if (-not [string]::IsNullOrWhiteSpace($seedText)) {
+                $seedConfig = $seedText | ConvertFrom-Json
+                if ($null -eq $seedConfig -or $seedConfig.GetType().FullName -ne 'System.Management.Automation.PSCustomObject') {
+                    throw 'seed configuration root must be a JSON object'
+                }
+                $mergedSeed = Merge-SUObjectDefaults -Defaults (Get-SUDefaultConfig) -Actual $seedConfig
+                Test-SUConfig -Config $mergedSeed
+                $validatedSeedConfigText = $seedText
+                if ((Test-SUAdminModeEnabled -Config $mergedSeed)) { $seedRequiresElevation = $true }
+            }
+        }
+        catch {
+            throw ('Invalid SeedConfigPath: ' + $_.Exception.Message)
+        }
+    }
+    if ($seedRequiresElevation -and -not $NoTask -and -not $elevatedInstall) { throw (Get-SUText 'error.elevation_required_install') }
+    if (-not $NoTask -and $null -ne $existingConfig -and (Test-SUAdminModeEnabled -Config $existingConfig) -and -not $elevatedInstall) {
         throw (Get-SUText 'error.elevation_required_install')
     }
     $stopWaitSeconds = 45
     if ($null -ne $existingMetadata -and $null -ne $existingMetadata.stopWaitSeconds) {
-        $stopWaitSeconds = [int]$existingMetadata.stopWaitSeconds
+        $parsedStopWait = 0
+        if ([int]::TryParse([string]$existingMetadata.stopWaitSeconds, [ref]$parsedStopWait) -and $parsedStopWait -gt 0) {
+            $stopWaitSeconds = $parsedStopWait
+        }
     }
+    $runtimeExistedBefore = Test-Path -LiteralPath $runtime
 
     Initialize-SUEnvironment -RootPath $source
     $needsControlRestore = $false
@@ -781,16 +863,12 @@ function Install-SUDeployment {
             Initialize-SUEnvironment -RootPath $source
         }
 
-        Copy-SURuntimeFiles -SourceRoot $source -RuntimeRoot $runtime
+        Copy-SURuntimeFiles -SourceRoot $source -RuntimeRoot $runtime -ProtectCodeTree:($elevatedInstall -and $machineWideRuntime)
         Initialize-SUEnvironment -RootPath $runtime
         Initialize-SUDirectories
         if ($null -eq $existingMetadata) {
-            if (-not [string]::IsNullOrWhiteSpace($SeedConfigPath) -and (Test-Path -LiteralPath $SeedConfigPath -PathType Leaf)) {
-                $seedText = [IO.File]::ReadAllText($SeedConfigPath, (New-Object Text.UTF8Encoding($false)))
-                if (-not [string]::IsNullOrWhiteSpace($seedText)) {
-                    $null = $seedText | ConvertFrom-Json
-                    [IO.File]::WriteAllText((Join-Path $runtime 'config.json'), $seedText, (New-Object Text.UTF8Encoding($false)))
-                }
+            if (-not [string]::IsNullOrWhiteSpace($validatedSeedConfigText)) {
+                [IO.File]::WriteAllText((Join-Path $runtime 'config.json'), $validatedSeedConfigText, (New-Object Text.UTF8Encoding($false)))
             }
             if (-not [string]::IsNullOrWhiteSpace($SeedDataRoot) -and (Test-Path -LiteralPath $SeedDataRoot -PathType Container)) {
                 foreach ($dataName in @('state.json', 'control.json', 'history.json')) {
@@ -817,6 +895,10 @@ function Install-SUDeployment {
         }
         Write-SUDefaultConfigIfMissing
         $config = Read-SUConfig
+        $needsProtectedAcl = $elevatedInstall -and ((Test-SUAdminModeEnabled -Config $config) -or $machineWideRuntime)
+        if ($needsProtectedAcl) {
+            Set-SUAdminProtectedRuntimeAcl -RuntimeRoot $runtime
+        }
         Initialize-SUStateFileIfMissing
         Initialize-SUControlIfMissing
         Initialize-SUHistoryFileIfMissing
@@ -828,11 +910,14 @@ function Install-SUDeployment {
         $needsControlRestore = $false
     }
     catch {
-        if ($needsControlRestore -and $null -ne $previousStop) {
+        if ($needsControlRestore -and $null -ne $previousStop -and (Test-Path -LiteralPath $runtime)) {
             try {
                 Set-SUControlStopState -RuntimeRoot $runtime -StopRequested $previousStop.StopRequested -StopRequestedAtUtc $previousStop.StopRequestedAtUtc
             }
             catch { }
+        }
+        if ($null -eq $existingMetadata -and -not $runtimeExistedBefore -and (Test-Path -LiteralPath $runtime)) {
+            try { Remove-Item -LiteralPath $runtime -Recurse -Force -ErrorAction SilentlyContinue } catch { }
         }
         throw
     }
@@ -848,7 +933,15 @@ function Install-SUDeployment {
     $commandDirectoryExisted = Test-Path -LiteralPath $CommandDirectory
     $shimPath = Join-Path $CommandDirectory 'silentupdate.cmd'
     $shimExisted = Test-Path -LiteralPath $shimPath
-    $shimPath = Write-SUCliShim -CommandDirectory $CommandDirectory -RuntimeRoot $runtime
+    try {
+        $shimPath = Write-SUCliShim -CommandDirectory $CommandDirectory -RuntimeRoot $runtime
+    }
+    catch {
+        if ($null -eq $existingMetadata -and (Test-Path -LiteralPath $runtime)) {
+            try { Remove-Item -LiteralPath $runtime -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        throw
+    }
 
     $configuredRunLevel = Get-SUMonitorTaskRunLevel -Config $config
     $elevatedMetadata = Test-SUAdminModeEnabled -Config $config
@@ -869,13 +962,16 @@ function Install-SUDeployment {
 
     $taskStatus = $null
     $started = $false
-    $needsProtectedAcl = (Test-SUAdminModeEnabled -Config $config) -and (Test-SUElevated)
     if (-not $NoTask) {
         try {
             if ($needsProtectedAcl) {
                 Set-SUAdminProtectedRuntimeAcl -RuntimeRoot $runtime
             }
-            $taskStatus = Register-SUMonitorTask -RuntimeRoot $runtime -TaskName $TaskName -Config $config -UserId $UserId
+            $taskStatus = Register-SUMonitorTask -RuntimeRoot $runtime -TaskName $TaskName -Config $config -UserId $UserId -PreviousRuntimeRoot $PreviousRuntimeRoot
+            Write-SUJsonAtomic -Path $metadataPath -Object $metadata -Depth 6
+            if ($needsProtectedAcl) {
+                Set-SUAdminProtectedRuntimeAcl -RuntimeRoot $runtime
+            }
         }
         catch {
             if ($null -eq $existingMetadata) {
@@ -895,10 +991,6 @@ function Install-SUDeployment {
                 }
             }
             throw
-        }
-        Write-SUJsonAtomic -Path $metadataPath -Object $metadata -Depth 6
-        if ($needsProtectedAcl) {
-            Set-SUAdminProtectedRuntimeAcl -RuntimeRoot $runtime
         }
         if (-not $SkipStart) {
             $current = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction Stop
@@ -920,6 +1012,10 @@ function Install-SUDeployment {
             if ($null -eq $existingMetadata) {
                 if (-not $shimExisted -and (Test-Path -LiteralPath $shimPath)) {
                     try { Remove-Item -LiteralPath $shimPath -Force -ErrorAction SilentlyContinue } catch { }
+                }
+                if (-not $commandDirectoryExisted -and (Test-Path -LiteralPath $CommandDirectory) -and
+                    @(Get-ChildItem -LiteralPath $CommandDirectory -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+                    try { Remove-Item -LiteralPath $CommandDirectory -Force -ErrorAction SilentlyContinue } catch { }
                 }
                 if (Test-Path -LiteralPath $runtime) {
                     try { Remove-Item -LiteralPath $runtime -Recurse -Force -ErrorAction SilentlyContinue } catch { }
@@ -987,7 +1083,10 @@ function Remove-SUDeployment {
         $effectiveTaskName = [string]$metadata.taskName
     }
     $shimPath = [string]$metadata.commandPath
-    $waitSeconds = if ($WaitTimeoutSeconds -gt 0) { $WaitTimeoutSeconds } else { [int]$metadata.stopWaitSeconds }
+    $waitSeconds = if ($WaitTimeoutSeconds -gt 0) { $WaitTimeoutSeconds } else {
+        $parsedWait = 0
+        if ([int]::TryParse([string]$metadata.stopWaitSeconds, [ref]$parsedWait) -and $parsedWait -gt 0) { $parsedWait } else { 45 }
+    }
 
     $previousStop = Get-SUControlStopState -RuntimeRoot $runtime
     Set-SUControlStopState -RuntimeRoot $runtime -StopRequested $true -StopRequestedAtUtc (Get-SUNowUtcString)
@@ -998,25 +1097,27 @@ function Remove-SUDeployment {
             throw (Get-SUText 'error.uninstall_busy' @($waitSeconds))
         }
 
+        $shimRemoved = $false
+        if (-not [string]::IsNullOrWhiteSpace($shimPath) -and (Test-Path -LiteralPath $shimPath -PathType Leaf)) {
+            $shimText = [IO.File]::ReadAllText($shimPath)
+            $entry = Get-SUShimEntry -RuntimeRoot $runtime
+            $oldEntry = Join-Path $runtime 'scripts\silentupdate.ps1'
+            if ($shimText -match 'SilentUpdate CLI shim' -and
+                ($shimText.IndexOf($entry, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                 $shimText.IndexOf($oldEntry, [StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+                try {
+                    Remove-Item -LiteralPath $shimPath -Force -ErrorAction Stop
+                }
+                catch {
+                    throw ('Unable to remove the SilentUpdate CLI shim: ' + $_.Exception.Message)
+                }
+                $shimRemoved = $true
+            }
+        }
+
         $taskRemoved = 0
         if (-not [string]::IsNullOrWhiteSpace($effectiveTaskName)) {
             $taskRemoved = Unregister-SUMonitorTask -TaskName $effectiveTaskName -RuntimeRoot $runtime -Config $null
-        }
-
-        $shimRemoved = $false
-        if (-not [string]::IsNullOrWhiteSpace($shimPath) -and (Test-Path -LiteralPath $shimPath -PathType Leaf)) {
-            try {
-                $shimText = [IO.File]::ReadAllText($shimPath)
-                $entry = Get-SUShimEntry -RuntimeRoot $runtime
-                $oldEntry = Join-Path $runtime 'scripts\silentupdate.ps1'
-                if ($shimText -match 'SilentUpdate CLI shim' -and
-                    ($shimText.IndexOf($entry, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-                     $shimText.IndexOf($oldEntry, [StringComparison]::OrdinalIgnoreCase) -ge 0)) {
-                    Remove-Item -LiteralPath $shimPath -Force
-                    $shimRemoved = $true
-                }
-            }
-            catch { }
         }
 
         Assert-SUProtectedRuntimePath -RuntimeRoot $runtime
@@ -1029,7 +1130,6 @@ function Remove-SUDeployment {
         }
         Assert-SUNoReparsePoints -Path $runtime
         [void](Read-SUInstallMetadataStrict -RuntimeRoot $runtime)
-        Write-SULog -Event 'uninstall_complete' -Data @{ runtime_root = $runtime; task_name = $effectiveTaskName }
         Remove-Item -LiteralPath $runtime -Recurse -Force
         $restoreStopOnFailure = $false
     }

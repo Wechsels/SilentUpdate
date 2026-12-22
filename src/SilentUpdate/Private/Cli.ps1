@@ -637,6 +637,8 @@ function Show-SUCheck {
                 DiscoverySucceeded = $false
                 DiscoveryErrorCode = 'config_invalid'
                 DiscoveryErrorText = $_.Exception.Message
+                PartialDiscovery   = $false
+                FailedSources      = @()
                 All                = @()
                 Eligible           = @()
                 Skipped            = @()
@@ -658,6 +660,8 @@ function Show-SUCheck {
                 DiscoverySucceeded = $false
                 DiscoveryErrorCode = 'internal_exception'
                 DiscoveryErrorText = $_.Exception.Message
+                PartialDiscovery   = $false
+                FailedSources      = @()
                 All                = @()
                 Eligible           = @()
                 Skipped            = @()

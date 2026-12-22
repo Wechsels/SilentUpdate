@@ -138,6 +138,7 @@
   "reason.version_downgrade": "更新后版本低于更新前版本，疑似发生了降级",
   "reason.version_unparseable": "无法可靠解析版本号，未判定更新成功",
   "reason.version_unverified_stale_arp": "winget 报告成功但 ARP 版本未变化；检测到安装文件或列表版本可能已更新，疑似 ARP 记录陈旧，需人工确认",
+  "reason.already_updated_stale_arp": "安装文件版本已更新，WinGet/ARP 记录陈旧，已跳过重复安装",
   "reason.needs_manual_review": "连续多次更新后版本仍未变化，已暂停自动重试，请人工确认软件状态",
   "reason.unknown_id": "未找到该软件 ID 对应的可更新候选",
   "reason.source_mismatch": "队列中的软件来源与本次检查结果不一致",

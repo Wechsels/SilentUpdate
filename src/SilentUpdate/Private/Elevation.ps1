@@ -154,12 +154,38 @@ function Invoke-SUStartProcess {
     return (Start-Process @parameters)
 }
 
+function Test-SUElevationRuntimeAllowed {
+    param(
+        [string]$RuntimeRoot,
+        [string]$ScriptPath
+    )
+    try {
+        if ([string]::IsNullOrWhiteSpace($RuntimeRoot) -or [string]::IsNullOrWhiteSpace($ScriptPath)) { return $false }
+        $root = Get-SUNormalizedPath -Path $RuntimeRoot
+        $defaultRoot = Get-SUNormalizedPath -Path (Get-SUDefaultRoot)
+        if (-not $root.Equals($defaultRoot, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        $scriptsRoot = Join-Path $root 'scripts'
+        $fullScript = Get-SUNormalizedPath -Path $ScriptPath
+        if (-not (Test-SUPathSameOrChild -Parent $scriptsRoot -Child $fullScript)) { return $false }
+        return (Test-SUAdminProtectedRuntimeForHighestTask -RuntimeRoot $root)
+    }
+    catch { return $false }
+}
+
 function Test-SUUninstallNeedsElevation {
     param(
         [object]$Config,
         [object]$Metadata
     )
-    if (-not (Test-SUAdminModeEnabled -Config $Config)) { return $false }
+    try {
+        $rootPath = Get-SURootPath
+        if ([string]::IsNullOrWhiteSpace($rootPath)) { return $false }
+        $root = Get-SUNormalizedPath -Path $rootPath
+        $defaultRoot = Get-SUNormalizedPath -Path (Get-SUDefaultRoot)
+        if (-not $root.Equals($defaultRoot, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        if (-not (Test-SUAdminProtectedRuntimeForHighestTask -RuntimeRoot $root)) { return $false }
+    }
+    catch { return $false }
     if ($null -ne $Metadata) {
         $runLevelProperty = $Metadata.PSObject.Properties['runLevel']
         if ($null -ne $runLevelProperty -and ([string]$runLevelProperty.Value).Equals('Highest', [StringComparison]::OrdinalIgnoreCase)) {
@@ -182,7 +208,8 @@ function Test-SUUninstallNeedsElevation {
         }
     }
     catch { }
-    return $false
+    # A protected machine-wide runtime may still need elevation if its metadata/task is stale.
+    return $true
 }
 
 function Get-SUElevationCancelCachePath {
@@ -353,7 +380,7 @@ function Invoke-SUSelfElevate {
     $exitPath = Join-Path $tempRoot 'exit.txt'
     $progressPath = Join-Path $tempRoot 'progress.log'
     $resultPath = Join-Path $tempRoot 'result.txt'
-    $childTimeoutSeconds = Get-SUElevationTimeoutSeconds -Name 'SILENTUPDATE_CLI_ELEVATION_TIMEOUT_SECONDS' -Default 3600
+    $childTimeoutSeconds = Get-SUElevationTimeoutSeconds -Name 'SILENTUPDATE_CLI_ELEVATION_TIMEOUT_SECONDS' -Default 86400
     $uacTimeoutSeconds = Get-SUElevationTimeoutSeconds -Name 'SILENTUPDATE_UAC_TIMEOUT_SECONDS' -Default 120
     $deadlineTicks = [DateTime]::UtcNow.AddSeconds($childTimeoutSeconds).Ticks
     $launchDeadlineTicks = [DateTime]::UtcNow.AddSeconds($uacTimeoutSeconds + 5).Ticks
@@ -662,8 +689,9 @@ function Invoke-SUCommandElevation {
     if ($normalizedCommand -ne 'update' -and $normalizedCommand -ne 'uninstall') { return $null }
 
     $config = $null
-    try { $config = Read-SUConfig } catch { return $null }
-    if (-not (Test-SUAdminModeEnabled -Config $config)) { return $null }
+    if ($normalizedCommand -ne 'uninstall') {
+        try { $config = Read-SUConfig } catch { return $null }
+    }
     if (Test-SUElevated) { return $null }
 
     if ($normalizedCommand -eq 'uninstall') {
@@ -671,18 +699,15 @@ function Invoke-SUCommandElevation {
         try { $metadata = Get-SUInstalledMetadata } catch { }
         if (-not (Test-SUUninstallNeedsElevation -Config $config -Metadata $metadata)) { return $null }
     }
+    elseif (-not (Test-SUAdminModeEnabled -Config $config)) {
+        return $null
+    }
     if ([string]::IsNullOrWhiteSpace($ScriptPath)) { return $null }
     try {
         $runtimeRoot = Get-SUNormalizedPath -Path (Get-SURootPath)
-        $defaultRoot = Get-SUNormalizedPath -Path (Get-SUDefaultRoot)
-        if ($runtimeRoot.Equals($defaultRoot, [StringComparison]::OrdinalIgnoreCase)) {
-            $scriptsRoot = Join-Path $runtimeRoot 'scripts'
-            $fullScript = Get-SUNormalizedPath -Path $ScriptPath
-            if (-not (Test-SUPathSameOrChild -Parent $scriptsRoot -Child $fullScript) -or
-                -not (Test-SUAdminProtectedRuntimeForHighestTask -RuntimeRoot $runtimeRoot)) {
-                Write-Host (Get-SUText 'elevation.runtime_untrusted' @($runtimeRoot))
-                return 1
-            }
+        if (-not (Test-SUElevationRuntimeAllowed -RuntimeRoot $runtimeRoot -ScriptPath $ScriptPath)) {
+            Write-Host (Get-SUText 'elevation.runtime_untrusted' @($runtimeRoot))
+            return 1
         }
     }
     catch {

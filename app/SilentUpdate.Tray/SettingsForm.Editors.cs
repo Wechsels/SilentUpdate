@@ -128,9 +128,9 @@ namespace SilentUpdateTray
             Number("schedule.retry.maxDelayMinutes", "最长重试等待（分钟）", "", 1440, 1, 43200);
             Number("schedule.retry.discoveryFailureDelayMinutes", "发现失败等待（分钟）", "", 30, 1, 43200);
             Group("记录保留");
-            Number("history.maxEntries", "历史记录上限", "超过后优先移除最早的记录。", 1000, 1, 10000);
+            Number("history.maxEntries", "历史记录上限", "超过后优先移除最早的记录。", 1000, 1, 100000);
             Number("logging.maxFiles", "保留的旧日志文件数", "", 5, 1, 100);
-            Number("logging.maxFileBytes", "日志大小上限（字节）", "到达上限时新建日志。", 2097152, 1024, 104857600);
+            Number("logging.maxFileBytes", "日志大小上限（字节）", "到达上限时新建日志。", 2097152, 1024, 67108864);
             FinishSheet();
         }
 
@@ -728,6 +728,7 @@ namespace SilentUpdateTray
                     FileSnapshot.RestoreIfUnchanged(info.ConfigPath, writtenConfig, previousConfigBytes);
                 }
                 outcome.Error = ex.Message;
+                outcome.RolledBack = configWritten;
                 return outcome;
             }
 

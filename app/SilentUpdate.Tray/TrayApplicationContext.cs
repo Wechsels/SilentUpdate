@@ -31,7 +31,6 @@ namespace SilentUpdateTray
         private TraySettings settings;
         private SettingsForm form;
         private Icon icon;
-        private Font menuBoldFont;
         private bool ownsIcon;
         private bool autoStartBusy;
         private bool autoStartApplyFailed;
@@ -236,8 +235,6 @@ namespace SilentUpdateTray
             exitItem.Click += delegate { RequestFullExit(); };
             menu.Items.Add(exitItem);
             Theme.StyleMenu(menu);
-            menuBoldFont = new Font(menu.Font, FontStyle.Bold);
-            openItem.Font = menuBoldFont;
             menu.Opening += delegate { UpdateMenuState(); };
             notifyIcon.ContextMenuStrip = menu;
 
@@ -1033,7 +1030,7 @@ namespace SilentUpdateTray
                     target.Dispose();
                 }
             }
-            catch { }
+            catch (Exception ex) { AppEnvironment.WriteTrayLog("exit form close failed: " + ex); }
             form = null;
             try
             {
@@ -1043,7 +1040,6 @@ namespace SilentUpdateTray
             }
             catch { }
             try { menu.Dispose(); } catch { }
-            try { if (menuBoldFont != null) menuBoldFont.Dispose(); } catch { }
             try { if (ownsIcon && icon != null) icon.Dispose(); } catch { }
             try { showEvent.Set(); } catch { }
             try { exitEvent.Set(); } catch { }

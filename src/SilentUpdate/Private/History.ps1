@@ -90,6 +90,15 @@ function Read-SUHistory {
         return $history
     }
     catch {
+        try { Write-SULog -Event 'history_read_failed' -Level 'WARN' -Message ('History file could not be read; preserving a backup before fallback: ' + $_.Exception.Message) } catch { }
+        try {
+            $path = Get-SUPath 'history'
+            if (Test-Path -LiteralPath $path) {
+                $backup = $path + '.corrupt-' + (Get-Date).ToString('yyyyMMdd-HHmmssfff')
+                Copy-Item -LiteralPath $path -Destination $backup -Force -ErrorAction SilentlyContinue
+            }
+        }
+        catch { }
         return (Get-SUDefaultHistory)
     }
 }

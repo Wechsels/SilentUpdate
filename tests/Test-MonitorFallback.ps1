@@ -416,13 +416,30 @@ try {
                 if ($PSBoundParameters.ContainsKey('Id')) { return $null }
                 return @($global:SUMonMockProcesses)
             } $existsProcess
-            Set-ModuleScriptFunction 'Get-CimInstance' { param($ClassName, $Filter, $ErrorAction) return @() } $existsCim
+            Set-ModuleScriptFunction 'Get-CimInstance' {
+                param($ClassName, $Filter, $ErrorAction)
+                if ($ClassName -eq 'Win32_Process' -and $Filter -match "msiexec") { return @($global:SUMonMockMsiProcesses) }
+                return @()
+            } $existsCim
 
             $global:SUMonMockProcesses = @()
+            $global:SUMonMockMsiProcesses = @()
             $idleSources = @(Get-SUConflictSources -Config $config -RootPath $root)
-            Assert-True ($idleSources -contains 'service:msiserver') 'msiserver Running must remain a conflict.'
+            Assert-True (-not ($idleSources -contains 'service:msiserver')) 'Idle msiserver Running must not block maintenance.'
             Assert-True (-not ($idleSources -contains 'service:wuauserv')) 'Idle demand-started wuauserv must not block maintenance.'
 
+            $global:SUMonMockMsiProcesses = @([pscustomobject]@{ ProcessId = 4242; CommandLine = 'msiexec.exe /i "C:\temp\app.msi" /qn' })
+            $msiSources = @(Get-SUConflictSources -Config $config -RootPath $root)
+            Assert-True ($msiSources -contains 'service:msiserver') 'msiserver must conflict while an MSI install is active.'
+            $config.safety.conflicts.processNames = @('msiexec')
+            $global:SUMonMockProcesses = @([pscustomobject]@{ ProcessName = 'msiexec' })
+            $activeSources = @(Get-SUConflictSources -Config $config -RootPath $root)
+            Assert-True ($activeSources -contains 'msiexec') 'Active msiexec install must conflict even when msiserver service is disabled.'
+            $global:SUMonMockMsiProcesses = @([pscustomobject]@{ ProcessId = 4243; CommandLine = 'msiexec.exe /V' })
+            $idleMsiSources = @(Get-SUConflictSources -Config $config -RootPath $root)
+            Assert-True (-not ($idleMsiSources -contains 'msiexec') -and -not ($idleMsiSources -contains 'service:msiserver')) 'Idle msiexec /V service host must not conflict by process name.'
+            $config.safety.conflicts.processNames = @()
+            $global:SUMonMockMsiProcesses = @()
             $global:SUMonMockProcesses = @([pscustomobject]@{ ProcessName = 'TiWorker' })
             $activeSources = @(Get-SUConflictSources -Config $config -RootPath $root)
             Assert-True ($activeSources -contains 'service:wuauserv') 'wuauserv must conflict while a Windows Update installer worker is active.'
@@ -434,6 +451,7 @@ try {
         }
         finally {
             $global:SUMonMockProcesses = @()
+            $global:SUMonMockMsiProcesses = @()
             if ($existsServices) { Set-ModuleScriptFunction 'Get-Service' $originalServices $true } else { Remove-ModuleScriptFunction 'Get-Service' }
             if ($existsCim) { Set-ModuleScriptFunction 'Get-CimInstance' $originalCim $true } else { Remove-ModuleScriptFunction 'Get-CimInstance' }
             if ($existsProcess) { Set-ModuleScriptFunction 'Get-Process' $originalProcess $true } else { Remove-ModuleScriptFunction 'Get-Process' }

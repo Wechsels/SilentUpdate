@@ -326,7 +326,7 @@ function Repair-SUStaleProcessState {
                 elseif ($null -ne $orphanStartText -and $null -ne $s.orphanProcess) {
                     $s.orphanProcess | Add-Member -NotePropertyName 'processStartTimeUtc' -NotePropertyValue $orphanStartText -Force
                 }
-                if ($monitorCleared) { $s.monitor.running = $false }
+                if ($monitorCleared) { $s.monitor.running = $false; $s.activePackage = $null }
             })
         }
         catch { }

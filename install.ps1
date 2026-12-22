@@ -7,7 +7,8 @@ param(
     [switch]$NoTask,
     [switch]$SkipStart,
     [string]$SeedConfigPath,
-    [string]$SeedDataRoot
+    [string]$SeedDataRoot,
+    [string]$PreviousRuntimeRoot
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,7 +20,7 @@ try {
     Initialize-SUEnvironment -RootPath $sourceRoot
     $result = Install-SUDeployment -SourceRoot $sourceRoot -RuntimeRoot $RuntimeRoot -CommandDirectory $CommandDirectory `
         -TaskName $TaskName -UserId $UserId -NoTask:$NoTask -SkipStart:$SkipStart `
-        -SeedConfigPath $SeedConfigPath -SeedDataRoot $SeedDataRoot
+        -SeedConfigPath $SeedConfigPath -SeedDataRoot $SeedDataRoot -PreviousRuntimeRoot $PreviousRuntimeRoot
     Write-Host (Get-SUText 'install.success' @($result.RuntimeRoot))
     Write-Host (Get-SUText 'install.cli' @($result.CommandPath))
     if ($null -ne $result.TaskStatus) {

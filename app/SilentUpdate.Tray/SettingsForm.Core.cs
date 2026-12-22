@@ -98,8 +98,12 @@ namespace SilentUpdateTray
             Theme.ApplyTheme(this);
             appliedScale = Theme.Scale;
 
-            refresh.Tick += delegate { if (Visible) ReadStatus(); };
-            VisibleChanged += delegate { refresh.Enabled = Visible && !allowClose; };
+            refresh.Tick += delegate { if (!IsDisposed && !Disposing && Visible) ReadStatus(); };
+            VisibleChanged += delegate
+            {
+                if (refresh == null) return;
+                try { refresh.Enabled = Visible && !allowClose; } catch (ObjectDisposedException) { }
+            };
             Shown += delegate
             {
                 if (prewarmed) return;
@@ -112,12 +116,14 @@ namespace SilentUpdateTray
             };
             environmentTimer.Tick += delegate
             {
-                environmentTimer.Stop();
+                if (IsDisposed || Disposing || environmentTimer == null) return;
+                try { environmentTimer.Stop(); } catch (ObjectDisposedException) { return; }
                 RefreshEnvironment();
             };
             resizeTimer.Tick += delegate
             {
-                resizeTimer.Stop();
+                if (IsDisposed || Disposing || resizeTimer == null) return;
+                try { resizeTimer.Stop(); } catch (ObjectDisposedException) { return; }
                 ApplyWindowScaleNow();
             };
             try
@@ -133,16 +139,19 @@ namespace SilentUpdateTray
                 if (!allowClose && (e.CloseReason == CloseReason.UserClosing || e.CloseReason == CloseReason.TaskManagerClosing))
                 {
                     e.Cancel = true;
+                    try { if (refresh != null) refresh.Stop(); } catch { }
+                    try { if (environmentTimer != null) environmentTimer.Stop(); } catch { }
+                    try { if (resizeTimer != null) resizeTimer.Stop(); } catch { }
                     Hide();
                 }
             };
             FormClosed += delegate
             {
                 UnhookEnvironment();
-                refresh.Dispose();
-                environmentTimer.Dispose();
-                resizeTimer.Dispose();
-                tips.Dispose();
+                try { if (refresh != null) refresh.Dispose(); } catch { }
+                try { if (environmentTimer != null) environmentTimer.Dispose(); } catch { }
+                try { if (resizeTimer != null) resizeTimer.Dispose(); } catch { }
+                try { if (tips != null) tips.Dispose(); } catch { }
             };
             built = true;
         }
@@ -401,9 +410,13 @@ namespace SilentUpdateTray
             if (!built || IsDisposed || Disposing || scaleApplying || layoutApplying) return;
             if (WindowState == FormWindowState.Minimized) return;
             resizeLayoutPending = true;
-            resizeTimer.Stop();
-            if (WindowState == FormWindowState.Maximized) ApplyWindowScaleNow();
-            else resizeTimer.Start();
+            try
+            {
+                resizeTimer.Stop();
+                if (WindowState == FormWindowState.Maximized) ApplyWindowScaleNow();
+                else resizeTimer.Start();
+            }
+            catch (ObjectDisposedException) { return; }
         }
 
         protected override void WndProc(ref Message m)
@@ -434,7 +447,7 @@ namespace SilentUpdateTray
             Rectangle area = Screen.FromControl(this).WorkingArea;
             restingScale = ComputeRestingScale(activeDpiScale, area);
             float target = WindowState == FormWindowState.Maximized ? ComputeTargetWindowScale() : restingScale;
-            resizeTimer.Stop();
+            try { resizeTimer.Stop(); } catch (ObjectDisposedException) { }
             ApplyTotalScale(target, true, true);
         }
 
@@ -446,8 +459,7 @@ namespace SilentUpdateTray
                 try { BeginInvoke(new Action(ScheduleEnvironmentRefresh)); } catch { }
                 return;
             }
-            environmentTimer.Stop();
-            environmentTimer.Start();
+            try { environmentTimer.Stop(); environmentTimer.Start(); } catch (ObjectDisposedException) { }
         }
 
         private void RefreshEnvironment()
@@ -485,7 +497,7 @@ namespace SilentUpdateTray
 
             if (scaleChanged)
             {
-                resizeTimer.Stop();
+                try { resizeTimer.Stop(); } catch (ObjectDisposedException) { }
                 ApplyTotalScale(target, true, dpiChanged);
             }
             else if (themeChanged)
@@ -689,9 +701,9 @@ namespace SilentUpdateTray
         public void PrepareForExit()
         {
             allowClose = true;
-            refresh.Stop();
-            environmentTimer.Stop();
-            resizeTimer.Stop();
+            try { refresh.Stop(); } catch { }
+            try { environmentTimer.Stop(); } catch { }
+            try { resizeTimer.Stop(); } catch { }
         }
 
         public void RestoreFromTray()
@@ -865,6 +877,12 @@ namespace SilentUpdateTray
                 : "后台修复未完成：" + failure + " 可再次点击“授权修复后台”重试。";
             SetBusy(false, "");
             RefreshCurrent();
+            try
+            {
+                AppEnvironment.WriteTrayLog("backend repair failed: " + failure);
+            }
+            catch { }
+            Warn(repairMessage);
         }
 
         private static bool IsOrphanProcessActive(Data orphan)
@@ -1080,11 +1098,12 @@ namespace SilentUpdateTray
             bool paused = IsPaused(control);
             bool reportedRunning = JsonUtil.GetBool(monitor, "running", false);
             bool heartbeatFresh = HasFreshHeartbeat(monitor, config);
-            // A stale heartbeat (for example after auto-start was disabled) must not
-            // leave the window claiming the background monitor is still running.
-            bool running = reportedRunning && heartbeatFresh;
-            bool repairNeeded = bootstrapFailed && !ready && IsAdminRepairNeeded();
             string stage = JsonUtil.GetString(state, "phase", "starting");
+            // A stale heartbeat (for example after auto-start was disabled) must not
+            // leave the window claiming the background monitor is still running. A
+            // long package installation can legitimately outlive the heartbeat window.
+            bool running = reportedRunning && (heartbeatFresh || (stage == "maintaining" && active != null));
+            bool repairNeeded = bootstrapFailed && !ready && IsAdminRepairNeeded();
             string heading = JsonUtil.GetString(messages, "phase." + stage, "准备中");
             string text = string.Join("；", reasons.Select(r => JsonUtil.GetString(messages, "reason." + r, r)));
             double threshold = JsonUtil.GetDouble(JsonUtil.GetDict(config, "monitor"), "idleThresholdMinutes", 30);
@@ -1269,6 +1288,7 @@ namespace SilentUpdateTray
                 try { BeginInvoke(action); return; }
                 catch { }
             }
+            if (IsDisposed || Disposing) return;
             action();
         }
 

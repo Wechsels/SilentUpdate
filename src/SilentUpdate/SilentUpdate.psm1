@@ -66,13 +66,27 @@ $writeRightsMask = [Security.AccessControl.FileSystemRights]::WriteData -bor
     [Security.AccessControl.FileSystemRights]::ChangePermissions -bor
     [Security.AccessControl.FileSystemRights]::TakeOwnership
 if ($isMachineWide) {
-    $aclTargets = @($privateDirFull)
+    $moduleRootFull = [IO.Path]::GetFullPath($PSScriptRoot)
+    $aclTargets = @($moduleRootFull)
+    foreach ($moduleEntry in @('SilentUpdate.psd1', 'SilentUpdate.psm1')) {
+        $moduleEntryPath = Join-Path $moduleRootFull $moduleEntry
+        if (Test-Path -LiteralPath $moduleEntryPath) { $aclTargets += $moduleEntryPath }
+    }
+    $aclTargets += $privateDirFull
     foreach ($entryName in $script:SUPrivateScriptAllowList) {
         $aclTargets += (Join-Path $privateDirFull $entryName)
     }
     foreach ($aclTarget in $aclTargets) {
         if (-not (Test-Path -LiteralPath $aclTarget)) { continue }
-        $acl = Get-Acl -LiteralPath $aclTarget
+        $aclItem = Get-Item -LiteralPath $aclTarget -Force -ErrorAction Stop
+        $isDirectoryTarget = [bool]$aclItem.PSIsContainer
+        try {
+            if ($isDirectoryTarget) { $acl = (New-Object IO.DirectoryInfo($aclTarget)).GetAccessControl() }
+            else { $acl = (New-Object IO.FileInfo($aclTarget)).GetAccessControl() }
+        }
+        catch {
+            throw "Unable to inspect SilentUpdate module ACL: $aclTarget"
+        }
         $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier])
         if ($null -eq $ownerSid -or -not ($trustedOwnerSids -contains $ownerSid.Value)) {
             $ownerText = if ($null -ne $ownerSid) { $ownerSid.Value } else { 'unknown' }
@@ -81,6 +95,7 @@ if ($isMachineWide) {
         foreach ($rule in @($acl.Access)) {
             if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
             if (($rule.FileSystemRights -band $writeRightsMask) -eq 0) { continue }
+            if ($isDirectoryTarget -and (($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0)) { continue }
             $ruleSid = $null
             try {
                 $ruleSid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier])

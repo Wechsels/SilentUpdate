@@ -446,6 +446,18 @@ function Test-SUWindowsUpdateInstallerActive {
     return $false
 }
 
+function Test-SUMsiInstallerActive {
+    try {
+        $processes = @(Get-CimInstance -ClassName 'Win32_Process' -Filter "Name='msiexec.exe'" -ErrorAction SilentlyContinue)
+        foreach ($process in $processes) {
+            $commandLine = [string]$process.CommandLine
+            if ($commandLine -match '(?i)(^|\s)/(i|package|x|uninstall|f[a-z]*|update|p|a|jm)(\s|$|:)') { return $true }
+        }
+    }
+    catch { }
+    return $false
+}
+
 function Get-SUConflictSources {
     param(
         [Parameter(Mandatory = $true)][object]$Config,
@@ -455,12 +467,20 @@ function Get-SUConflictSources {
     $sources = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     if (-not [bool]$Config.safety.conflicts.enabled) { return @() }
 
-    foreach ($name in (Find-SUProcessMatches -Names @($Config.safety.conflicts.processNames))) {
+    $wuauservRequiresActiveInstall = Get-SUConfigOptionalBool -Object $Config.safety.conflicts -Name 'wuauservRequiresActiveInstall' -Default $true
+    $msiserverRequiresActiveInstall = Get-SUConfigOptionalBool -Object $Config.safety.conflicts -Name 'msiserverRequiresActiveInstall' -Default $true
+    $processConflictNames = @($Config.safety.conflicts.processNames)
+    if ($msiserverRequiresActiveInstall) {
+        $processConflictNames = @($processConflictNames | Where-Object { -not ([string]$_).Trim().Equals('msiexec', [StringComparison]::OrdinalIgnoreCase) })
+    }
+    foreach ($name in (Find-SUProcessMatches -Names $processConflictNames)) {
         [void]$sources.Add($name)
     }
-
-    $wuauservRequiresActiveInstall = Get-SUConfigOptionalBool -Object $Config.safety.conflicts -Name 'wuauservRequiresActiveInstall' -Default $true
+    if ($msiserverRequiresActiveInstall -and (Test-SUMsiInstallerActive)) {
+        [void]$sources.Add('msiexec')
+    }
     $windowsUpdateInstallActive = $null
+    $msiInstallActive = $null
     foreach ($serviceName in @($Config.safety.conflicts.serviceNames)) {
         try {
             $service = Get-Service -Name $serviceName -ErrorAction Stop
@@ -469,6 +489,10 @@ function Get-SUConflictSources {
                 if ($serviceName -ieq 'wuauserv' -and $wuauservRequiresActiveInstall) {
                     if ($null -eq $windowsUpdateInstallActive) { $windowsUpdateInstallActive = Test-SUWindowsUpdateInstallerActive }
                     if (-not $windowsUpdateInstallActive) { continue }
+                }
+                if ($serviceName -ieq 'msiserver' -and $msiserverRequiresActiveInstall) {
+                    if ($null -eq $msiInstallActive) { $msiInstallActive = Test-SUMsiInstallerActive }
+                    if (-not $msiInstallActive) { continue }
                 }
                 [void]$sources.Add("service:$serviceName")
             }

@@ -339,7 +339,8 @@ function Invoke-SUMonitorCycle {
         $s.monitor.lastHeartbeatAt = Get-SUNowUtcString
     })
     try {
-        if ($null -ne $result -and [string]$result.Outcome -eq 'blocked') {
+        $terminalState = if ($null -ne $result -and $null -ne $result.PSObject.Properties['TerminalOutcome']) { [string]$result.TerminalOutcome } else { if ($null -ne $result) { [string]$result.Outcome } else { '' } }
+        if ($terminalState -eq 'blocked') {
             [void](Update-SUSafetyBlockTracking -Config $Config -Reasons @($result.Reasons) -AllowDeferral)
         }
         else {

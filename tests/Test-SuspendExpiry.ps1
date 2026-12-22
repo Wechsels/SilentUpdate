@@ -149,7 +149,7 @@ exit 0
     try {
         if ([IO.File]::Exists($launchedPath)) { [IO.File]::Delete($launchedPath) }
         & $cscript //nologo $vbs | Out-Null
-        Check ($LASTEXITCODE -eq 0 -and -not [IO.File]::Exists($launchedPath)) 'start-hidden skips launch while formatted marker is active'
+        Check ($LASTEXITCODE -eq 0 -and [IO.File]::Exists($launchedPath)) 'start-hidden defers marker checks to monitor while formatted marker is active'
 
         $expiredRuntime = "format=1`r`nsuspendedAtUtc=$([DateTime]::UtcNow.AddHours(-3).ToString('o'))`r`nexpiresAtUtc=$([DateTime]::UtcNow.AddHours(-1).ToString('o'))`r`nmaxHours=2`r`n"
         Write-MarkerText -Path $runtimeMarker -Text $expiredRuntime -AgeHours 2
@@ -161,7 +161,7 @@ exit 0
         Write-MarkerText -Path $runtimeMarker -Text $neverRuntime -AgeHours 240
         if ([IO.File]::Exists($launchedPath)) { [IO.File]::Delete($launchedPath) }
         & $cscript //nologo $vbs | Out-Null
-        Check ($LASTEXITCODE -eq 0 -and -not [IO.File]::Exists($launchedPath)) 'start-hidden respects never-expiring marker'
+        Check ($LASTEXITCODE -eq 0 -and [IO.File]::Exists($launchedPath)) 'start-hidden defers never-expiring marker handling to monitor'
 
         Write-MarkerText -Path $runtimeMarker -Text '' -AgeHours 200
         if ([IO.File]::Exists($launchedPath)) { [IO.File]::Delete($launchedPath) }

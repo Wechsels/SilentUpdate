@@ -93,6 +93,10 @@ try {
     exit 0
 }
 catch {
-    Write-SUValidationFailure 'unexpected validation error'
+    $detail = ''
+    try { $detail = [string]$_.Exception.Message } catch { $detail = '' }
+    if ([string]::IsNullOrWhiteSpace($detail)) { $detail = 'unexpected validation error' }
+    $detail = ($detail -replace '[\r\n]+', ' ').Trim()
+    Write-SUValidationFailure $detail
     exit 1
 }

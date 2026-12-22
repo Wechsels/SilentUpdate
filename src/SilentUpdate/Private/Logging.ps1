@@ -66,28 +66,34 @@ function Invoke-SULogRotation {
     if ($MaxFiles -lt 1) { $MaxFiles = 1 }
     if ($MaxFiles -gt 100) { $MaxFiles = 100 }
     if ($MaxBytes -lt 1024) { $MaxBytes = 1024 }
-    if (-not (Test-Path -LiteralPath $LogFile)) { return $false }
+    if (-not (Test-Path -LiteralPath $LogFile)) { return 'none' }
     $item = Get-Item -LiteralPath $LogFile -Force -ErrorAction SilentlyContinue
-    if ($null -eq $item -or $item.PSIsContainer) { return $false }
-    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
-    if ($item.Length -lt $MaxBytes) { return $false }
+    if ($null -eq $item -or $item.PSIsContainer) { return 'unsafe' }
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return 'unsafe' }
+    if ($item.Length -lt $MaxBytes) { return 'none' }
 
-    $oldest = "$LogFile.$MaxFiles"
-    if (Test-Path -LiteralPath $oldest) {
-        Remove-Item -LiteralPath $oldest -Force -ErrorAction SilentlyContinue
-    }
-    for ($i = $MaxFiles - 1; $i -ge 1; $i--) {
-        $source = "$LogFile.$i"
-        $destination = "$LogFile.$($i + 1)"
-        if (Test-Path -LiteralPath $source) {
-            $sourceItem = Get-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue
-            if ($null -ne $sourceItem -and (($sourceItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)) {
-                Move-Item -LiteralPath $source -Destination $destination -Force -ErrorAction SilentlyContinue
+    try {
+        $oldest = "$LogFile.$MaxFiles"
+        if (Test-Path -LiteralPath $oldest) {
+            Remove-Item -LiteralPath $oldest -Force -ErrorAction Stop
+        }
+        for ($i = $MaxFiles - 1; $i -ge 1; $i--) {
+            $source = "$LogFile.$i"
+            $destination = "$LogFile.$($i + 1)"
+            if (Test-Path -LiteralPath $source) {
+                $sourceItem = Get-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue
+                if ($null -ne $sourceItem -and (($sourceItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)) {
+                    Move-Item -LiteralPath $source -Destination $destination -Force -ErrorAction Stop
+                }
             }
         }
+        Move-Item -LiteralPath $LogFile -Destination "$LogFile.1" -Force -ErrorAction Stop
+        if (Test-Path -LiteralPath $LogFile) { return 'failed' }
+        return 'rotated'
     }
-    Move-Item -LiteralPath $LogFile -Destination "$LogFile.1" -Force -ErrorAction SilentlyContinue
-    return $true
+    catch {
+        return 'failed'
+    }
 }
 
 function Write-SULog {
@@ -129,11 +135,19 @@ function Write-SULog {
         $lock = Enter-SUResourceLock -Kind 'Log' -TimeoutMilliseconds 5000
         if ($null -eq $lock) { return }
         try {
-            if (Invoke-SULogRotation -LogFile $logFile -MaxBytes ([long]$logConfig.maxFileBytes) -MaxFiles ([int]$logConfig.maxFiles)) {
-                Write-SULog -Event 'log_rotated' -Level 'INFO' -Config $Config -Data @{ max_bytes = [long]$logConfig.maxFileBytes; max_files = [int]$logConfig.maxFiles }
+            $lockedLog = Get-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+            if ($null -ne $lockedLog -and
+                (($lockedLog.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $lockedLog.PSIsContainer)) {
                 return
             }
-            [IO.File]::AppendAllText($logFile, $line + "`r`n", (New-Object Text.UTF8Encoding($false)))
+            $rotation = Invoke-SULogRotation -LogFile $logFile -MaxBytes ([long]$logConfig.maxFileBytes) -MaxFiles ([int]$logConfig.maxFiles)
+            if ($rotation -eq 'unsafe') { return }
+            $utf8 = New-Object Text.UTF8Encoding($false)
+            if ($rotation -eq 'rotated') {
+                $rotatedLine = '{0} [INFO] [log_rotated] {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz'), (ConvertTo-SULogSafeText -Value (Get-SUText 'log.log_rotated'))
+                [IO.File]::AppendAllText($logFile, $rotatedLine + "`r`n", $utf8)
+            }
+            [IO.File]::AppendAllText($logFile, $line + "`r`n", $utf8)
         }
         finally {
             Exit-SUResourceLock -Lock $lock

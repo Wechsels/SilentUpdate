@@ -1165,6 +1165,31 @@ namespace SilentUpdateTray
                     titleLabel == null || statusLabel == null || phaseLabel == null || detailLabel == null || pauseButton == null)
                     throw new InvalidOperationException("Unexpected settings form layout: pages=" + pageCount);
                 Size initialClientSize = form.ClientSize;
+                ContextMenuStrip trayMenu = GetFieldValue(tray, "menu") as ContextMenuStrip;
+                bool menuFontsUniform = trayMenu != null;
+                string menuFontDetail = "menu=missing";
+                if (trayMenu != null)
+                {
+                    Font expectedMenuFont = trayMenu.Font;
+                    int compatibleItems = 0;
+                    System.Text.StringBuilder fontDetail = new System.Text.StringBuilder();
+                    foreach (ToolStripItem menuEntry in trayMenu.Items)
+                    {
+                        if (menuEntry == null || menuEntry is ToolStripSeparator) continue;
+                        Font itemFont = menuEntry.Font ?? trayMenu.Font;
+                        fontDetail.Append(menuEntry.Text + "=" + itemFont.Name + "/" + itemFont.SizeInPoints.ToString("F1", CultureInfo.InvariantCulture) + "/" + itemFont.Style + ";");
+                        compatibleItems++;
+                        if (expectedMenuFont == null || itemFont.Name != expectedMenuFont.Name ||
+                            Math.Abs(itemFont.SizeInPoints - expectedMenuFont.SizeInPoints) > 0.05f ||
+                            itemFont.Style != expectedMenuFont.Style)
+                        {
+                            menuFontsUniform = false;
+                        }
+                    }
+                    if (compatibleItems == 0) menuFontsUniform = false;
+                    menuFontDetail = fontDetail.ToString();
+                }
+                AddCheck(checks, "tray_menu_font_uniform", menuFontsUniform, menuFontDetail);
                 AddCheck(checks, "qa_isolation", AppEnvironment.TestMode, "testRoot=" + AppEnvironment.TestRoot + " output=" + outputDirectory);
 
                 cliPath = runtime.CliScript;

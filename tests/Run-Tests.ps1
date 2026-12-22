@@ -358,7 +358,7 @@ Invoke-Test 'Failure isolation, continuation and bounded retries' {
     Assert-True ($null -ne $future -and $future -gt [DateTime]::UtcNow.AddMinutes(1)) 'Exhausted item should cool down until tomorrow.'
     $fakeState = [pscustomobject]@{ queue = @($remaining); lastFullRunDate = Get-SULocalDateText; nextDiscoveryAtUtc = $null }
     $decision = Get-SUQueueDecision -State $fakeState -Config $config
-    Assert-True ($decision.Type -eq 'none' -and $decision.Reason -eq 'retry_cooldown') 'Exhausted queue should enter retry cooldown.'
+    Assert-True ($decision.Type -eq 'none' -and $decision.Reason -eq 'daily_limit') 'Exhausted queue should report the daily retry cap.'
     $fakeState.lastFullRunDate = (Get-Date).AddDays(-1).ToString('yyyy-MM-dd')
     $decision = Get-SUQueueDecision -State $fakeState -Config $config
     Assert-True ($decision.Type -eq 'full') 'A new day must prioritize the daily full discovery over an old failed queue.'

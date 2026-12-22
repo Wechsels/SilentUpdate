@@ -868,9 +868,13 @@ try {
 
         $originalElevated = Get-ModuleFunctionBody 'Test-SUElevated'
         $originalStart = Get-ModuleFunctionBody 'Invoke-SUStartProcess'
+        $originalRuntimeAllowed = Get-ModuleFunctionBody 'Test-SUElevationRuntimeAllowed'
+        $originalRootPath = Get-ModuleFunctionBody 'Get-SURootPath'
+        $originalProtectedRuntime = Get-ModuleFunctionBody 'Test-SUAdminProtectedRuntimeForHighestTask'
         $global:SUPolicyElevMock = @{ Calls = New-Object 'System.Collections.Generic.List[object]' }
         try {
             Set-ModuleFunction 'Test-SUElevated' { return $false }
+            Set-ModuleFunction 'Test-SUElevationRuntimeAllowed' { param([string]$RuntimeRoot, [string]$ScriptPath) return $true }
             Set-ModuleFunction 'Invoke-SUStartProcess' {
                 param([string]$FilePath, [string]$ArgumentList, [string]$Verb, [switch]$Wait, [switch]$PassThru)
                 $global:SUPolicyElevMock.Calls.Add([pscustomobject]@{
@@ -907,7 +911,9 @@ try {
             Assert-True ($global:SUPolicyElevMock.Calls.Count -eq 1) 'Limited uninstall should not start an elevated process.'
 
             [IO.File]::WriteAllText($metadataPath, '{"product":"SilentUpdate","taskName":"No-Such-Elevation-Task","runLevel":"Highest","elevated":true}', (New-Object Text.UTF8Encoding($false)))
-            Assert-True (Test-SUUninstallNeedsElevation -Config $config -Metadata (Get-SUInstalledMetadata)) 'Highest metadata must request elevation for uninstall.'
+            Set-ModuleFunction 'Get-SURootPath' { return (Get-SUDefaultRoot) }
+            Set-ModuleFunction 'Test-SUAdminProtectedRuntimeForHighestTask' { param([string]$RuntimeRoot) return $true }
+            Assert-True (Test-SUUninstallNeedsElevation -Config $config -Metadata (Get-SUInstalledMetadata)) 'Highest metadata in the protected ProgramData runtime must request elevation for uninstall.'
             $highestUninstall = Invoke-SUCommandElevation -Command 'uninstall' -ScriptPath $fakeScript 4>$null
             Assert-True ($highestUninstall -eq 7) "Highest uninstall should elevate and propagate exit code 7, got $highestUninstall."
             Assert-True ($global:SUPolicyElevMock.Calls.Count -eq 2) 'Highest uninstall must start an elevated process.'
@@ -926,6 +932,9 @@ try {
         finally {
             Set-ModuleFunction 'Test-SUElevated' $originalElevated
             Set-ModuleFunction 'Invoke-SUStartProcess' $originalStart
+            Set-ModuleFunction 'Test-SUElevationRuntimeAllowed' $originalRuntimeAllowed
+            Set-ModuleFunction 'Get-SURootPath' $originalRootPath
+            Set-ModuleFunction 'Test-SUAdminProtectedRuntimeForHighestTask' $originalProtectedRuntime
             Remove-Variable -Name SUPolicyElevMock -Scope Global -ErrorAction SilentlyContinue
             Remove-Item Env:\SILENTUPDATE_ELEVATED_CHILD -ErrorAction SilentlyContinue
         }

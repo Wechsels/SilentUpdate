@@ -1178,8 +1178,8 @@ try {
             $timedOut = Invoke-SUProcessCapture -FilePath $ps -Arguments @(
                 '-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 20'
             ) -TimeoutSeconds 1
-            Assert-True ($timedOut.TimedOut -and $timedOut.LeakingProcess) 'Slow process should time out and report leaking process.'
-            Assert-True ($null -eq $timedOut.ExitCode -and $timedOut.ProcessId -gt 0) 'Timed-out capture should have no exit code and keep ProcessId.'
+            Assert-True ($timedOut.TimedOut -and -not $timedOut.LeakingProcess) 'Slow process should time out and be terminated.'
+            Assert-True ($null -eq $timedOut.ExitCode -and $null -eq $timedOut.ProcessId) 'Killed timed-out capture should have no exit code and no leaking ProcessId.'
         }
         finally {
             if ($null -ne $timedOut -and $timedOut.ProcessId -gt 0) {
@@ -1540,6 +1540,36 @@ exit 0
             FromVersion = '1.0'; ToVersion = '2.0'
         }) -Config $verifyConfig
         Assert-True ($fileStale.ErrorCode -eq 'version_unverified_stale_arp' -and (@($fileStale.VerificationEvidence) -contains 'files_modified_during_update')) "Auxiliary file evidence must flag stale ARP, got error=$($fileStale.ErrorCode) evidence=$(@($fileStale.VerificationEvidence) -join ',')"
+
+        Initialize-MockState
+        $global:SUWingetTestMock.UpdateStdOut = 'No applicable update found.'
+        $global:SUWingetTestMock.UpdateExitCode = 1
+        $global:SUWingetTestMock.Arp = @(
+            [pscustomobject]@{ DisplayName = 'No Applicable App'; DisplayVersion = '1.0'; Scope = 'User'; RegistryKey = 'u3' }
+        )
+        $noApplicable = Invoke-SUPackageUpdate -Package ([pscustomobject]@{
+            Id = 'No.Applicable'; Name = 'No Applicable App'; Source = 'winget'; Scope = 'User'
+            FromVersion = '1.0'; ToVersion = '2.0'
+        }) -Config $verifyConfig
+        Assert-True ($noApplicable.Status -eq 'skipped' -and $noApplicable.ErrorCode -eq 'no_applicable_update') "Non-zero no-applicable output must be skipped, got status=$($noApplicable.Status) error=$($noApplicable.ErrorCode)"
+
+        $originalFileVersions = Get-ModuleFunctionBody 'Get-SUPackageInstalledFileVersionStrings'
+        try {
+            Set-ModuleFunction 'Get-SUPackageInstalledFileVersionStrings' { param([string]$Name, [object[]]$ArpEntries) return @('6.0.11.3100') }
+            $staleUpdatedPackage = [pscustomobject]@{ Id = 'EEO.ClassIn'; Name = 'ClassIn'; Source = 'winget'; Version = '6.0.8.2931'; Available = '6.0.11.3101' }
+            Assert-True (Test-SUPackageStaleArpAlreadyUpdated -Package $staleUpdatedPackage -ArpEntries @() -Config $verifyConfig) 'A file version covering the target must suppress repeated stale-ARP installs.'
+            Set-ModuleFunction 'Get-SUPackageInstalledFileVersionStrings' { param([string]$Name, [object[]]$ArpEntries) return @('6.0.8.2931') }
+            Assert-True (-not (Test-SUPackageStaleArpAlreadyUpdated -Package $staleUpdatedPackage -ArpEntries @() -Config $verifyConfig)) 'Unchanged file version must not suppress an install.'
+            $acceptStaleConfig = Get-SUDefaultConfig
+            $acceptStaleConfig.winget.acceptStaleArpIds = @('EEO.ClassIn')
+            Assert-True (-not (Test-SUPackageStaleArpAlreadyUpdated -Package $staleUpdatedPackage -ArpEntries @() -Config $acceptStaleConfig)) 'acceptStaleArpIds must not suppress discovery before files prove the update.'
+            $unknownFrom = [pscustomobject]@{ Id = 'EEO.ClassIn'; Name = 'ClassIn'; Source = 'winget'; Version = 'Unknown'; Available = '6.0.11.3101' }
+            Set-ModuleFunction 'Get-SUPackageInstalledFileVersionStrings' { param([string]$Name, [object[]]$ArpEntries) return @('6.0.11.3100') }
+            Assert-True (Test-SUPackageStaleArpAlreadyUpdated -Package $unknownFrom -ArpEntries @() -Config $verifyConfig) 'Unknown FromVersion must still allow stale-ARP target matching.'
+        }
+        finally {
+            Set-ModuleFunction 'Get-SUPackageInstalledFileVersionStrings' $originalFileVersions
+        }
 
         $originalRunning = Get-ModuleFunctionBody 'Get-SUTargetRunningProcesses'
         try {

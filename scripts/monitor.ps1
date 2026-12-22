@@ -21,10 +21,15 @@ try {
     exit ([int]$exitCode)
 }
 catch {
+    $loadError = ''
+    try { $loadError = [string]$_.Exception.Message } catch { $loadError = 'unknown module load error' }
     try {
-        Initialize-SUEnvironment -RootPath $root
-        Write-SULog -Event 'monitor_error' -Level 'ERROR' -Data @{ error = $_.Exception.Message; type = $_.Exception.GetType().FullName }
+        $logDirectory = Join-Path $root 'logs'
+        if (-not (Test-Path -LiteralPath $logDirectory)) { [void](New-Item -ItemType Directory -Path $logDirectory -Force) }
+        $fallbackLine = '{0} [ERROR] [monitor_module_load_failed] {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz'), ($loadError -replace '[\r\n]+', ' ')
+        [IO.File]::AppendAllText((Join-Path $logDirectory 'silentupdate.log'), $fallbackLine + "`r`n", (New-Object Text.UTF8Encoding($false)))
     }
     catch { }
+    try { [Console]::Error.WriteLine('SilentUpdate monitor module load failed: ' + $loadError) } catch { }
     exit 1
 }

@@ -1386,9 +1386,29 @@ namespace SilentUpdateTray
                 {
                     var result = backend.UninstallBackend();
                     if (!result.Success) throw new Exception(result.Combined);
-                    trayContext.PostToUi(trayContext.ExitApplication);
+                    if (trayContext != null) trayContext.PostToUi(trayContext.ExitApplication);
                 }
-                catch (Exception ex) { trayContext.PostToUi(delegate { SetBusy(false, "卸载未完成"); Warn(ex.Message); }); }
+                catch (Exception ex)
+                {
+                    if (trayContext != null)
+                    {
+                        trayContext.PostToUi(delegate
+                        {
+                            if (IsDisposed || Disposing) return;
+                            SetBusy(false, "卸载未完成");
+                            Warn(ex.Message);
+                        });
+                    }
+                    else
+                    {
+                        PostToUi(delegate
+                        {
+                            if (IsDisposed || Disposing) return;
+                            SetBusy(false, "卸载未完成");
+                            Warn(ex.Message);
+                        });
+                    }
+                }
             });
         }
 
