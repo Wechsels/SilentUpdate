@@ -11,3 +11,6 @@ tests/artifacts/
 .tmp-*/
 /dist/
 /build/.stage/
+/rust/target/
+/rust/app.manifest
+/rust/resources.rc
